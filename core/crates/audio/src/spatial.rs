@@ -143,7 +143,7 @@ pub struct Stats {
     pub dynamic: AtomicU32,
     pub peak_dynamic: AtomicU32,
     pub passes: AtomicU64,
-    /// Frames of passes queued to the mixer.
+    /// Frames of passes queued to the mixer, counted at 48 kHz.
     pub frames: AtomicU64,
     /// Frames of passes that found the stream full (the title ran a pass without its event).
     pub dropped: AtomicU64,
@@ -192,7 +192,7 @@ pub struct Params {
 }
 
 /// The title's event, set when the stream has room for another pass.
-pub type Signal = Box<dyn Fn() + Send + Sync>;
+pub type Signal = Arc<dyn Fn() + Send + Sync>;
 
 #[derive(Default)]
 struct Pass {
@@ -229,7 +229,7 @@ enum Life {
 
 struct ObjectState {
     life: Life,
-    buffer: Vec<u8>,
+    buffer: Buffer,
     /// Given its buffer in this pass.
     filled: bool,
     /// The frames of this pass's buffer that are its last.
@@ -238,6 +238,36 @@ struct ObjectState {
     volume: f32,
     /// The gains the last pass ended at, which this one ramps from.
     gains: Option<[f32; 2]>,
+}
+
+/// Sixteen bytes on a sixteen-byte boundary, which a buffer is made of.
+#[derive(Clone, Copy)]
+#[repr(C, align(16))]
+struct Block([u8; 16]);
+
+/// An object's buffer: `len` bytes, aligned for the title's vector stores.
+struct Buffer {
+    blocks: Vec<Block>,
+    len: usize,
+}
+
+impl Buffer {
+    fn new(len: usize) -> Buffer {
+        Buffer { blocks: vec![Block([0; 16]); len.div_ceil(16)], len }
+    }
+
+    fn bytes(&self) -> &[u8] {
+        // SAFETY: the blocks hold at least `len` initialized bytes.
+        unsafe { std::slice::from_raw_parts(self.blocks.as_ptr().cast(), self.len) }
+    }
+
+    fn as_mut_ptr(&mut self) -> *mut u8 {
+        self.blocks.as_mut_ptr().cast()
+    }
+
+    fn clear(&mut self) {
+        self.blocks.fill(Block([0; 16]));
+    }
 }
 
 /// One sound object of a stream.
@@ -323,10 +353,11 @@ impl SpatialStream {
     }
 
     fn signal_if_room(&self) {
-        if self.pass().started
-            && self.out.queued() < 2 * self.frames as usize
-            && let Some(signal) = self.event.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
-        {
+        if !(self.pass().started && self.out.queued() < 2 * self.frames as usize) {
+            return;
+        }
+        let signal = self.event.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(signal) = signal {
             signal();
         }
     }
@@ -356,7 +387,7 @@ impl SpatialStream {
             kind,
             state: Mutex::new(ObjectState {
                 life: Life::Waiting,
-                buffer: vec![0; self.frames as usize * self.format.frame_bytes()],
+                buffer: Buffer::new(self.frames as usize * self.format.frame_bytes()),
                 filled: false,
                 end: None,
                 position: [0.0; 3],
@@ -452,8 +483,8 @@ impl SpatialStream {
         let mut o = object.state();
         o.life = Life::Live;
         o.filled = true;
-        o.buffer.fill(0);
-        Ok((o.buffer.as_mut_ptr(), o.buffer.len() as u32))
+        o.buffer.clear();
+        Ok((o.buffer.as_mut_ptr(), o.buffer.len as u32))
     }
 
     /// Ends `object`'s life with this pass, after its first `frames` frames.
@@ -548,7 +579,7 @@ impl SpatialStream {
                 };
                 let target = [direction[0] * o.volume, direction[1] * o.volume];
                 let from = o.gains.unwrap_or(target);
-                for (i, (out, s)) in pass.mix.iter_mut().zip(o.buffer.chunks_exact(step)).take(n).enumerate() {
+                for (i, (out, s)) in pass.mix.iter_mut().zip(o.buffer.bytes().chunks_exact(step)).take(n).enumerate() {
                     let t = (i + 1) as f32 / n as f32;
                     let v = sample.read(s);
                     out[0] += v * (from[0] + (target[0] - from[0]) * t);
@@ -561,7 +592,7 @@ impl SpatialStream {
             }
             let queued = self.out.write_frames(&pass.mix);
             STATS.passes.fetch_add(1, Ordering::Relaxed);
-            STATS.frames.fetch_add(queued as u64, Ordering::Relaxed);
+            STATS.frames.fetch_add(queued as u64 * u64::from(OBJECT_FORMAT.rate) / u64::from(self.format.rate), Ordering::Relaxed);
             STATS.dropped.fetch_add((frames - queued) as u64, Ordering::Relaxed);
         }
         self.signal_if_room();
@@ -571,6 +602,9 @@ impl SpatialStream {
 
 impl Drop for SpatialStream {
     fn drop(&mut self) {
+        let pass = self.pass();
+        STATS.statics.fetch_sub(pass.statics.count_ones(), Ordering::Relaxed);
+        STATS.dynamic.fetch_sub(pass.dynamic, Ordering::Relaxed);
         STATS.streams.fetch_sub(1, Ordering::Relaxed);
     }
 }
@@ -587,6 +621,7 @@ mod tests {
     /// Fills `object`'s buffer for this pass with `value`.
     fn fill(stream: &SpatialStream, object: &Object, value: f32) {
         let (p, len) = stream.buffer(object).unwrap();
+        assert_eq!(p as usize % 16, 0, "aligned for vector stores");
         // SAFETY: the buffer the stream just gave, `len` bytes, written during the pass.
         let samples = unsafe { std::slice::from_raw_parts_mut(p.cast::<f32>(), len as usize / 4) };
         samples.fill(value);
@@ -806,7 +841,7 @@ mod tests {
         let s = SpatialStream::open(&mixer, params(FRONT_LEFT, 0)).unwrap();
         let signals = Arc::new(AtomicUsize::new(0));
         let count = signals.clone();
-        s.set_event(Some(Box::new(move || {
+        s.set_event(Some(Arc::new(move || {
             count.fetch_add(1, Ordering::Relaxed);
         })));
         let pass = || {

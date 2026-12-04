@@ -299,7 +299,7 @@ unsafe extern "system" fn activate_stream(_: *mut c_void, params: *const PropVar
             }
         };
         let _scope = owner_scope(Owner::Audio);
-        stream.set_event(Some(Box::new(move || event.set())));
+        stream.set_event(Some(Arc::new(move || event.set())));
     }
     let (table, iids): (*const (), &'static [GUID]) = if hrtf {
         ((&raw const STREAM_HRTF.0).cast(), &[IID_STREAM_BASE, IID_STREAM_HRTF])
@@ -557,7 +557,7 @@ static OBJECT_HRTF: Table<{ 13 + SPARE }> = Table([
     is_active as *const (),
     object_type as *const (),
     set_position as *const (),
-    set_volume as *const (),
+    set_gain as *const (),
     set_orientation as *const (),
     set_environment as *const (),
     set_distance_decay as *const (),
@@ -614,12 +614,19 @@ unsafe extern "system" fn set_position(this: *mut c_void, x: f32, y: f32, z: f32
     hresult(o.stream.set_position(&o.object, [x, y, z]))
 }
 
-/// `SetVolume`, or an HRTF object's `SetGain`.
 unsafe extern "system" fn set_volume(this: *mut c_void, volume: f32) -> i32 {
     first!("ISpatialAudioObject::SetVolume");
     // SAFETY: an object.
     let o = unsafe { object(this) };
     hresult(o.stream.set_volume(&o.object, volume))
+}
+
+/// An HRTF object's `SetGain`, in decibels.
+unsafe extern "system" fn set_gain(this: *mut c_void, decibels: f32) -> i32 {
+    first!("ISpatialAudioObjectForHrtf::SetGain");
+    // SAFETY: an object.
+    let o = unsafe { object(this) };
+    hresult(o.stream.set_volume(&o.object, 10f32.powf(decibels / 20.0)))
 }
 
 /// An HRTF property the stereo pan doesn't use: checked like the others, and kept nowhere.
@@ -798,11 +805,13 @@ mod tests {
             assert!(played > 0, "the mixer plays the passes");
             assert_eq!(method::<NoArgs>(stream, 6)(stream), S_OK);
         }
-        let before = model::STATS.dynamic.load(Ordering::Relaxed);
         for obj in [clock, left, dynamic] {
             release(obj);
         }
-        assert!(model::STATS.dynamic.load(Ordering::Relaxed) < before || before == 0, "a released object gives back its place");
+        let mut available = 0;
+        // SAFETY: the stream's method with a valid argument.
+        unsafe { assert_eq!(method::<U32>(stream, 3)(stream, &mut available), S_OK) };
+        assert_eq!(available, 8, "a released object gives back its place");
         assert_eq!(release(stream), 0);
         release(client);
     }
