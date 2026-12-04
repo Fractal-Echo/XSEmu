@@ -198,7 +198,7 @@ impl Device {
         let _scope = owner_scope(Owner::GpuObjects);
         let started = std::time::Instant::now();
         self.small.sweep();
-        let _one = self.syncing.lock().unwrap_or_else(|e| e.into_inner());
+        let _one = super::activity::timed(super::activity::Count::SyncWaitNs, || self.syncing.lock().unwrap_or_else(|e| e.into_inner()));
         self.raw_views.lock().unwrap_or_else(|e| e.into_inner()).begin_sync();
         let heaps: Vec<_> = {
             let mut list = self.mirrored_heaps.lock().unwrap_or_else(|e| e.into_inner());

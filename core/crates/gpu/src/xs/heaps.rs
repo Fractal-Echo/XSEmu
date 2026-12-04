@@ -354,7 +354,13 @@ impl Bindless {
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(|e| e.into_inner())
+        match self.state.try_lock() {
+            Ok(s) => s,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                super::activity::timed(super::activity::Count::BindingWaitNs, || self.state.lock().unwrap_or_else(|e| e.into_inner()))
+            }
+        }
     }
 
     fn structured(&self, index: u32, buffer: &ID3D12Resource, count: u32, stride: u32) {
@@ -683,7 +689,9 @@ impl Bindless {
         let words = read()?;
         let found = RefCell::new(None);
         let twins = translate::slot(&words, |a, buffer| {
-            let (target, host, writable) = super::resource::target_at(a, buffer)?;
+            super::activity::add(super::activity::Count::Lookups, 1);
+            let (target, host, writable) =
+                super::activity::timed(super::activity::Count::LookupNs, || super::resource::target_at(a, buffer))?;
             *found.borrow_mut() = Some((host, writable));
             Some(target)
         });
@@ -751,7 +759,9 @@ impl Bindless {
             if tracked {
                 self.lock().dependents.named(address, Some(a));
             }
-            let (target, host, writable) = super::resource::target_at(a, buffer)?;
+            super::activity::add(super::activity::Count::Lookups, 1);
+            let (target, host, writable) =
+                super::activity::timed(super::activity::Count::LookupNs, || super::resource::target_at(a, buffer))?;
             *found.borrow_mut() = Some((host, writable));
             Some(target)
         });
@@ -812,6 +822,7 @@ impl Bindless {
             },
         };
         s.starved.remove(&address);
+        let views = super::activity::on().then(std::time::Instant::now);
         match (read, host) {
             // SAFETY: a view inside the live resource the descriptor names; the handle is in our heap.
             (Some(desc), Some(h)) => unsafe { self.device.CreateShaderResourceView(h, Some(&desc), self.cpu_handle(pair)) },
@@ -825,7 +836,8 @@ impl Bindless {
             // SAFETY: a null view; the handle is in our heap.
             _ => unsafe { self.device.CreateUnorderedAccessView(None, None, Some(&mirror::null_uav()), twin) },
         }
-        if super::activity::on() {
+        if let Some(views) = views {
+            super::activity::add(super::activity::Count::ViewNs, views.elapsed().as_nanos() as u64);
             let buffer = read.is_some_and(|d| d.ViewDimension == D3D12_SRV_DIMENSION_BUFFER)
                 || write.is_some_and(|d| d.ViewDimension == D3D12_UAV_DIMENSION_BUFFER);
             let kind = super::activity::slot_kind(read.is_some(), write.is_some(), buffer);
