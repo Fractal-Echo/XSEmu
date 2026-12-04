@@ -9,6 +9,12 @@
 //! An allocator also holds the root constant buffers its lists' dispatches bind (`b0` and `b1` of
 //! the binding contract): upload memory that, like the host allocator's, lives until the title
 //! resets the allocator, which it does once its fence says the GPU is done.
+//!
+//! And it holds the memory its lists' `AllocateFromCommandAllocatorX` hands the title: as on the console, one address
+//! the title writes with the CPU and gives the GPU (a root view, a table), living until the allocator is reset. It
+//! is title memory, from the title's allocator as the console's d3d12 takes its own (else a region of the Core's),
+//! under a buffer placed on it, so shaders reach it through the address directory and commands through the resource
+//! registry, like any buffer a title places on its memory.
 
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -18,9 +24,11 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_LIST_TYPE_COPY, D3D12_COMMAND_LIST_TYPE_DIRECT,
     D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT, D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT, D3D12_HEAP_FLAG_NONE,
     D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_TYPE_UPLOAD, D3D12_QUERY_HEAP_DESC, D3D12_QUERY_HEAP_TYPE_COPY_QUEUE_TIMESTAMP,
-    D3D12_QUERY_HEAP_TYPE_TIMESTAMP, D3D12_RESOURCE_DESC, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON,
-    D3D12_RESOURCE_STATE_GENERIC_READ, ID3D12CommandAllocator, ID3D12Fence, ID3D12GraphicsCommandList, ID3D12QueryHeap, ID3D12Resource,
+    D3D12_QUERY_HEAP_TYPE_TIMESTAMP, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+    D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ID3D12CommandAllocator, ID3D12Fence,
+    ID3D12GraphicsCommandList, ID3D12QueryHeap, ID3D12Resource,
 };
+use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 use xsemu_telemetry::alloc::owner_scope;
 use xsemu_telemetry::ranges::{Span, span};
 use xsemu_telemetry::{Charge, Domain, Owner, charge};
@@ -30,7 +38,10 @@ use super::bindless::loose_length;
 use super::com::{Class, Com, ComPtr, Hresult, S_OK, Unknown};
 use super::device::Device;
 use super::heaps::LooseTable;
+use super::resource::{Resource, register};
 use super::rootsig::TableSpan;
+use xsemu_memory::title_alloc::{self, ALLOCATOR_D3D, MemoryType, Pages};
+use xsemu_memory::{Protect, Region};
 
 /// The console's list and queue types the Core runs, and the host type each becomes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -251,6 +262,114 @@ impl Gather {
     }
 }
 
+/// Bytes an allocator takes at a time for [`Allocator::allocate`].
+pub const BLOCKS_CHUNK: u64 = 64 << 10;
+const PAGE64K: u64 = 64 << 10;
+
+/// Memory for [`Allocator::allocate`]: chunks kept across resets, handed out in order from `chunk` at its byte `used`,
+/// and larger ones of their own, dropped at each reset.
+#[derive(Default)]
+struct Blocks {
+    chunks: Vec<Placed>,
+    chunk: usize,
+    used: u64,
+    large: Vec<Placed>,
+}
+
+impl Blocks {
+    /// The address of `size` bytes at a multiple of `align` (a power of two), taken from the chunks in turn, a new
+    /// chunk when none has room, or memory of its own when one chunk couldn't hold it.
+    fn take(&mut self, device: &ComPtr<Device>, size: u64, align: u64) -> windows::core::Result<u64> {
+        let over = align.saturating_sub(PAGE64K);
+        if size + over > BLOCKS_CHUNK {
+            let p = Placed::new(device, (size + over).next_multiple_of(PAGE64K))?;
+            let at = p.base().next_multiple_of(align);
+            self.large.push(p);
+            return Ok(at);
+        }
+        loop {
+            if self.chunk == self.chunks.len() {
+                self.chunks.push(Placed::new(device, BLOCKS_CHUNK)?);
+                self.used = 0;
+            }
+            let base = self.chunks[self.chunk].base();
+            let at = (base + self.used).next_multiple_of(align);
+            if at + size <= base + BLOCKS_CHUNK {
+                self.used = at + size - base;
+                return Ok(at);
+            }
+            self.chunk += 1;
+            self.used = 0;
+        }
+    }
+
+    fn rewind(&mut self) {
+        self.chunk = 0;
+        self.used = 0;
+        self.large.clear();
+    }
+}
+
+/// A buffer placed on the `bytes` of title memory at `base` and registered.
+fn place(device: &ComPtr<Device>, base: u64, bytes: u64) -> windows::core::Result<ComPtr<Resource>> {
+    if !base.is_multiple_of(PAGE64K) {
+        return Err(windows::core::Error::new(windows::core::HRESULT(super::com::E_INVALIDARG), "memory not on a 64 KiB page"));
+    }
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: bytes,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        ..Default::default()
+    };
+    let buffer = ComPtr::new(Resource::placed_at(device.clone(), base, desc, super::states::GENERIC_READ, None)?);
+    if !register(&buffer) {
+        return Err(windows::core::Error::new(windows::core::HRESULT(super::com::E_OUTOFMEMORY), "the GPU address directory is full"));
+    }
+    Ok(buffer)
+}
+
+/// Title memory the allocator hands out: from the title's allocator, under the D3D allocator id, write-combined, on a
+/// 64 KiB page, as the console's d3d12 takes its memory; else a committed region of the Core's own. A buffer is placed
+/// on all of it and registered, so the directory and the registry know it; dropped before its memory.
+struct Placed {
+    buffer: ComPtr<Resource>,
+    _memory: Memory,
+}
+
+enum Memory {
+    Title { _block: title_alloc::Block },
+    Own { _region: Region },
+}
+
+impl Placed {
+    /// `bytes` (a multiple of 64 KiB) of title memory with a buffer on it: the title's allocator's when a buffer can be
+    /// placed there, else the Core's own, named once with why.
+    fn new(device: &ComPtr<Device>, bytes: u64) -> windows::core::Result<Placed> {
+        let attributes = title_alloc::attributes(0, Pages::K64, ALLOCATOR_D3D, 16, MemoryType::GraphicsWriteCombine, false);
+        if let Some(block) = title_alloc::alloc(bytes as usize, attributes) {
+            match place(device, block.base(), bytes) {
+                Ok(buffer) => return Ok(Placed { buffer, _memory: Memory::Title { _block: block } }),
+                Err(e) => super::failures::noted(
+                    "AllocateFromCommandAllocatorX (title memory a buffer can't be placed on: the Core's own instead)",
+                    || format!("{bytes:#x} bytes at {:#x}: {e}", block.base()),
+                ),
+            }
+        }
+        let mut region = Region::reserve(None, bytes as usize, Owner::TitleGraphics)?;
+        region.commit(0, bytes as usize, Protect::ReadWrite)?;
+        let buffer = place(device, region.base(), bytes)?;
+        Ok(Placed { buffer, _memory: Memory::Own { _region: region } })
+    }
+
+    fn base(&self) -> u64 {
+        self.buffer.inner.address
+    }
+}
+
 #[derive(Default)]
 struct Loose {
     newest: HashMap<(u64, bool), LooseTable>,
@@ -269,6 +388,8 @@ pub struct Allocator {
     /// GPU buffers its lists copy indirect arguments into ([`Allocator::gather_chunk`]).
     gather: Mutex<Gather>,
     stamps: Mutex<Stamps>,
+    /// What its lists' `AllocateFromCommandAllocatorX` hands out.
+    blocks: Mutex<Blocks>,
     /// Descriptor tables outside the shader-visible heaps its lists bound: the newest by address and kind, and the
     /// ones they replaced, which lists recorded before may still read; all given back when the title resets it.
     loose: Mutex<Loose>,
@@ -326,6 +447,7 @@ impl Allocator {
             held: Mutex::default(),
             gather: Mutex::default(),
             stamps: Mutex::default(),
+            blocks: Mutex::default(),
             loose: Mutex::default(),
         })
     }
@@ -389,6 +511,13 @@ impl Allocator {
         };
         let buffer = out.ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))?;
         Ok((buffer, charge(Owner::GpuObjects, Domain::Vram, size)))
+    }
+
+    /// `size` bytes at a multiple of `align` (a power of two) that the title writes and the GPU reads at the same
+    /// address until the allocator is reset: its address.
+    pub fn allocate(&self, size: u64, align: u64) -> windows::core::Result<u64> {
+        let _scope = owner_scope(Owner::GpuObjects);
+        self.blocks.lock().unwrap_or_else(|e| e.into_inner()).take(&self.device, size, align)
     }
 
     /// A timestamp query of its own until the allocator is reset: its heap and index.
@@ -459,6 +588,8 @@ unsafe extern "system" fn reset(p: This) -> Hresult {
                 unsafe { (*p).inner.free_loose() };
                 // SAFETY: as above.
                 unsafe { (*p).inner.stamps.lock().unwrap_or_else(|e| e.into_inner()).used = 0 };
+                // SAFETY: as above.
+                unsafe { (*p).inner.blocks.lock().unwrap_or_else(|e| e.into_inner()).rewind() };
                 S_OK
             }
             Err(e) => e.code().0,

@@ -5088,6 +5088,99 @@ mod compute {
         crate::xs::entry::tests::assert_no_debug_errors();
     }
 
+    /// `AllocateFromCommandAllocatorX` hands out memory at its alignment that the title writes with the CPU and a
+    /// translated program reads at the same address; a reset hands the same memory out again, a request larger than a
+    /// chunk gets its own, and an alignment that isn't a power of two gets none.
+    #[test]
+    fn memory_from_the_allocator_is_written_by_the_cpu_and_read_by_the_gpu_at_one_address() {
+        use crate::xs::allocator::BLOCKS_CHUNK;
+        let Some(d) = title_device() else { return };
+        let (q, alloc, f) = (queue(&d, DIRECT), allocator(&d, DIRECT), fence(&d));
+        let l = list(&d, DIRECT, &alloc);
+        let raw = l.as_raw();
+        type Allocate = unsafe extern "system" fn(*mut c_void, u32, u32) -> *mut c_void;
+        let allocate: Allocate = call(raw, "AllocateFromCommandAllocatorX");
+        // SAFETY: the method's shape.
+        let get = |size: u32, align: u32| unsafe { allocate(raw, size, align) } as u64;
+        let first = get(40, 16);
+        let second = get(256, 256);
+        assert!(first != 0 && first.is_multiple_of(16));
+        assert!(second.is_multiple_of(256) && second >= first + 40, "{first:#x} then {second:#x}");
+        assert_eq!(get(4, 3), 0, "an alignment that isn't a power of two");
+        let large = get(BLOCKS_CHUNK as u32 * 2, 16);
+        assert_ne!(large, 0);
+        // SAFETY: the allocation's last byte, the title's to write.
+        unsafe { *((large + BLOCKS_CHUNK * 2 - 1) as *mut u8) = 1 };
+        assert!(crate::xs::resource::buffer_at(second).is_some(), "the memory is a buffer the registry knows");
+
+        // SAFETY: 256 bytes the allocator handed out.
+        let words = unsafe { std::slice::from_raw_parts_mut(second as *mut u32, 64) };
+        for (i, w) in words.iter_mut().enumerate() {
+            *w = 2000 + i as u32;
+        }
+        if let Some(lacks) = host_lacks() {
+            super::skip(&format!("the host can't run translated programs ({lacks})"));
+            return;
+        }
+        let mut a = Asm::new();
+        a.v("v_lshlrev_b32", 1, &[Int(2), Vgpr(0)]);
+        a.global("global_load_dword", 2, 0, 1, Some(Sgpr(0)), 0);
+        a.inst(xsemu_shader::testing::op("s_waitcnt"), xsemu_shader::isa::Fields::Sopp { simm16: 0 });
+        a.v("v_add_nc_u32", 2, &[Int(1), Vgpr(2)]);
+        a.global("global_store_dword", 0, 2, 1, Some(Sgpr(2)), 0);
+        let program = NativeProgram {
+            layout: vec![RootParam {
+                root: RootType::Constants,
+                table_offset_dwords: 0,
+                sgprs: 4,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            }],
+            io: StageIo::Cs(ComputeIo { rsrc2: 4 << 1, threads: [64, 1, 1] }),
+            code: a.finish(),
+            ..store_ids()
+        };
+        let cs = container(&program);
+        let root = signature(&d);
+        let create: Create = call(d.as_raw(), "CreateComputePipelineState");
+        let mut out = std::ptr::null_mut();
+        // SAFETY: the method's shape.
+        let pipeline = take(unsafe { create(d.as_raw(), &desc(&root, &cs), &IID_PIPELINE_STATE, &mut out) }, out);
+        let output = committed(&d, D3D12_HEAP_TYPE_DEFAULT, &buffer_uav(256), 0x8);
+        let back = committed(&d, D3D12_HEAP_TYPE_READBACK, &buffer(256), 0x400);
+        let to = gpu_address(&output);
+        let set_signature: unsafe extern "system" fn(*mut c_void, *mut c_void) = call(raw, "SetComputeRootSignature");
+        let set_constants: unsafe extern "system" fn(*mut c_void, u32, u32, *const u32, u32) = call(raw, "SetComputeRoot32BitConstants");
+        let set_pipeline: unsafe extern "system" fn(*mut c_void, *mut c_void) = call(raw, "SetPipelineState");
+        let dispatch: unsafe extern "system" fn(*mut c_void, u32, u32, u32) = call(raw, "Dispatch");
+        // SAFETY: the methods' shapes, with the test's objects.
+        unsafe {
+            set_pipeline(raw, pipeline.as_raw());
+            set_signature(raw, root.as_raw());
+            set_constants(raw, 0, 4, [second as u32, (second >> 32) as u32, to as u32, (to >> 32) as u32].as_ptr(), 0);
+            dispatch(raw, 1, 1, 1);
+        }
+        transition(&l, &output, 0x8, 0x800);
+        let copy: unsafe extern "system" fn(*mut c_void, *mut c_void, u64, *mut c_void, u64, u64) = call(raw, "CopyBufferRegion");
+        // SAFETY: as above.
+        unsafe { copy(raw, back.as_raw(), 0, output.as_raw(), 0, 256) };
+        assert_eq!(close(&l), S_OK);
+        execute(&q, &[&l]);
+        signal(&q, &f, 1);
+        wait_cpu(&f, 1);
+        // SAFETY: a mapped readback buffer of 256 bytes the GPU is done with.
+        let got = unsafe { std::slice::from_raw_parts(map(&back).cast::<u32>(), 64) };
+        let want: Vec<u32> = (0..64).map(|i| 2001 + i).collect();
+        assert_eq!(got, &want[..]);
+
+        assert_eq!(simple(&alloc, "Reset"), S_OK);
+        assert_eq!(reset(&l, &alloc), S_OK);
+        assert_eq!(get(40, 16), first, "a reset hands the same memory out again");
+        assert_eq!(close(&l), S_OK);
+        crate::xs::entry::tests::assert_no_debug_errors();
+    }
+
     /// A program reaching its memory as a title's does: the V# from its descriptor table, read from the heap's own
     /// bytes through the address directory, then a buffer store through it.
     #[test]
