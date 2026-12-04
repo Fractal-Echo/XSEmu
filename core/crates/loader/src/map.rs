@@ -4,6 +4,8 @@
 //! The unwind table is registered last, so a mapping that fails never leaves it pointing at freed
 //! memory.
 
+use std::sync::RwLock;
+
 use xsemu_memory::{Protect, Region};
 use xsemu_telemetry::Owner;
 
@@ -16,6 +18,16 @@ use crate::pe::{Dir, Error, Pe, Section};
 use crate::{ExportTable, Laid, Loaded, Resolver};
 
 const RUNTIME_FUNCTION_SIZE: u32 = 12;
+
+/// The title images mapped now, as base and size: the host's loader never saw them, so the kernel asks here which
+/// image holds an address (`RtlPcToFileHeader`).
+static IMAGES: RwLock<Vec<(u64, u64)>> = RwLock::new(Vec::new());
+
+/// The base of the mapped title image that holds `address`, if one does.
+pub fn image_holding(address: u64) -> Option<u64> {
+    let images = IMAGES.read().unwrap_or_else(|e| e.into_inner());
+    images.iter().find(|&&(base, len)| address >= base && address - base < len).map(|&(base, _)| base)
+}
 
 /// A title image mapped in this process. Dropping it removes the unwind table and releases the
 /// address space.
@@ -43,6 +55,8 @@ impl Mapped {
 
 impl Drop for Mapped {
     fn drop(&mut self) {
+        let base = self.region.base();
+        IMAGES.write().unwrap_or_else(|e| e.into_inner()).retain(|&(b, _)| b != base);
         if let Some(table) = self.table {
             // SAFETY: the table was registered by `map` and is removed once, before the region goes.
             unsafe {
@@ -143,7 +157,10 @@ impl Staged {
             Err(error) => return Err(Held { error, _region: region }),
         };
         match protect_and_register(pe, &region, unwind) {
-            Ok(table) => Ok(Mapped { loaded, at_preferred_base, unwind_entries: unwind.map_or(0, |u| u.1), table, region }),
+            Ok(table) => {
+                IMAGES.write().unwrap_or_else(|e| e.into_inner()).push((region.base(), region.len() as u64));
+                Ok(Mapped { loaded, at_preferred_base, unwind_entries: unwind.map_or(0, |u| u.1), table, region })
+            }
             Err(error) => Err(Held { error, _region: region }),
         }
     }
@@ -243,6 +260,8 @@ mod tests {
         let found = unsafe { RtlLookupFunctionEntry(base + u64::from(first), &mut image_base, None) };
         assert!(!found.is_null(), "the unwind table is registered");
         assert_eq!(image_base, base);
+        let last = base + u64::from(pe.size_of_image) - 1;
+        assert_eq!((image_holding(base), image_holding(last), image_holding(last + 1)), (Some(base), Some(base), None));
 
         let early = reserve(&pe).unwrap();
         assert!(!early.at_preferred_base, "the first copy holds the preferred base");
@@ -259,5 +278,6 @@ mod tests {
         // SAFETY: a lookup in the registered tables.
         let gone = unsafe { RtlLookupFunctionEntry(base + u64::from(first), &mut image_base, None) };
         assert!(gone.is_null(), "dropping the mapping removes its unwind table");
+        assert_eq!(image_holding(base), None, "and its place among the mapped images");
     }
 }

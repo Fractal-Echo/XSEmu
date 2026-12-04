@@ -43,7 +43,29 @@ pub fn exports() -> Vec<Export> {
         ("DisableThreadLibraryCalls", disable_thread_library_calls as *const () as u64),
     ];
     let families = ["api-ms-win-core-libraryloader", "kernel32", "kernelbase"];
-    families.iter().flat_map(|&family| functions.iter().map(move |&(name, address)| Export { family, name, address })).collect()
+    let rtl = ["api-ms-win-core-rtlsupport", "kernel32", "kernelbase", "ntdll"].map(|family| Export {
+        family,
+        name: "RtlPcToFileHeader",
+        address: rtl_pc_to_file_header as *const () as u64,
+    });
+    families.iter().flat_map(|&family| functions.iter().map(move |&(name, address)| Export { family, name, address })).chain(rtl).collect()
+}
+
+/// `RtlPcToFileHeader(pc, base out)`: the base of the image that holds `pc`, or null. A title image the Core mapped
+/// answers here, since the host's loader never saw it; MSVC's runtime asks this of a C++ exception's throw
+/// information to find the image its offsets are relative to, and without it a title's exceptions can't be caught.
+/// Any other address goes to the host.
+unsafe extern "system" fn rtl_pc_to_file_header(pc: *const core::ffi::c_void, base: *mut *mut core::ffi::c_void) -> *mut core::ffi::c_void {
+    let found = match xsemu_loader::map::image_holding(pc as u64) {
+        Some(b) => b as *mut core::ffi::c_void,
+        // SAFETY: the title's arguments, passed on as the host function takes them.
+        None => return unsafe { windows::Win32::System::Diagnostics::Debug::RtlPcToFileHeader(pc, base) },
+    };
+    if !base.is_null() {
+        // SAFETY: the title's out pointer.
+        unsafe { *base = found };
+    }
+    found
 }
 
 fn fail<T: Default>(code: u32) -> T {
@@ -402,6 +424,16 @@ mod tests {
             (1, 1),
             "its TLS callback and DllMain ran once"
         );
+
+        let mut held = std::ptr::null_mut();
+        // SAFETY: an address inside the DLL just mapped, and an out pointer of ours.
+        let found = unsafe { rtl_pc_to_file_header((first + 0x1040) as *const _, &mut held) } as u64;
+        assert_eq!((found, held as u64), (first, first), "a title image's address is in that image");
+        let ours = rtl_pc_to_file_header as *const core::ffi::c_void;
+        // SAFETY: an address in this test's own executable, which the host loaded.
+        let host = unsafe { rtl_pc_to_file_header(ours, &mut held) } as u64;
+        // SAFETY: the host's handle of this process's executable.
+        assert_eq!(host, unsafe { GetModuleHandleW(None) }.unwrap().0 as u64, "any other address is the host's");
 
         assert_eq!(get_module_handle_w(std::ptr::null()), 0x7ff0_0000_0000, "NULL is the title's executable");
         assert_eq!(get_module_handle_a(c"game.exe".as_ptr().cast()), 0x7ff0_0000_0000);
