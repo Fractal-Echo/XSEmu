@@ -364,8 +364,10 @@ pub fn constant(sources: &Sources, block: BlockId, index: usize, first: u8, dwor
 }
 
 /// The value of `reg` as instruction `index` of block `block` reads it, where the program makes it from constants:
-/// moves (`s_mov_b32`, `s_mov_b64`, `s_movk_i32`), `s_not_b32`, `s_brev_b32`, `s_bfm_b32` and the 32-bit bitwise,
-/// shift and arithmetic operations, of constants or of SGPRs that are themselves such values.
+/// moves (`s_mov_b32`, `s_mov_b64`, `s_movk_i32`), `s_not_b32`, `s_brev_b32`, `s_bfm_b32`, the 32-bit bitwise, shift
+/// and arithmetic operations, and their 64-bit forms (`s_not_b64`, `s_bfm_b64`, the 64-bit bitwise operations and
+/// shifts, a register their 64-bit result's low or high half), of constants or of SGPRs that are themselves such
+/// values.
 fn folded(sources: &Sources, block: BlockId, index: usize, reg: u8, depth: u32) -> Option<u32> {
     if depth > 16 {
         return None;
@@ -381,7 +383,40 @@ fn folded(sources: &Sources, block: BlockId, index: usize, reg: u8, depth: u32) 
         Operand::Sgpr(x) => folded(sources, b, i, x, depth + 1),
         _ => wide(o).map(|v| v as u32),
     };
+    let pair = |o: &Operand| match *o {
+        Operand::Sgpr(x) => {
+            Some(u64::from(folded(sources, b, i, x, depth + 1)?) | u64::from(folded(sources, b, i, x.wrapping_add(1), depth + 1)?) << 32)
+        }
+        _ => wide(o),
+    };
+    let half = |d: &Operand, v: u64| match *d {
+        Operand::Sgpr(d) if at == d => Some(v as u32),
+        Operand::Sgpr(d) if at == d.wrapping_add(1) => Some((v >> 32) as u32),
+        _ => None,
+    };
     match (inst.op.name(), &inst.fields) {
+        ("s_bfm_b64", Fields::Sop2 { sdst, src0, src1 }) => {
+            let (x, y) = (value(src0)?, value(src1)?);
+            half(sdst, ((1u64 << (x & 63)) - 1) << (y & 63))
+        }
+        ("s_not_b64", Fields::Sop1 { sdst, src0 }) => half(sdst, !pair(src0)?),
+        (name @ ("s_and_b64" | "s_or_b64" | "s_xor_b64" | "s_andn2_b64" | "s_orn2_b64"), Fields::Sop2 { sdst, src0, src1 }) => {
+            let (x, y) = (pair(src0)?, pair(src1)?);
+            half(
+                sdst,
+                match name {
+                    "s_and_b64" => x & y,
+                    "s_or_b64" => x | y,
+                    "s_xor_b64" => x ^ y,
+                    "s_andn2_b64" => x & !y,
+                    _ => x | !y,
+                },
+            )
+        }
+        (name @ ("s_lshl_b64" | "s_lshr_b64"), Fields::Sop2 { sdst, src0, src1 }) => {
+            let (x, y) = (pair(src0)?, value(src1)? & 63);
+            half(sdst, if name == "s_lshl_b64" { x << y } else { x >> y })
+        }
         ("s_mov_b32", Fields::Sop1 { src0, .. }) => value(src0),
         ("s_movk_i32", Fields::Sopk { simm16, .. }) => Some(i32::from(*simm16 as i16) as u32),
         ("s_mov_b64", Fields::Sop1 { sdst: Operand::Sgpr(d), src0 }) => {
