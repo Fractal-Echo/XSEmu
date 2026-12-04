@@ -524,7 +524,7 @@ mod resources {
         assert_eq!(host.Format, DXGI_FORMAT_R32_TYPELESS);
         assert!(!host.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS));
         let (viewed, _, writable) = crate::xs::resource::target_at(gpu_address(&depth), false).unwrap();
-        assert_eq!((viewed.host_format, viewed.viewed.format, writable), (39, 40, false));
+        assert_eq!((viewed.host_format, viewed.viewed.format, writable.is_some()), (39, 40, false));
 
         let heap_desc = D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_DSV, NumDescriptors: 1, ..Default::default() };
         let create: unsafe extern "system" fn(*mut c_void, *const D3D12_DESCRIPTOR_HEAP_DESC, *const Guid, *mut *mut c_void) -> Hresult =
@@ -4993,6 +4993,7 @@ mod compute {
         let upload = committed(&d, D3D12_HEAP_TYPE_UPLOAD, &buffer(256), 0xac3);
         let kinds = |list: &[Barrier]| {
             barriers(list.len() as u32, list.as_ptr())
+                .first()
                 .iter()
                 .map(|b| match b.Type {
                     D3D12_RESOURCE_BARRIER_TYPE_TRANSITION => {
