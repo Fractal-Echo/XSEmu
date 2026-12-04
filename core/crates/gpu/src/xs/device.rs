@@ -78,7 +78,7 @@ pub struct Device {
     /// The resources behind placed raw views.
     raw_views: Mutex<RawViews<ComPtr<Resource>, Work>>,
     /// Every queue's submits, by which retired raw-view textures are released.
-    queues: Mutex<Vec<Weak<Submitted>>>,
+    queues: Mutex<Vec<Arc<Submitted>>>,
     /// The device's DXGI view, made when the title first asks for it.
     dxgi: OnceLock<ComPtr<DxgiDevice>>,
     /// The binding contract's host root signature, made with the first pipeline (`pipeline::host_root`).
@@ -144,6 +144,12 @@ impl Device {
         if views.holds(address, &key, buffer) {
             return;
         }
+        // A view of a texture the title made there as it describes sees the title's own, whose writes it must see.
+        // SAFETY: as above.
+        let same = |r: &ComPtr<Resource>| unsafe { std::mem::transmute_copy::<D3D12_RESOURCE_DESC, Desc>(&r.inner.desc) } == key;
+        if !buffer && super::resource::texture_at(address).is_some_and(|r| same(&r)) {
+            return;
+        }
         let _scope = owner_scope(Owner::GpuObjects);
         let _placing = super::resource::placing();
         match Resource::placed_at(device, address, *desc, 0, None) {
@@ -160,14 +166,14 @@ impl Device {
 
     /// Notes a new queue's submits, which retired raw-view textures wait for.
     pub fn add_queue(&self, submitted: &Arc<Submitted>) {
-        let mut queues = self.queues.lock().unwrap_or_else(|e| e.into_inner());
-        queues.retain(|q| q.strong_count() > 0);
-        queues.push(Arc::downgrade(submitted));
+        self.queues.lock().unwrap_or_else(|e| e.into_inner()).push(submitted.clone());
     }
 
-    /// What every live queue has been given so far.
+    /// What every queue has been given so far: a queue the title released counts until the GPU is done with its work.
     fn submitted_now(&self) -> Work {
-        self.queues.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(Weak::upgrade).map(|q| q.now()).collect()
+        let mut queues = self.queues.lock().unwrap_or_else(|e| e.into_inner());
+        queues.retain(|q| Arc::strong_count(q) > 1 || !q.done());
+        queues.iter().map(|q| q.now()).collect()
     }
 
     /// Brings every mirrored heap's host descriptors up to date with what the title wrote into

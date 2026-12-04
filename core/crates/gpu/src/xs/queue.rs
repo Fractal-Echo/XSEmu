@@ -149,6 +149,12 @@ impl Submitted {
     pub fn now(&self) -> (ID3D12Fence, u64) {
         (self.fence.clone(), self.issued.load(Ordering::Acquire))
     }
+
+    /// Whether the GPU has finished everything given to the queue.
+    pub fn done(&self) -> bool {
+        // SAFETY: a plain query on a live fence.
+        (unsafe { self.fence.GetCompletedValue() }) >= self.issued.load(Ordering::Acquire)
+    }
 }
 
 /// How often an idle submit thread reads its queue's finished timestamps.
@@ -515,8 +521,8 @@ unsafe extern "system" fn execute_lists(p: This, count: u32, lists: *const *mut 
             Err(e) => eprintln!("xsemu-core: d3d12_xs: ExecuteCommandLists: {e}"),
         }
     }
-    q.send(Op::Execute(batches));
     let n = q.submitted.issued.fetch_add(1, Ordering::AcqRel) + 1;
+    q.send(Op::Execute(batches));
     q.send(Op::Signal(q.submitted.fence.clone(), n));
 }
 
