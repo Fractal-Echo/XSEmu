@@ -328,7 +328,10 @@ fn place(device: &ComPtr<Device>, base: u64, bytes: u64) -> windows::core::Resul
     };
     let buffer = ComPtr::new(Resource::placed_at(device.clone(), base, desc, super::states::GENERIC_READ, None)?);
     if !register(&buffer) {
-        return Err(windows::core::Error::new(windows::core::HRESULT(super::com::E_OUTOFMEMORY), "the GPU address directory is full"));
+        return Err(windows::core::Error::new(
+            windows::core::HRESULT(super::com::E_OUTOFMEMORY),
+            "the bindless heap or the GPU address directory is full",
+        ));
     }
     Ok(buffer)
 }
