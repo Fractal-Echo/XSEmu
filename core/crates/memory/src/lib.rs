@@ -12,6 +12,7 @@ pub mod diag {
     pub static RESET: AtomicU64 = AtomicU64::new(0);
     pub static DECOMMIT: AtomicU64 = AtomicU64::new(0);
     pub static RELEASE: AtomicU64 = AtomicU64::new(0);
+    pub static CORE_VIEW_PAGES: AtomicU64 = AtomicU64::new(0);
 }
 pub mod console;
 pub mod core_view;

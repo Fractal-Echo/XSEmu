@@ -903,13 +903,14 @@ fn diag_report() {
             let pages = remapped - DIAG_REMAPPED.swap(remapped, std::sync::atomic::Ordering::Relaxed);
             let d = |c: &std::sync::atomic::AtomicU64| c.swap(0, std::sync::atomic::Ordering::Relaxed);
             eprintln!(
-                "xsemu-core: fill diag: process faults {} in {} ms, {fills} of them in fills; access violations {av}, guard pages {guard}; remapped pages {pages}; title MB committed {}, reset {}, decommitted {}, releases {}",
+                "xsemu-core: fill diag: process faults {} in {} ms, {fills} of them in fills; access violations {av}, guard pages {guard}; remapped pages {pages}; title MB committed {}, reset {}, decommitted {}, releases {}; core view pages {}",
                 now - before,
                 at.elapsed().as_millis(),
                 d(&xsemu_memory::diag::COMMIT) >> 20,
                 d(&xsemu_memory::diag::RESET) >> 20,
                 d(&xsemu_memory::diag::DECOMMIT) >> 20,
-                d(&xsemu_memory::diag::RELEASE)
+                d(&xsemu_memory::diag::RELEASE),
+                d(&xsemu_memory::diag::CORE_VIEW_PAGES)
             );
             *last = Some((std::time::Instant::now(), now));
         }
@@ -987,15 +988,13 @@ fn region(at: usize) -> String {
 
 fn ws_watch() {
     use windows::Win32::System::ProcessStatus::{InitializeProcessForWsWatch, K32GetWsChangesEx, PSAPI_WS_WATCH_INFORMATION_EX};
-    use windows::Win32::System::Threading::{GetCurrentProcessId, OpenProcess, PROCESS_QUERY_INFORMATION, PROCESS_SET_INFORMATION, PROCESS_VM_READ};
-    // SAFETY: this process, by id.
-    let process = match unsafe { OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_SET_INFORMATION | PROCESS_VM_READ, false, GetCurrentProcessId()) } {
-        Ok(h) => h,
-        Err(e) => {
-            eprintln!("xsemu-core: ws diag: no handle: {e}");
-            return;
-        }
-    };
+    use windows::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE};
+    let mut process = HANDLE::default();
+    // SAFETY: a real handle to this process from its own pseudo-handle, with the same access.
+    if let Err(e) = unsafe { DuplicateHandle(GetCurrentProcess(), GetCurrentProcess(), GetCurrentProcess(), &mut process, 0, false, DUPLICATE_SAME_ACCESS) } {
+        eprintln!("xsemu-core: ws diag: no handle: {e}");
+        return;
+    }
     // SAFETY: this process.
     if let Err(e) = unsafe { InitializeProcessForWsWatch(process) } {
         eprintln!("xsemu-core: ws diag: no watch: {e}");

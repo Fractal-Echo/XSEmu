@@ -671,6 +671,7 @@ impl Physical {
     /// each page committed: the address, or the host's error. Write tracking learns each page as
     /// an address of its memory.
     fn core_view(&mut self, pages: &[u64]) -> Result<u64, u32> {
+        xsemu_memory::diag::CORE_VIEW_PAGES.fetch_add(pages.len() as u64, Ordering::Relaxed);
         let len = pages.len() as u64 * PAGE;
         // SAFETY: reserves a placeholder of the Core's own, as long as the pages.
         let base = unsafe { VirtualAlloc2(None, None, len as usize, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS.0, None) } as u64;
