@@ -4,14 +4,14 @@
 //! (a table of raw V#s over the rest, which holds values of one kind) and seeded user data: of `XSEMU_PARTS_SEARCH` (48)
 //! seeds, the one under which the reference interpreter runs the most of the program's instructions.
 //!
-//! The reference interpreter (`xsemu_shader::testing::reference`) runs each over the same memory; then, on the first
-//! hardware adapter with `XSEMU_DISPATCH_HARDWARE` (and on WARP too with `XSEMU_PARTS_WARP`, else WARP alone), the
-//! whole program, which the GPU may refuse, and each cut's parts. Dump and memory dwords are compared with the
-//! reference's, floats within `XSEMU_PARTS_ULPS` (4) units in the last place, and a cut fails where its parts differ
-//! from the reference in more dwords than the whole program does on that device (in any, where the whole is refused);
-//! parts the host refuses (0x8007000E) are reported, not failed. Each capture's line says how many of its
-//! instructions the reference ran, which bounds what the comparison covers.
-//! WARP takes minutes to compile programs of this size, so it's opt-in.
+//! The reference interpreter (`xsemu_shader::testing::reference`) drives that search, and its dump and memory are
+//! printed against each run. The check itself is on one device at a time: the first hardware adapter with
+//! `XSEMU_DISPATCH_HARDWARE` (and WARP too with `XSEMU_PARTS_WARP`, else WARP alone, which takes minutes to compile
+//! programs of this size). Each cut's parts must match the whole program on that device, or where the host refuses
+//! the whole program, the first cut it takes: dump and memory dwords, floats within `XSEMU_PARTS_ULPS` (4) units in the
+//! last place. The reference reads a T# from memory where the host reads its view, so against the reference only
+//! programs whose path takes no image agree. Parts the host refuses (0x8007000E) are reported, not failed. Each
+//! capture's line says how many of its instructions the reference ran, which bounds what the comparison covers.
 //! Each run prints its seconds as it starts and ends. The captures never leave the machine:
 //! the output names programs by their place in the list and their size.
 //!
@@ -139,6 +139,9 @@ fn written(native: &NativeProgram, most: usize) -> Vec<Operand> {
 /// A run's dump and the title memory after it.
 type Ran = (Vec<u32>, Vec<u8>);
 
+/// What a run is compared with: dump and memory dwords, `None` where nothing is expected.
+type Expected = (Vec<Option<u32>>, Vec<Option<u32>>);
+
 struct Setup {
     user_data: Vec<u32>,
     memory: Vec<u8>,
@@ -264,24 +267,28 @@ fn captured_programs_in_parts_compute_what_the_whole_does() {
             best.ok_or(last)
         });
         let (e, setup, want) = match found {
-            Ok(found) => found,
-            Err(e) => {
-                println!("{name}: the reference interpreter refused it: {e}");
+            Ok((e, setup, want)) => (e, setup, Some(want)),
+            Err(why) => {
+                println!("{name}: the reference interpreter refused it: {why}");
                 println!("  its operations: {}", operations(&native.code).0);
                 unchecked += 1;
-                continue;
+                let e = Env::of(n as u64 + 1);
+                let setup = Setup { user_data: e.user_data(&native), memory: e.memory(), out_bytes };
+                (e, setup, None)
             }
         };
-        println!("{name}: the furthest seed is {e:?}");
-        let want_memory: Vec<Option<u32>> = want.memory.first().map(|m| words(m).into_iter().map(Some).collect()).unwrap_or_default();
-        let defined = want.dump.iter().flatten().count();
-        let written = words(&setup.memory).iter().zip(&want_memory).filter(|(a, b)| Some(**a) != **b).count();
-        let instructions = operations(&native.code).1;
-        println!(
-            "{name}: the reference runs {} of {instructions} instructions, defines {defined} of {} dump dwords and writes {written} memory dwords",
-            want.visited,
-            want.dump.len()
-        );
+        let want = want.map(|want| {
+            let memory: Vec<Option<u32>> = want.memory.first().map(|m| words(m).into_iter().map(Some).collect()).unwrap_or_default();
+            let defined = want.dump.iter().flatten().count();
+            let written = words(&setup.memory).iter().zip(&memory).filter(|(a, b)| Some(**a) != **b).count();
+            println!(
+                "{name}: under {e:?} the reference runs {} of {} instructions, defines {defined} of {} dump dwords and writes {written} memory dwords",
+                want.visited,
+                operations(&native.code).1,
+                want.dump.len()
+            );
+            (want.dump, memory)
+        });
         let whole = translate_dumping_known(&native, &dump, &Known::default());
         let splits: Vec<Split> = pieces
             .iter()
@@ -291,19 +298,27 @@ fn captured_programs_in_parts_compute_what_the_whole_does() {
                     .ok()
             })
             .collect();
+        let some = |ran: &Ran| -> Expected { (ran.0.iter().copied().map(Some).collect(), words(&ran.1).into_iter().map(Some).collect()) };
         for &device in &devices {
-            let compare = |ran: &Ran| (differ(&ran.0, &want.dump, ulps), differ(&words(&ran.1), &want_memory, ulps));
-            let mut baseline = None;
+            let mut baseline: Option<(String, Expected)> = None;
+            let report = |at: &str, ran: &Ran, against: &str, (dump, memory): &Expected| {
+                let ((d, df), (m, mf)) = (differ(&ran.0, dump, ulps), differ(&words(&ran.1), memory, ulps));
+                println!("  {at} against {against}: dump {d} differ ({df} far), memory {m} differ ({mf} far)");
+                df + mf
+            };
             match &whole {
-                Ok(whole) => match timed(&format!("{name} whole on {}", device.caps.adapter), || setup.run(device, &[&whole.container], 0))
-                {
-                    Ok(ran) => {
-                        let ((d, df), (m, mf)) = compare(&ran);
-                        println!("  {name} whole on {}: dump {d} differ ({df} far), memory {m} differ ({mf} far)", device.caps.adapter);
-                        baseline = Some(df + mf);
+                Ok(whole) => {
+                    let at = format!("{name} whole on {}", device.caps.adapter);
+                    match timed(&at, || setup.run(device, &[&whole.container], 0)) {
+                        Ok(ran) => {
+                            if let Some(want) = &want {
+                                report(&at, &ran, "the reference", want);
+                            }
+                            baseline = Some(("the whole".into(), some(&ran)));
+                        }
+                        Err(e) => println!("  {at}: {}", e.chars().take(160).collect::<String>()),
                     }
-                    Err(e) => println!("  {name} whole on {}: {}", device.caps.adapter, e.chars().take(160).collect::<String>()),
-                },
+                }
                 Err(e) => println!("  {name} whole: refused by the translator: {e}"),
             }
             for split in &splits {
@@ -311,10 +326,16 @@ fn captured_programs_in_parts_compute_what_the_whole_does() {
                 let at = format!("{name} in {} parts ({sizes:?} KiB) on {}", split.parts.len(), device.caps.adapter);
                 match timed(&at, || setup.run_split(device, split)) {
                     Ok(ran) => {
-                        let ((d, df), (m, mf)) = compare(&ran);
-                        println!("  {at}: dump {d} differ ({df} far), memory {m} differ ({mf} far)");
-                        if df + mf > baseline.unwrap_or(0) {
-                            failures.push(at);
+                        if let Some(want) = &want {
+                            report(&at, &ran, "the reference", want);
+                        }
+                        match &baseline {
+                            Some((what, base)) => {
+                                if report(&at, &ran, what, base) > 0 {
+                                    failures.push(format!("{at} against {what}"));
+                                }
+                            }
+                            None => baseline = Some((format!("{} parts", split.parts.len()), some(&ran))),
                         }
                     }
                     Err(e) if e.contains("0x8007000E") => println!("  {at}: refused by the host"),
@@ -329,7 +350,7 @@ fn captured_programs_in_parts_compute_what_the_whole_does() {
     println!("{unchecked} captures the reference interpreter couldn't run");
     assert!(
         failures.is_empty(),
-        "{} runs in parts differ from the reference more than the whole does:\n{}",
+        "{} runs in parts differ from the whole program (or the first cut the host took) on the same device:\n{}",
         failures.len(),
         failures.join("\n")
     );
