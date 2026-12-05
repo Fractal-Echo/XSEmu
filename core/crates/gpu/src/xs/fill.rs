@@ -900,6 +900,82 @@ fn diag_report() {
             *last = Some((std::time::Instant::now(), now));
         }
         Some(_) => {}
-        None => *last = Some((std::time::Instant::now(), now)),
+        None => {
+            *last = Some((std::time::Instant::now(), now));
+            let _ = xsemu_telemetry::thread::spawn("diag.ws-watch", xsemu_telemetry::thread::Role::Telemetry, ws_watch);
+        }
+    }
+}
+
+fn region(at: usize) -> String {
+    use windows::Win32::System::Memory::{MEM_IMAGE, MEM_MAPPED, MEM_PRIVATE};
+    let mut m = MEMORY_BASIC_INFORMATION::default();
+    // SAFETY: queries this process's own address space into `m`.
+    if unsafe { VirtualQuery(Some(at as *const c_void), &mut m, size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 {
+        return "?".into();
+    }
+    let kind = match m.Type {
+        MEM_IMAGE => "image",
+        MEM_MAPPED => "mapped",
+        MEM_PRIVATE => "private",
+        _ => "other",
+    };
+    let base = m.AllocationBase as usize;
+    let image = if m.Type == MEM_IMAGE {
+        let mut name = [0u16; 260];
+        // SAFETY: the image's base as its module handle, the name into `name`.
+        let n = unsafe {
+            windows::Win32::System::LibraryLoader::GetModuleFileNameW(Some(windows::Win32::Foundation::HMODULE(base as *mut c_void)), &mut name)
+        } as usize;
+        let full = String::from_utf16_lossy(&name[..n]);
+        full.rsplit(['\\', '/']).next().unwrap_or("").to_string()
+    } else {
+        String::new()
+    };
+    let prot = m.Protect.0;
+    if image.is_empty() { format!("{kind}@{base:#x} p{prot:#x}") } else { format!("{image}+{:#x}", at - base) }
+}
+
+fn ws_watch() {
+    use windows::Win32::System::ProcessStatus::{InitializeProcessForWsWatch, K32GetWsChangesEx, PSAPI_WS_WATCH_INFORMATION_EX};
+    // SAFETY: this process.
+    if let Err(e) = unsafe { InitializeProcessForWsWatch(GetCurrentProcess()) } {
+        eprintln!("xsemu-core: ws diag: no watch: {e}");
+        return;
+    }
+    let mut buf = vec![PSAPI_WS_WATCH_INFORMATION_EX::default(); 1 << 16];
+    let mut counts: std::collections::HashMap<(String, String), u64> = std::collections::HashMap::new();
+    let (mut seen, mut full, mut started) = (0u64, 0u64, std::time::Instant::now());
+    let mut k = 0u64;
+    loop {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let mut cb = (buf.len() * size_of::<PSAPI_WS_WATCH_INFORMATION_EX>()) as u32;
+        // SAFETY: `buf` holds `cb` bytes.
+        let ok = unsafe { K32GetWsChangesEx(GetCurrentProcess(), buf.as_mut_ptr(), &mut cb) }.as_bool();
+        if !ok {
+            full += 1;
+        }
+        for r in buf.iter().take_while(|r| !r.BasicInfo.FaultingPc.is_null()) {
+            seen += 1;
+            k += 1;
+            if k.is_multiple_of(64) {
+                let pc = r.BasicInfo.FaultingPc as usize;
+                let va = r.BasicInfo.FaultingVa as usize & !1;
+                let pc = region(pc);
+                let pc = pc.split(" p").next().unwrap_or("").to_string();
+                let pc = match pc.split_once('+') { Some((m, off)) => format!("{m}+{:#x}", usize::from_str_radix(off.trim_start_matches("0x"), 16).unwrap_or(0) & !0xfff), None => pc };
+                *counts.entry((pc, region(va))).or_default() += 64;
+            }
+        }
+        buf.iter_mut().for_each(|r| *r = PSAPI_WS_WATCH_INFORMATION_EX::default());
+        if started.elapsed().as_secs() >= 10 {
+            let mut top: Vec<_> = counts.drain().collect();
+            top.sort_by(|a, b| b.1.cmp(&a.1));
+            eprintln!("xsemu-core: ws diag: {seen} faults in {} ms ({full} full drains)", started.elapsed().as_millis());
+            for ((pc, va), n) in top.into_iter().take(12) {
+                eprintln!("xsemu-core: ws diag:   {n} at {pc} on {va}");
+            }
+            (seen, full, started) = (0, 0, std::time::Instant::now());
+        }
     }
 }
