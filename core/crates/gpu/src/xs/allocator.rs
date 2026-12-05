@@ -328,7 +328,10 @@ fn place(device: &ComPtr<Device>, base: u64, bytes: u64) -> windows::core::Resul
     };
     let buffer = ComPtr::new(Resource::placed_at(device.clone(), base, desc, super::states::GENERIC_READ, None)?);
     if !register(&buffer) {
-        return Err(windows::core::Error::new(windows::core::HRESULT(super::com::E_OUTOFMEMORY), "the GPU address directory is full"));
+        return Err(windows::core::Error::new(
+            windows::core::HRESULT(super::com::E_OUTOFMEMORY),
+            "the bindless heap or the GPU address directory is full",
+        ));
     }
     Ok(buffer)
 }
@@ -397,11 +400,15 @@ pub struct Allocator {
     /// Descriptor tables outside the shader-visible heaps its lists bound: the newest by address and kind, and the
     /// ones they replaced, which lists recorded before may still read; all given back when the title resets it.
     loose: Mutex<Loose>,
+    /// The descriptors of the UAV clears its lists recorded ([`super::heaps::ClearViews::pair`]) and the host resources
+    /// they view, which may be retired before the lists run: given back and let go when the title resets it.
+    clears: Mutex<Vec<(u32, ID3D12Resource)>>,
 }
 
 impl Drop for Allocator {
     fn drop(&mut self) {
         self.free_loose();
+        self.free_clears();
     }
 }
 
@@ -454,6 +461,18 @@ impl Allocator {
         }
     }
 
+    /// Holds a UAV clear's descriptors and the resource they view until the reset.
+    pub fn hold_clear(&self, pair: u32, resource: ID3D12Resource) {
+        self.clears.lock().unwrap_or_else(|e| e.into_inner()).push((pair, resource));
+    }
+
+    fn free_clears(&self) {
+        let clears = std::mem::take(&mut *self.clears.lock().unwrap_or_else(|e| e.into_inner()));
+        if !clears.is_empty() {
+            self.device.inner.bindless.free_clears(clears.into_iter().map(|(pair, _)| pair).collect());
+        }
+    }
+
     fn free_loose(&self) {
         let loose = std::mem::take(&mut *self.loose.lock().unwrap_or_else(|e| e.into_inner()));
         for t in loose.newest.into_values().chain(loose.replaced) {
@@ -474,6 +493,7 @@ impl Allocator {
             stamps: Mutex::default(),
             blocks: Mutex::default(),
             loose: Mutex::default(),
+            clears: Mutex::default(),
         })
     }
 
@@ -619,6 +639,8 @@ unsafe extern "system" fn reset(p: This) -> Hresult {
                 unsafe { (*p).inner.gather.lock().unwrap_or_else(|e| e.into_inner()).rewind() };
                 // SAFETY: as above.
                 unsafe { (*p).inner.free_loose() };
+                // SAFETY: as above.
+                unsafe { (*p).inner.free_clears() };
                 // SAFETY: as above.
                 unsafe { (*p).inner.stamps.lock().unwrap_or_else(|e| e.into_inner()).used = 0 };
                 // SAFETY: as above.

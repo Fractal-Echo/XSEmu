@@ -354,6 +354,24 @@ impl Recorder {
         self.lock().current.as_ref().map(|s| f(s.list()))
     }
 
+    /// Records the UAV clear `views` with `f`: its own descriptors and the resource they view, which the list's
+    /// allocator then holds until its reset; with no recording list, gives the descriptors straight back. Whether it
+    /// was recorded.
+    pub fn record_clear(&self, views: &super::heaps::ClearViews, f: impl FnOnce(&ID3D12GraphicsCommandList)) -> bool {
+        let r = self.lock();
+        match (r.current.as_ref(), r.allocator.as_ref()) {
+            (Some(s), Some(a)) => {
+                f(s.list());
+                a.inner.hold_clear(views.pair, views.resource.clone());
+                true
+            }
+            _ => {
+                self.device.inner.bindless.free_clears(vec![views.pair]);
+                false
+            }
+        }
+    }
+
     /// Notes transitions of filled textures: at once on a list already executed while open,
     /// otherwise when it's submitted.
     pub fn transitions(&self, t: Vec<Transition>) {

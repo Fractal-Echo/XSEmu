@@ -462,7 +462,10 @@ impl Chunks {
             .ok();
         let bound = match &raw {
             Some(r) => Some(bindless.map_buffer(r, base, size, true).ok_or_else(|| {
-                windows::core::Error::new(windows::core::HRESULT(super::com::E_OUTOFMEMORY), "the GPU address directory is full")
+                windows::core::Error::new(
+                    windows::core::HRESULT(super::com::E_OUTOFMEMORY),
+                    "the bindless heap or the GPU address directory is full",
+                )
             })?),
             None => None,
         };
