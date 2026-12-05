@@ -216,10 +216,35 @@ pub struct BufferPlace {
 /// of `Bindings::known_runs` (`crate::binding`'s known runs): an access there whose range check bounds it by that range
 /// (its known word 3 says OOB_SELECT 3 and it has no index, or OOB_SELECT 0 and no SGPR offset) reads the entry's
 /// views instead of the directory.
+///
+/// `images_apart` says the binder found every pair of [`image_pairs`] at two different descriptors, so an image read
+/// beside a store reads its own view and the write view's copy of it (software filtering for a sample) isn't written.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Known {
     pub buffer_word3: Vec<(BufferPlace, u32)>,
     pub buffer_runs: Vec<(BufferPlace, u8)>,
+    pub images_apart: bool,
+}
+
+/// An image read and a store whose T#s are at fixed places (a root slot and a byte offset in its table or heap) of
+/// different root slots, so whether they are one descriptor depends on the tables bound: a read the translation checks
+/// against the store as it runs, unless [`Known::images_apart`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ImagePair {
+    pub read: (u32, i64),
+    pub store: (u32, i64),
+}
+
+/// Every [`ImagePair`] of `native`, each once; none where it can't be built.
+pub fn image_pairs(native: &NativeProgram) -> Vec<ImagePair> {
+    let code = native.code_with_exports(|_| ExportFormat::Abgr32);
+    let Ok(program) = Program::build(&code, native.stage, native.wave) else { return Vec::new() };
+    let sources = crate::ir::sources::Sources::new(&program);
+    let Ok((bounds, ..)) = images::bind(&sources, native, &mut |_| Some(0), false) else { return Vec::new() };
+    let mut pairs: Vec<ImagePair> = bounds.values().flat_map(images::pairs).collect();
+    pairs.sort_unstable();
+    pairs.dedup();
+    pairs
 }
 
 /// Where the V# of each buffer access (MUBUF, MTBUF) in `native` is read from, where it is read from one place: the
@@ -378,7 +403,7 @@ fn translate_with(
         }
     };
     let sources = crate::ir::sources::Sources::new(&program);
-    let (images, follows, mut constant_tables) = images::bind(&sources, native, &mut place)?;
+    let (images, follows, mut constant_tables) = images::bind(&sources, native, &mut place, known.images_apart)?;
     let known_word3: HashMap<(usize, usize), u32> = buffers_at(&sources, native)
         .into_iter()
         .filter_map(|(at, place)| known.buffer_word3.iter().find(|(p, _)| *p == place).map(|&(_, w)| (at, w)))

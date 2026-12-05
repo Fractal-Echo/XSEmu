@@ -291,19 +291,34 @@ pub(super) fn bind(
     sources: &Sources,
     native: &NativeProgram,
     statics: &mut PlaceSampler<'_>,
+    apart: bool,
 ) -> Result<(Bounds, Follows, Vec<ConstantTable>)> {
     let mut several = Vec::new();
     loop {
         let mut traced = Traced { several, ..Traced::default() };
-        match bind_with(sources, native, statics, &mut traced) {
+        match bind_with(sources, native, statics, apart, &mut traced) {
             Err(Refusal::Form(_, why)) if why == SEVERAL => several = traced.several,
             r => return r.map(|found| (found, traced.follows, traced.tables)),
         }
     }
 }
 
-/// [`bind`], with the tables of the parameters `traced.several` names at their constants' entries.
-fn bind_with(sources: &Sources, native: &NativeProgram, statics: &mut PlaceSampler<'_>, traced: &mut Traced) -> Result<Bounds> {
+/// The image pairs ([`super::ImagePair`]) a read's [`Bound`] makes: its place with each store's, where the read checks
+/// them as it runs and its own place is fixed.
+pub(super) fn pairs(b: &Bound) -> Vec<super::ImagePair> {
+    let (View::WriteIfStoredAt(stores), Some(mine)) = (&b.view, b.place.candidates()) else { return Vec::new() };
+    mine.iter().flat_map(|&read| stores.iter().map(move |&store| super::ImagePair { read, store })).collect()
+}
+
+/// [`bind`], with the tables of the parameters `traced.several` names at their constants' entries; with `apart`, a read
+/// at fixed places beside stores at fixed places reads its own view.
+fn bind_with(
+    sources: &Sources,
+    native: &NativeProgram,
+    statics: &mut PlaceSampler<'_>,
+    apart: bool,
+    traced: &mut Traced,
+) -> Result<Bounds> {
     let mut found = Vec::new();
     for (b, block) in sources.program.blocks.iter().enumerate() {
         for (i, inst) in block.insts.iter().enumerate() {
@@ -334,11 +349,11 @@ fn bind_with(sources: &Sources, native: &NativeProgram, statics: &mut PlaceSampl
             continue;
         }
         let mine = at.place.candidates();
-        let apart = |s: &Bound| match (&mine, s.place.candidates()) {
+        let differ = |s: &Bound| match (&mine, s.place.candidates()) {
             (Some(mine), Some(theirs)) => mine.iter().all(|&(k, o)| theirs.iter().all(|&(tk, to)| tk == k && to != o)),
             _ => false,
         };
-        let maybe: Vec<&Bound> = stores.iter().filter(|s| !apart(s)).collect();
+        let maybe: Vec<&Bound> = stores.iter().filter(|s| !differ(s)).collect();
         let among = |s: &Bound| match (&mine, s.place.candidates()) {
             (Some(mine), Some(theirs)) => mine.iter().all(|m| theirs.contains(m)),
             _ => false,
@@ -348,7 +363,7 @@ fn bind_with(sources: &Sources, native: &NativeProgram, statics: &mut PlaceSampl
         } else if maybe.is_empty() {
             View::Read
         } else if let Some(stores) = maybe.iter().map(|s| s.place.candidates()).collect::<Option<Vec<_>>>() {
-            View::WriteIfStoredAt(stores.concat())
+            if apart && mine.is_some() { View::Read } else { View::WriteIfStoredAt(stores.concat()) }
         } else if maybe.iter().any(|s| matches!(s.place, Place::Followed { .. })) {
             return Err(Refusal::Form(*op, "a load beside a store through a T# chosen as the program runs at an SGPR offset"));
         } else {
