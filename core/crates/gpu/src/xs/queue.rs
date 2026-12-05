@@ -308,6 +308,9 @@ fn run(host: &ID3D12CommandQueue, timer: &mut Option<Timer>, idle: &mut Idle, op
             }
             let Some(done) = &r.done else {
                 let _applied = Applied(&r.device);
+                if r.device.inner.dropped_remap.load(Ordering::Relaxed) != 0 {
+                    return;
+                }
                 let mut said = false;
                 let mut refused_since = None;
                 loop {
