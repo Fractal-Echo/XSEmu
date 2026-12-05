@@ -211,9 +211,15 @@ pub struct BufferPlace {
 /// Descriptor words a bind read from title memory, which the translation takes as the program's: each V#'s word 3
 /// (DST_SEL, format, OOB_SELECT) at its place, so its typed accesses and range checks are written for that shape alone
 /// and the generic decode of every format and range mode isn't. A pipeline is built again for another shape.
+///
+/// `buffer_runs` names the places whose V#'s whole range the binder found in one directory run, each with its entry
+/// of `Bindings::known_runs` (`crate::binding`'s known runs): an access there whose range check bounds it by that range
+/// (its known word 3 says OOB_SELECT 3 and it has no index, or OOB_SELECT 0 and no SGPR offset) reads the entry's
+/// views instead of the directory.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Known {
     pub buffer_word3: Vec<(BufferPlace, u32)>,
+    pub buffer_runs: Vec<(BufferPlace, u8)>,
 }
 
 /// Where the V# of each buffer access (MUBUF, MTBUF) in `native` is read from, where it is read from one place: the
@@ -377,6 +383,10 @@ fn translate_with(
         .into_iter()
         .filter_map(|(at, place)| known.buffer_word3.iter().find(|(p, _)| *p == place).map(|&(_, w)| (at, w)))
         .collect();
+    let known_runs: HashMap<(usize, usize), u8> = buffers_at(&sources, native)
+        .into_iter()
+        .filter_map(|(at, place)| known.buffer_runs.iter().find(|(p, _)| *p == place).map(|&(_, k)| (at, k)))
+        .collect();
     constant_tables.sort_unstable_by_key(|t| t.entry);
     let sampler_slots = images.values().flat_map(|b| match &b.sampler {
         Some(images::SamplerAt::Heap(place)) => place.slots(),
@@ -402,6 +412,7 @@ fn translate_with(
         let mut cx = Ctx::new(b, t, &sources, layout);
         cx.dump = dump.to_vec();
         cx.known_word3 = known_word3;
+        cx.known_runs = known_runs;
         cx.modes = float.at;
         cx.images = images;
         cx.follows = follows;
@@ -686,6 +697,10 @@ pub(crate) struct Ctx<'m, 'p> {
     known_word3: HashMap<(usize, usize), u32>,
     /// Registers that read as constants while the current instruction lowers: a known V#'s word 3.
     known: Option<(Slot, u32)>,
+    /// The `Bindings::known_runs` entry of each buffer access (block, instruction) whose V#'s range is in one run.
+    known_runs: HashMap<(usize, usize), u8>,
+    /// The known run the current buffer access reads instead of the directory.
+    pub(super) known_run: Option<u8>,
     pub b: Builder<'m>,
     pub t: Types,
     program: &'p Program,
@@ -810,6 +825,8 @@ impl<'m, 'p> Ctx<'m, 'p> {
             refused: Refusals::default(),
             known_word3: HashMap::new(),
             known: None,
+            known_runs: HashMap::new(),
+            known_run: None,
             memory: None,
             dump: Vec::new(),
             pixel: None,
@@ -1205,9 +1222,17 @@ impl<'m, 'p> Ctx<'m, 'p> {
             Fields::Valu(v) if !vector::once(inst.op) => self.per_lane(|cx| vector::lower(cx, inst.op, v)),
             Fields::Valu(v) => vector::lower(self, inst.op, v),
             Fields::Buf(b) if matches!(inst.op.format(), Format::Mubuf | Format::Mtbuf) => {
-                self.known = self.known_word3.get(&(self.cur, self.index)).map(|&w| (Slot::from(b.srsrc) + 3, w));
+                let word3 = self.known_word3.get(&(self.cur, self.index)).copied();
+                self.known = word3.map(|w| (Slot::from(b.srsrc) + 3, w));
+                let bounded = |w: u32| match w >> 28 & 3 {
+                    3 => !b.idxen,
+                    0 => matches!(b.soffset, Operand::Null | Operand::Int(0)),
+                    _ => false,
+                };
+                self.known_run = self.known_runs.get(&(self.cur, self.index)).copied().filter(|_| word3.is_some_and(bounded));
                 let lowered = self.per_lane(|cx| memory::buffer(cx, inst.op, b));
                 self.known = None;
+                self.known_run = None;
                 lowered
             }
             Fields::Flat(f) if inst.op.format() == Format::Global => self.per_lane(|cx| memory::global(cx, inst.op, f)),
