@@ -161,6 +161,22 @@ static PHYSICAL: Mutex<Physical> = Mutex::new(Physical {
 const HOST_PAGE: u64 = 0x1000;
 
 static RDIAG: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+fn thread_cpu_ms() -> u64 {
+    use windows::Win32::Foundation::FILETIME;
+    use windows::Win32::System::Threading::{GetCurrentThread, GetThreadTimes};
+    let (mut a, mut b, mut k, mut u) = (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
+    // SAFETY: this thread's own times.
+    let _ = unsafe { GetThreadTimes(GetCurrentThread(), &mut a, &mut b, &mut k, &mut u) };
+    let t = |f: FILETIME| (u64::from(f.dwHighDateTime) << 32 | u64::from(f.dwLowDateTime)) / 10_000;
+    t(k) * 1_000_000 + t(u)
+}
+fn faults() -> u64 {
+    use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    let mut c = PROCESS_MEMORY_COUNTERS::default();
+    // SAFETY: this process's counters into `c`, of the size given.
+    let _ = unsafe { GetProcessMemoryInfo(GetCurrentProcess(), &mut c, size_of::<PROCESS_MEMORY_COUNTERS>() as u32) };
+    u64::from(c.PageFaultCount)
+}
 fn rd<T>(slot: usize, f: impl FnOnce() -> T) -> T {
     let t = std::time::Instant::now();
     let v = f();
@@ -989,13 +1005,18 @@ pub fn remap(batch: &[Remap], protect: &[u32]) -> Result<(), RemapError> {
     let mut p = physical();
     RDIAG.iter().for_each(|c| c.store(0, Ordering::Relaxed));
     let t = std::time::Instant::now();
+    let (cpu0, f0) = (thread_cpu_ms(), faults());
     let done = p.remap(batch, protect);
     rd(6, || p.sweep());
     let total = t.elapsed().as_millis();
     if total >= 50 {
         let ms = |i: usize| RDIAG[i].load(Ordering::Relaxed) / 1_000_000;
+        let (cpu, f) = (thread_cpu_ms(), faults());
         eprintln!(
-            "xsemu-core: remap diag: {total} ms, {} pages asked, {} changed; ms seen {}, unmap os {}, placeholder {}, map os {}, watch {}, sections {}, sweep {}",
+            "xsemu-core: remap diag: {total} ms (kernel {} ms, user {} ms, {} process faults), {} pages asked, {} changed; ms seen {}, unmap os {}, placeholder {}, map os {}, watch {}, sections {}, sweep {}",
+            cpu / 1_000_000 - cpu0 / 1_000_000,
+            cpu % 1_000_000 - cpu0 % 1_000_000,
+            f - f0,
             batch.iter().map(|r| r.pages).sum::<u64>(),
             RDIAG[7].load(Ordering::Relaxed),
             ms(0), ms(1), ms(2), ms(3), ms(4), ms(5), ms(6)
