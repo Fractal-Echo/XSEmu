@@ -902,6 +902,7 @@ impl<'m, 'p> Ctx<'m, 'p> {
         // The host group is whole host waves (see `host_threads`): host threads past the console group run with their
         // EXEC bit clear. Console thread 64w + 32s + l is host thread 32w + l, pass s, in pairs; else host thread t.
         let flat = self.op_call("dx.op.flattenedThreadIdInGroup.i32", 96, self.t.i32, &[], RN, &[]);
+        let whole = self.layout != Layout::Halves && count % if self.layout == Layout::Pairs { 64 } else { 32 } == 0;
         let count = self.i32(i64::from(count));
         if self.layout == Layout::Halves {
             let k = self.i32(32);
@@ -921,8 +922,12 @@ impl<'m, 'p> Ctx<'m, 'p> {
             } else {
                 flat
             };
-            let inside = self.b.cmp(Pred::IUlt, t, count);
-            let exec = self.ballot(inside);
+            let exec = if whole {
+                self.i32(-1)
+            } else {
+                let inside = self.b.cmp(Pred::IUlt, t, count);
+                self.ballot(inside)
+            };
             match self.layout {
                 Layout::Halves => self.set_mask(EXEC, exec),
                 _ => self.set(EXEC + Slot::from(sub), exec),
@@ -1485,9 +1490,13 @@ impl<'m, 'p> Ctx<'m, 'p> {
             return a;
         }
         let exec = self.own_mask(EXEC);
-        let bit = self.b.bin(BinOp::And, exec, self.lane_bit);
-        let zero = self.i32(0);
-        let a = self.b.cmp(Pred::INe, bit, zero);
+        let a = if exec == self.i32(-1) {
+            self.b.module.i1(true)
+        } else {
+            let bit = self.b.bin(BinOp::And, exec, self.lane_bit);
+            let zero = self.i32(0);
+            self.b.cmp(Pred::INe, bit, zero)
+        };
         self.active = Some(a);
         a
     }
