@@ -452,10 +452,9 @@ fn main_loop(
             && take(g, &presenter, &name)
         {
             g.taken(elapsed);
-            if let Some(s) = sampler::try_latest() {
-                for line in s.memory_lines().into_iter().chain([s.sampler_line()]) {
-                    eprintln!("xsemu-core: {name}: {line}");
-                }
+            let memory = sampler::try_latest().map(|s| s.memory_lines().into_iter().chain([s.sampler_line()]).collect::<Vec<_>>());
+            for line in memory.unwrap_or_default().into_iter().chain(xsemu_storage::status()).chain(xsemu_audio::status()) {
+                eprintln!("xsemu-core: {name}: {line}");
             }
         }
         if let (Some(token), Some(s)) = (shown, &mut screen) {
