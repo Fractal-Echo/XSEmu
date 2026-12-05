@@ -1406,7 +1406,8 @@ impl Resource {
     }
 
     /// The resource's own host resource, placed now in the host state of its console state if it had none
-    /// ([`Host`]).
+    /// ([`Host`]). Where the host refuses to place it, the chunk's buffer, whose offset is [`Resource::shared`]'s:
+    /// commands that reach a buffer's bytes ask `shared` first.
     pub fn host(&self) -> &ID3D12Resource {
         match self.host.made.get() {
             Some(made) => made,

@@ -1251,9 +1251,10 @@ unsafe extern "system" fn resolve_subresource(
     rec(p).record(|l| unsafe { l.ResolveSubresource(d.host(), dst_sub, s.host(), src_sub, format) });
 }
 
-/// `DiscardResource(resource, region)`: the region's layout is the PC's.
+/// `DiscardResource(resource, region)`: the region's layout is the PC's. A buffer that is part of its chunk's buffer
+/// keeps its bytes, which a discard allows: the chunk's other bytes aren't the title's to discard.
 unsafe extern "system" fn discard_resource(p: *mut Com<GraphicsList>, res: *mut c_void, region: *const D3D12_DISCARD_REGION) {
-    let Some(r) = resource(res).filter(|r| r.whole()) else { return };
+    let Some(r) = resource(res).filter(|r| r.whole() && r.shared().is_none()) else { return };
     // SAFETY: a live host resource and the title's region, or null.
     rec(p).record(|l| unsafe { l.DiscardResource(r.host(), (!region.is_null()).then_some(region)) });
 }
