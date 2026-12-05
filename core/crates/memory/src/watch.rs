@@ -178,9 +178,14 @@ pub struct Pages {
     hot: BTreeMap<u64, u64>,
 }
 
-/// Takes of every range in a row that find a page written before it is left writable: a page the title writes
-/// between most submits costs a fault and a protection change at each, and a look at its record or bytes costs less.
+/// Rounds, each at most [`SPAN`] after the one before, that find a page written before it is left writable: a page
+/// the title writes between most submits costs a fault and a protection change at each, and a look at its record or
+/// bytes costs less.
 const HOT: u32 = 4;
+
+/// Rounds a hot streak spans between writes: a title writes a page once a frame, and a frame has a submit, so a take
+/// of every range, on each of its queues.
+const SPAN: u64 = 4;
 
 /// Rounds that find a hot page unwritten before it is armed again, and how often that is looked at.
 const COOL: u64 = 64;
@@ -546,12 +551,12 @@ impl Pages {
     }
 
     /// Whether the page at `at`, taken written in `round` (the takes up to and including the `round`th take of every
-    /// range), at its own address or another of its memory's, has been taken written in each of the [`HOT`] rounds up
-    /// to it.
+    /// range), at its own address or another of its memory's, has been taken written in [`HOT`] rounds, each at most
+    /// [`SPAN`] after the one before.
     fn heats(&mut self, at: u64, round: u64) -> bool {
         let streak = match self.streaks.get(&at) {
             Some(&(last, _)) if last == round => return false,
-            Some(&(last, n)) if last + 1 == round => n + 1,
+            Some(&(last, n)) if round - last <= SPAN => n + 1,
             _ => 1,
         };
         if streak < HOT {
@@ -619,7 +624,7 @@ impl Pages {
                 self.written.extend(armed);
             }
         }
-        self.streaks.retain(|_, &mut (last, _)| last + 1 >= now);
+        self.streaks.retain(|_, &mut (last, _)| last + SPAN >= now);
     }
 
     /// A write to `address` faulted: true when it was the first write to an armed page, which is
@@ -1402,7 +1407,7 @@ mod tests {
     }
 
     /// A page is hot by the rounds between takes of every range it is written in, whichever take finds it: rounds
-    /// without one of those takes, and rounds that skip it, don't count.
+    /// without one of those takes don't count, and rounds further apart than [`SPAN`] start the streak again.
     #[test]
     fn a_page_is_hot_by_rounds_in_a_row_it_is_written_in() {
         let os = Open::new(&[0x1000], true);
@@ -1416,9 +1421,11 @@ mod tests {
         for word in 0..2 * HOT as u64 {
             os.write(&mut p, 0x1000, word);
             assert_eq!(p.take_all_written(&os), [0x1000]);
-            assert_eq!(p.take_all_written(&os), Vec::<u64>::new());
+            for _ in 0..SPAN {
+                assert_eq!(p.take_all_written(&os), Vec::<u64>::new());
+            }
         }
-        assert_eq!(os.protection(0x1000), Some(RO), "every other round");
+        assert_eq!(os.protection(0x1000), Some(RO), "rounds further apart than a streak spans");
         for word in 0..HOT as u64 {
             os.write(&mut p, 0x1000, word);
             assert_eq!(p.take_written(&os, 0x1000, 0x1000), [0x1000], "a heap's own take");
@@ -1430,6 +1437,16 @@ mod tests {
         os.write(&mut p, 0x1000, 7);
         assert_eq!(p.take_written(&os, 0x1000, 0x1000), [0x1000], "taken while open");
         assert_eq!(p.take_all_written(&os), Vec::<u64>::new(), "once");
+
+        let os = Open::new(&[0x1000], true);
+        let mut p = Pages::default();
+        p.arm(&os, 0x1000, 0x1000);
+        for word in 0..HOT as u64 {
+            os.write(&mut p, 0x1000, word);
+            assert_eq!(p.take_all_written(&os), [0x1000]);
+            assert_eq!(p.take_all_written(&os), Vec::<u64>::new());
+        }
+        assert_eq!(os.protection(0x1000), Some(RW), "written every other round, as with two submits a frame");
     }
 
     #[test]
