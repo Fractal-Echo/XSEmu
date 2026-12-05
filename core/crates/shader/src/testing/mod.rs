@@ -3786,8 +3786,12 @@ fn image_cases() -> Vec<Case> {
         a.v("v_mov_b32", 144, &[v(81)]);
         a.v("v_mov_b32", 145, &[v(82)]);
         a.image("image_sample_d", 112, 140, 64, 52, 0xF, 1);
-        let dump: Vec<Operand> = (4..20).chain(72..80).chain(100..116).map(v).collect();
-        let floats = (4..20).map(|r| r < 16).chain([true; 24]).collect();
+        a.v("v_mov_b32", 44, &[Literal(2.0f32.to_bits())]);
+        a.v("v_mov_b32", 71, &[Literal(0.5f32.to_bits())]);
+        a.image("image_sample_cl", 120, 42, 8, 48, 0xF, 1);
+        a.image("image_sample_d_cl", 124, 64, 24, 52, 0xF, 5);
+        let dump: Vec<Operand> = (4..20).chain(72..80).chain(100..116).chain(120..128).map(v).collect();
+        let floats = (4..20).map(|r| r < 16).chain([true; 32]).collect();
         let mut case = image_case(format!("image-samples-derived-{wave:?}"), wave, a.finish(), images, dump, floats);
         case.pixel = Some(Pixels { input_addr: 1 << 15, ..Default::default() });
         case.threads = crate::translate::PIXEL_DUMP_WIDTH;

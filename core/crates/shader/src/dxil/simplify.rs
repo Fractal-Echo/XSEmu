@@ -660,6 +660,20 @@ impl Module {
         })
     }
 
+    /// Whether a body clamps a sample's level from derivatives (`Sample`, `SampleBias`, `SampleGrad` or `SampleCmp` with a
+    /// clamp operand that isn't undefined), which the validator counts as a tiled-resources feature.
+    pub fn clamps_sample_levels(&self) -> bool {
+        self.functions.iter().any(|func| {
+            let Some(body) = &func.body else { return false };
+            body.blocks.iter().flatten().any(|&id| {
+                let Op::Call(f, args) = &body.insts[id.0 as usize].op else { return false };
+                let name = self.functions[f.0 as usize].name.as_str();
+                let clamps = matches!(name, "dx.op.sample.f32" | "dx.op.sampleBias.f32" | "dx.op.sampleGrad.f32" | "dx.op.sampleCmp.f32");
+                clamps && !matches!(args.last(), Some(Value::Const(c)) if matches!(self.consts[c.0 as usize], Const::Undef(_)))
+            })
+        })
+    }
+
     /// Whether a body loads through a typed write view of more than one component, the use that needs the host's
     /// typed loads of additional formats: a `textureLoad` or `bufferLoad` of a handle annotated as such a view.
     pub fn loads_multicomponent_write_views(&self) -> bool {

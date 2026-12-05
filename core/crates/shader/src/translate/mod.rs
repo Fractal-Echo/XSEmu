@@ -647,6 +647,10 @@ fn flags(m: &Module, resources: &[Resource]) -> (u64, u64) {
         flags |= 1 << 34;
         features |= 1 << 29;
     }
+    if m.clamps_sample_levels() {
+        flags |= 1 << 12;
+        features |= 0x100;
+    }
     (flags, features)
 }
 

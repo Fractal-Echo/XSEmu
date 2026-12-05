@@ -168,9 +168,9 @@ enum Lod {
 }
 
 /// What a sample or gather does, from its name: `image_sample` or `image_gather4`, then `_c` (it compares with a
-/// reference), the level (none, `_b`, `_d`, `_l`, `_lz`) and `_o` (texel offsets). The address holds, in order, the
-/// offsets, the bias, the reference, the derivatives (x then y, a value per spatial coordinate), the coordinates and
-/// the level.
+/// reference), the level (none, `_b`, `_d`, `_l`, `_lz`), `_cl` (a level clamp) and `_o` (texel offsets). The address
+/// holds, in order, the offsets, the bias, the reference, the derivatives (x then y, a value per spatial coordinate),
+/// the coordinates, and the level or the clamp.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Sampling {
     lod: Lod,
@@ -178,9 +178,11 @@ struct Sampling {
     offset: bool,
     /// A gather of one channel's four texels, not a filtered sample.
     gather: bool,
+    /// The level is clamped to at least a value the program gives after the coordinates (`_cl`).
+    clamp: bool,
 }
 
-/// The forms this module recognises; the rest (`_cl`, `_cd`, `_g16`, `gather4h`) are other operations to it.
+/// The forms this module recognises; the rest (`_cd`, `_g16`, `gather4h`) are other operations to it.
 fn sampling(op: Op) -> Option<Sampling> {
     let name = op.name();
     let (gather, rest) = match name.strip_prefix("image_gather4") {
@@ -190,6 +192,10 @@ fn sampling(op: Op) -> Option<Sampling> {
     let mut parts: Vec<&str> = rest.split('_').filter(|p| !p.is_empty()).collect();
     let offset = parts.last() == Some(&"o");
     if offset {
+        parts.pop();
+    }
+    let clamp = parts.last() == Some(&"cl");
+    if clamp {
         parts.pop();
     }
     let compare = parts.first() == Some(&"c");
@@ -204,14 +210,14 @@ fn sampling(op: Op) -> Option<Sampling> {
         ["l"] => Lod::Level,
         _ => return None,
     };
-    Some(Sampling { lod, compare, offset, gather })
+    Some(Sampling { lod, compare, offset, gather, clamp })
 }
 
 /// `image_sample_lz`, `image_sample_l`, `image_sample`, `image_sample_b` and `image_sample_d`, and the compared
 /// `image_sample_c_lz`, `image_sample_c_l` and `image_sample_c`: the samples a write view's texels are filtered in the
 /// shader for ([`Filter`]), those from the quad's derivatives at the level they pick from the read view and
 /// `image_sample_d` at the one [`derived_level`] works out from its own.
-const PLAIN_LZ: Sampling = Sampling { lod: Lod::Zero, compare: false, offset: false, gather: false };
+const PLAIN_LZ: Sampling = Sampling { lod: Lod::Zero, compare: false, offset: false, gather: false, clamp: false };
 const PLAIN_L: Sampling = Sampling { lod: Lod::Level, ..PLAIN_LZ };
 const PLAIN: Sampling = Sampling { lod: Lod::Implicit { bias: false }, ..PLAIN_LZ };
 const PLAIN_B: Sampling = Sampling { lod: Lod::Implicit { bias: true }, ..PLAIN_LZ };
@@ -361,6 +367,9 @@ fn bind_with(sources: &Sources, native: &NativeProgram, statics: &mut PlaceSampl
             View::Write if is_sample(*op) => {
                 return Err(Refusal::Form(*op, "a sample from an image the program also stores to"));
             }
+            View::WriteIfStoredAt(_) if sampling(*op).is_some_and(|s| s.clamp) => {
+                return Err(Refusal::Form(*op, CLAMP_BESIDE_REFUSED));
+            }
             View::WriteIfStoredAt(_)
                 if is_sample(*op)
                     && !matches!(
@@ -375,6 +384,10 @@ fn bind_with(sources: &Sources, native: &NativeProgram, statics: &mut PlaceSampl
     }
     Ok(found.into_iter().map(|(at, _, b)| (at, b)).collect())
 }
+
+/// Why a sample with a level clamp (`_cl`) from an image a store may reach is refused: the shader's own filtering of a
+/// write view's one level takes no clamp.
+const CLAMP_BESIDE_REFUSED: &str = "a sample with a level clamp from an image a store may reach";
 
 /// Why a sample beside a store that [`Filter`] doesn't filter is refused.
 const BESIDE_REFUSED: &str = "a compared sample with a bias or derivatives or a sample with texel offsets from an image a store may reach through another descriptor";
@@ -607,9 +620,14 @@ pub(super) fn lower(cx: &mut Ctx<'_, '_>, op: Op, m: &Mimg) -> Result<()> {
     if at_level && (cube || sampled.is_some_and(|s| s.offset) || bound.view != View::Read) {
         return Err(Refusal::Form(op, GATHER_LEVEL_REFUSED));
     }
+    let clamped = sampled.is_some_and(|s| s.clamp);
+    if clamped && bound.view != View::Read {
+        return Err(Refusal::Form(op, CLAMP_BESIDE_REFUSED));
+    }
     let position = position(cx, &bound.place, RESOURCE_STRIDE);
     let read = cx.resource_index(position);
-    let comps = coords + usize::from(op.name() == "image_load_mip" || lod == Some(Lod::Level));
+    let leveled = coords + usize::from(op.name() == "image_load_mip" || lod == Some(Lod::Level));
+    let comps = leveled + usize::from(clamped);
     let offset = sampled.is_some_and(|s| s.offset);
     let bias = lod == Some(Lod::Implicit { bias: true });
     let spatial = if cube { 2 } else { coords - usize::from(matches!(m.dim, 4 | 5)) };
@@ -631,6 +649,7 @@ pub(super) fn lower(cx: &mut Ctx<'_, '_>, op: Op, m: &Mimg) -> Result<()> {
         derived_level(cx, m, dx, dy).1
     });
     let address = components(cx, &regs[lead + gradients.len()..], comps, m.a16, sampling);
+    let clamp = clamped.then(|| address[leveled]);
     let on_face = cube.then(|| {
         let word4 = cx.get(Slot::from(m.srsrc) + 4);
         let (face, cube) = cube_face(cx, address[2], word4);
@@ -741,8 +760,8 @@ pub(super) fn lower(cx: &mut Ctx<'_, '_>, op: Op, m: &Mimg) -> Result<()> {
                 let sampler = sampler.expect("a sample's sampler");
                 let (at, offsets) = (&address[..sample_coords], if cube { 0 } else { spatial });
                 match reference {
-                    Some(r) => never_or_compared(cx, m.ssamp, |cx| sampled_at(cx, view, sampler, at, offsets, level, Some(r))),
-                    None => sampled_at(cx, view, sampler, at, offsets, level, None),
+                    Some(r) => never_or_compared(cx, m.ssamp, |cx| sampled_at(cx, view, sampler, at, offsets, level, clamp, Some(r))),
+                    None => sampled_at(cx, view, sampler, at, offsets, level, clamp, None),
                 }
             } else if sampling && float {
                 let filter = Filter::read(cx, m.ssamp);
@@ -1614,7 +1633,8 @@ enum Level<'a> {
 /// A sample of a float read view at the float coordinates `c` (a cube view's direction and cube) as four i32
 /// channels, with zero texel offsets for the first `offsets` of them: `Sample`, `SampleBias`, `SampleGrad` or
 /// `SampleLevel` by `level`, or with a `reference` `SampleCmp`, `SampleCmpLevelZero` or `SampleCmpLevel` (shader model
-/// 6.7), whose one result is each channel.
+/// 6.7), whose one result is each channel; a level from derivatives clamped to at least `clamp` where given (`_cl`).
+#[allow(clippy::too_many_arguments)]
 fn sampled_at(
     cx: &mut Ctx<'_, '_>,
     view: Value,
@@ -1622,9 +1642,11 @@ fn sampled_at(
     c: &[Value],
     offsets: usize,
     level: Level<'_>,
+    clamp: Option<Value>,
     reference: Option<Value>,
 ) -> Vec<Value> {
     let undef_f = cx.b.module.undef(cx.t.f32);
+    let clamp = clamp.unwrap_or(undef_f);
     let undef = cx.b.module.undef(cx.t.i32);
     let ret = res_ret(cx, cx.t.f32, "f32");
     let coords: Vec<Value> = (0..4).map(|i| c.get(i).copied().unwrap_or(undef_f)).collect();
@@ -1636,13 +1658,13 @@ fn sampled_at(
         (Level::Gradients(g), _) => {
             let n = g.len() / 2;
             let axis = |d: usize| (0..3).map(|i| if i < n { g[d * n + i] } else { undef_f }).collect::<Vec<_>>();
-            ("dx.op.sampleGrad.f32", 63, f(7), [axis(0), axis(1), vec![undef_f]].concat())
+            ("dx.op.sampleGrad.f32", 63, f(7), [axis(0), axis(1), vec![clamp]].concat())
         }
-        (Level::Implicit(None), None) => ("dx.op.sample.f32", 60, f(1), vec![undef_f]),
-        (Level::Implicit(Some(bias)), None) => ("dx.op.sampleBias.f32", 61, f(2), vec![bias, undef_f]),
+        (Level::Implicit(None), None) => ("dx.op.sample.f32", 60, f(1), vec![clamp]),
+        (Level::Implicit(Some(bias)), None) => ("dx.op.sampleBias.f32", 61, f(2), vec![bias, clamp]),
         (Level::Zero, None) => ("dx.op.sampleLevel.f32", 62, f(1), vec![cx.f32(0.0)]),
         (Level::At(lod), None) => ("dx.op.sampleLevel.f32", 62, f(1), vec![lod]),
-        (Level::Implicit(_), Some(r)) => ("dx.op.sampleCmp.f32", 64, f(2), vec![r, undef_f]),
+        (Level::Implicit(_), Some(r)) => ("dx.op.sampleCmp.f32", 64, f(2), vec![r, clamp]),
         (Level::Zero, Some(r)) => ("dx.op.sampleCmpLevelZero.f32", 65, f(1), vec![r]),
         (Level::At(lod), Some(r)) => ("dx.op.sampleCmpLevel.f32", 224, f(2), vec![r, lod]),
     };
