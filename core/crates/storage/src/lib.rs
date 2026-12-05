@@ -55,7 +55,7 @@ pub const SETTINGS: &[Def] = &[
         id: "storage.stage_times",
         group: "Storage",
         label: "DirectStorage stage times",
-        help: "Time each request through its stages (held, queued, starting, reading, waiting, decoding) and show each stage's average and longest in the overlay and the log.",
+        help: "Time each request through its stages (held, queued, mapping, tracking, checking, reading, waiting, decoding), zlib's inflating and the ReadFile calls, and show them in the overlay and the log.",
         kind: Kind::Bool { default: false },
         apply: Apply::Restart,
     },

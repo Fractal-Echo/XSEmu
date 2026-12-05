@@ -25,6 +25,14 @@ pub struct Counters {
     pub unpack_failures: AtomicU64,
     pub unpacked_bytes: AtomicU64,
     pub unpack_ns: AtomicU64,
+    /// Under `storage.stage_times`: the time spent inflating zlib (alone or before BCPack), and
+    /// `ReadFile` calls with their total and longest time, and the reads Windows finished inside
+    /// the call rather than on its own.
+    pub inflate_ns: AtomicU64,
+    pub read_calls: AtomicU64,
+    pub read_call_ns: AtomicU64,
+    pub read_call_max_ns: AtomicU64,
+    pub synchronous: AtomicU64,
     /// Destinations the CPU can't write: not committed, read-only, or a GPU-only resource's range.
     pub unwritable: AtomicU64,
     pub files_open: AtomicU64,
@@ -54,9 +62,14 @@ pub enum Stage {
     /// Submitted, until an issuing thread takes it: waiting for room among the reads in
     /// flight, or behind higher priorities.
     Queued,
-    /// Taken, until its read is started: its destination checked and held for write tracking,
-    /// its staging buffer made.
-    Starting,
+    /// Taken, until its destination in physical pages has the Core's addresses (none for a
+    /// destination in virtual memory).
+    Mapping,
+    /// Until its destination is committed and held writable for write tracking.
+    Tracking,
+    /// Until its destination is checked writable and its staging buffer made, and its read is
+    /// about to start (a memory source: about to be posted).
+    Checking,
     /// Its read started, until a completion thread takes it: the file read, and its completion
     /// waiting for a free completion thread when they are all busy (for a memory source, only
     /// that wait).
@@ -68,7 +81,7 @@ pub enum Stage {
     Decoding,
 }
 
-pub const STAGES: usize = 6;
+pub const STAGES: usize = 8;
 
 static STAGE_TIMES: AtomicBool = AtomicBool::new(false);
 
@@ -93,6 +106,8 @@ pub struct Times {
     pub enqueued: Instant,
     pub submitted: Option<Instant>,
     pub issued: Option<Instant>,
+    pub mapped: Option<Instant>,
+    pub tracked: Option<Instant>,
     pub started: Option<Instant>,
     pub arrived: Option<Instant>,
     pub decoding: Option<Instant>,
@@ -100,18 +115,21 @@ pub struct Times {
 
 impl Times {
     pub fn submitted(enqueued: Instant, submitted: Option<Instant>) -> Times {
-        Times { enqueued, submitted, issued: None, started: None, arrived: None, decoding: None }
+        Times { enqueued, submitted, issued: None, mapped: None, tracked: None, started: None, arrived: None, decoding: None }
     }
 }
 
 impl Stage {
-    pub const ALL: [Stage; STAGES] = [Stage::Held, Stage::Queued, Stage::Starting, Stage::Reading, Stage::Waiting, Stage::Decoding];
+    pub const ALL: [Stage; STAGES] =
+        [Stage::Held, Stage::Queued, Stage::Mapping, Stage::Tracking, Stage::Checking, Stage::Reading, Stage::Waiting, Stage::Decoding];
 
     pub fn label(self) -> &'static str {
         match self {
             Stage::Held => "held",
             Stage::Queued => "queued",
-            Stage::Starting => "starting",
+            Stage::Mapping => "mapping",
+            Stage::Tracking => "tracking",
+            Stage::Checking => "checking",
             Stage::Reading => "reading",
             Stage::Waiting => "waiting",
             Stage::Decoding => "decoding",
@@ -165,6 +183,11 @@ impl Counters {
             unpack_failures: Z,
             unpacked_bytes: Z,
             unpack_ns: Z,
+            inflate_ns: Z,
+            read_calls: Z,
+            read_call_ns: Z,
+            read_call_max_ns: Z,
+            synchronous: Z,
             unwritable: Z,
             files_open: Z,
             files_max: Z,
@@ -192,15 +215,30 @@ impl Counters {
         self.stage_max_ns[i].fetch_max(ns, Ordering::Relaxed);
     }
 
+    /// A `ReadFile` call that took `ns`; `at_once` when Windows finished the read inside it.
+    pub fn read_call(&self, ns: u64, at_once: bool) {
+        add(&self.read_calls, 1);
+        add(&self.read_call_ns, ns);
+        self.read_call_max_ns.fetch_max(ns, Ordering::Relaxed);
+        if at_once {
+            add(&self.synchronous, 1);
+        }
+    }
+
     /// Splits a finished request's time into the stages it reached.
     pub fn staged(&self, t: &Times, now: Instant) {
         let span = |from: Instant, to: Instant| to.saturating_duration_since(from).as_nanos().min(u128::from(u64::MAX)) as u64;
         let Some(submitted) = t.submitted else { return };
         self.stage(Stage::Held, span(t.enqueued, submitted));
         let mut at = submitted;
-        for (stage, reached) in
-            [(Stage::Queued, t.issued), (Stage::Starting, t.started), (Stage::Reading, t.arrived), (Stage::Waiting, t.decoding)]
-        {
+        for (stage, reached) in [
+            (Stage::Queued, t.issued),
+            (Stage::Mapping, t.mapped),
+            (Stage::Tracking, t.tracked),
+            (Stage::Checking, t.started),
+            (Stage::Reading, t.arrived),
+            (Stage::Waiting, t.decoding),
+        ] {
             let Some(reached) = reached else { return };
             self.stage(stage, span(at, reached));
             at = reached;
@@ -331,6 +369,25 @@ impl Counters {
             let parts: Vec<String> = stages.iter().map(|(label, avg, max)| format!("{label} {avg:.2}/{max:.2}")).collect();
             lines.push(format!("stages, ms avg/max: {}", parts.join(", ")));
         }
+        let calls = get(&self.read_calls);
+        if calls > 0 {
+            lines.push(format!(
+                "ReadFile: {calls} calls, {:.3} ms avg, {:.2} ms max, {} finished inside the call",
+                get(&self.read_call_ns) as f64 / calls as f64 / 1e6,
+                get(&self.read_call_max_ns) as f64 / 1e6,
+                get(&self.synchronous)
+            ));
+        }
+        let inflate_ns = get(&self.inflate_ns);
+        if inflate_ns > 0 {
+            let n = get(&self.inflated).max(1);
+            lines.push(format!(
+                "zlib: {} inflated, {:.1} ms, {:.1} us each",
+                get(&self.inflated),
+                inflate_ns as f64 / 1e6,
+                inflate_ns as f64 / n as f64 / 1e3
+            ));
+        }
         let unpacked = get(&self.unpacked);
         if unpacked > 0 {
             let secs = get(&self.unpack_ns) as f64 / 1e9;
@@ -365,26 +422,44 @@ mod tests {
         let c = Counters::default();
         let t = Instant::now();
         let ms = |n| t + Duration::from_millis(n);
-        let times = |submitted, issued: Option<u64>, started: Option<u64>, arrived: Option<u64>, decoding: Option<u64>| Times {
-            enqueued: t,
-            submitted: Some(ms(submitted)),
-            issued: issued.map(ms),
-            started: started.map(ms),
-            arrived: arrived.map(ms),
-            decoding: decoding.map(ms),
+        let times = |submitted, reached: Option<[u64; 6]>| {
+            let at = |i: usize| reached.map(|r| ms(r[i]));
+            Times {
+                enqueued: t,
+                submitted: Some(ms(submitted)),
+                issued: at(0),
+                mapped: at(1),
+                tracked: at(2),
+                started: at(3),
+                arrived: at(4),
+                decoding: at(5),
+            }
         };
-        c.staged(&times(1, Some(3), Some(4), Some(6), Some(10)), ms(15));
-        c.staged(&times(2, None, None, None, None), ms(2));
+        c.staged(&times(1, Some([3, 4, 6, 7, 9, 13])), ms(18));
+        c.staged(&times(2, None), ms(2));
         let stages = c.stages();
         let labels: Vec<&str> = stages.iter().map(|s| s.0).collect();
-        assert_eq!(labels, ["held", "queued", "starting", "reading", "waiting", "decoding"]);
+        assert_eq!(labels, ["held", "queued", "mapping", "tracking", "checking", "reading", "waiting", "decoding"]);
         let rounded: Vec<(f64, f64)> = stages.iter().map(|s| ((s.1 * 10.0).round() / 10.0, (s.2 * 10.0).round() / 10.0)).collect();
         assert_eq!(
             rounded,
-            [(1.5, 2.0), (2.0, 2.0), (1.0, 1.0), (2.0, 2.0), (4.0, 4.0), (5.0, 5.0)],
+            [(1.5, 2.0), (2.0, 2.0), (1.0, 1.0), (2.0, 2.0), (1.0, 1.0), (2.0, 2.0), (4.0, 4.0), (5.0, 5.0)],
             "a request not started counts only as held"
         );
         assert!(c.summary().iter().any(|l| l.starts_with("stages, ms avg/max: held 1.50/2.00, queued 2.00/2.00")));
+    }
+
+    #[test]
+    fn read_calls_and_zlib_time_have_lines_once_counted() {
+        let c = Counters::default();
+        assert!(!c.summary().iter().any(|l| l.starts_with("ReadFile") || l.starts_with("zlib")), "off by default");
+        c.read_call(1_000_000, true);
+        c.read_call(3_000_000, false);
+        c.inflated.fetch_add(4, Ordering::Relaxed);
+        c.inflate_ns.fetch_add(10_000_000, Ordering::Relaxed);
+        let lines = c.summary();
+        assert!(lines.contains(&"ReadFile: 2 calls, 2.000 ms avg, 3.00 ms max, 1 finished inside the call".to_owned()), "{lines:?}");
+        assert!(lines.contains(&"zlib: 4 inflated, 10.0 ms, 2500.0 us each".to_owned()), "{lines:?}");
     }
 
     #[test]

@@ -392,6 +392,12 @@ impl Pages {
         self.set(at, to);
     }
 
+    /// Whether the page at `at` starts a 64 KiB unit that is mapped ([`Pages::mapped`]) or follows one: each mapped
+    /// view is an allocation of its own, which one protection change can't span.
+    fn view_edge(&self, at: u64) -> bool {
+        at.is_multiple_of(UNIT) && (self.memory.contains_key(&at) || self.memory.contains_key(&(at - UNIT)))
+    }
+
     /// [`Pages::arm_page`] for each of `pages`, in address order: the OS is asked about them
     /// all at once, and each run of adjoining pages with one protection is made read-only in one
     /// change, page by page only where the OS refuses the run.
@@ -409,7 +415,12 @@ impl Pages {
                 continue;
             };
             let mut j = i + 1;
-            while j < pages.len() && pages[j] == pages[j - 1] + P && now[j] == now[i] && read_only_at(self, j).is_some() {
+            while j < pages.len()
+                && pages[j] == pages[j - 1] + P
+                && !self.view_edge(pages[j])
+                && now[j] == now[i]
+                && read_only_at(self, j).is_some()
+            {
                 j += 1;
             }
             let run = &pages[i..j];
@@ -1364,6 +1375,20 @@ mod tests {
             assert!(written.iter().all(|&at| p.fault(&os, at)), "and each first write is seen again");
             assert_eq!(os.protection(0x6000), Some(RWX), "with its own protection back");
         }
+    }
+
+    #[test]
+    fn a_run_armed_again_at_once_stops_where_a_mapped_view_does() {
+        let pages = [A + UNIT - 0x2000, A + UNIT - 0x1000, A + UNIT, A + UNIT + 0x1000];
+        let os = Counted { fake: os(&pages.map(|a| (a, RW))), changes: Cell::new(0), refuse_runs: false };
+        let mut p = Pages::default();
+        p.mapped(&os, A, 2 * UNIT, 0x100_0000);
+        p.arm(&os, pages[0], 0x4000);
+        assert!(pages.iter().all(|&at| p.fault(&os, at)));
+        os.changes.set(0);
+        assert_eq!(p.take_all_written(&os), pages);
+        assert_eq!(os.changes.get(), 2, "one change in each view, none across them");
+        assert!(pages.iter().all(|&at| os.protection(at) == Some(RO)));
     }
 
     #[test]
