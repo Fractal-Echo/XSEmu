@@ -186,6 +186,11 @@ const ARGUMENT_NAMES: [&str; 11] = [
     "mesh dispatch",
 ];
 
+/// The console's argument type past the PC's that dispatches: titles make it with the 12-byte stride of
+/// `D3D12_DISPATCH_ARGUMENTS` and execute it with a compute pipeline and compute root arguments set, as they do a plain
+/// dispatch signature, so it runs as one.
+pub const CONSOLE_DISPATCH: u32 = 105;
+
 /// The console's `D3D12_COMMAND_SIGNATURE_DESC`, the PC's layout.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -222,7 +227,7 @@ impl CommandSignature {
         match self.arguments.as_slice() {
             [[0, ..]] => Ok(Indirect::Draw),
             [[1, ..]] => Ok(Indirect::DrawIndexed),
-            [[2, ..]] => Ok(Indirect::Dispatch),
+            [[2 | CONSOLE_DISPATCH, ..]] => Ok(Indirect::Dispatch),
             [[10, ..]] => Ok(Indirect::DispatchMesh),
             args => {
                 let names: Vec<String> = args
