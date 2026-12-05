@@ -61,9 +61,15 @@ pub struct Stats {
     pub take_ns: AtomicU64,
     /// Pages the faults opened: each fault opens the armed pages around it in its 64 KiB unit.
     pub opened: AtomicU64,
-    /// Time the faults spent waiting before they could open their pages: for another's change
-    /// of their unit under way, and for the tracker where only it can open the page.
+    /// Of the time in those faults, the time they spent waiting before they could open their
+    /// pages: for another's change of their unit under way, and for the tracker where only it can
+    /// open the page.
     pub fault_wait_ns: AtomicU64,
+    /// Write faults the handler passed on as not the tracker's (pages it doesn't watch, or
+    /// that aren't writable).
+    pub passed: AtomicU64,
+    /// Time the handler spent on them before passing them on.
+    pub passed_ns: AtomicU64,
     /// Of the pages faults opened, those in memory that records its writes, whose writes a take
     /// could read from that record instead of faulting.
     pub opened_logged: AtomicU64,
@@ -85,6 +91,8 @@ pub static STATS: Stats = Stats {
     take_ns: AtomicU64::new(0),
     opened: AtomicU64::new(0),
     fault_wait_ns: AtomicU64::new(0),
+    passed: AtomicU64::new(0),
+    passed_ns: AtomicU64::new(0),
     fault_locks: AtomicU64::new(0),
     opened_logged: AtomicU64::new(0),
 };
@@ -314,14 +322,25 @@ impl Units {
     /// the page isn't the tracker's to open. `None` when only the tracker can say: a page armed
     /// with another protection, or an address past the console's.
     pub fn open(&self, os: &impl Os, address: u64) -> Option<bool> {
+        let mut waited = 0;
+        let opened = self.open_waiting(os, address, &mut waited);
+        if opened == Some(true) && waited != 0 {
+            STATS.fault_wait_ns.fetch_add(waited, Ordering::Relaxed);
+        }
+        opened
+    }
+
+    /// [`Units::open`], adding the time it waited for another's change of the unit to `waited`
+    /// where [`Stats::detail`] is on.
+    fn open_waiting(&self, os: &impl Os, address: u64, waited_ns: &mut u64) -> Option<bool> {
         let index = Self::index(address)?;
         let Some(unit) = self.get(index) else { return Some(false) };
         let at = address & !(P - 1);
         let k = ((at >> 12) & 15) as u32;
         let (mut spins, mut waited) = (0, None);
-        let counted = |waited: &mut Option<std::time::Instant>| {
+        let mut counted = |waited: &mut Option<std::time::Instant>| {
             if let Some(since) = waited.take() {
-                STATS.fault_wait_ns.fetch_add(since.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                *waited_ns += since.elapsed().as_nanos() as u64;
             }
         };
         loop {
@@ -1487,15 +1506,22 @@ pub(crate) mod windows_os {
         let Some(units) = UNITS.get() else { return CONTINUE_SEARCH };
         let started = Instant::now();
         let address = record.ExceptionInformation[1] as u64;
+        let detail = STATS.detail.load(Ordering::Relaxed);
         let taken = units.open(&Host, address).unwrap_or_else(|| {
             let mut pages = PAGES.lock().unwrap_or_else(|e| e.into_inner());
-            if STATS.detail.load(Ordering::Relaxed) {
-                STATS.fault_wait_ns.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            let waited = started.elapsed().as_nanos() as u64;
+            let taken = pages.as_mut().is_some_and(|p| p.fault_locked(&Host, address));
+            if detail && taken {
+                STATS.fault_wait_ns.fetch_add(waited, Ordering::Relaxed);
                 STATS.fault_locks.fetch_add(1, Ordering::Relaxed);
             }
-            pages.as_mut().is_some_and(|p| p.fault_locked(&Host, address))
+            taken
         });
         if !taken {
+            if detail {
+                STATS.passed.fetch_add(1, Ordering::Relaxed);
+                STATS.passed_ns.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            }
             return CONTINUE_SEARCH;
         }
         STATS.faults.fetch_add(1, Ordering::Relaxed);
