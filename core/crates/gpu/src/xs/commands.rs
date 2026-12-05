@@ -33,7 +33,13 @@ pub(super) fn rec<'a, T: List>(p: *mut Com<T>) -> &'a Recorder {
 /// title keeps its resources alive until the GPU is done with them); none for a buffer whose bytes are several host
 /// buffers ([`Resource::whole`]).
 fn host<'a>(raw: *mut c_void) -> Option<&'a ID3D12Resource> {
-    resource(raw).filter(|r| r.whole()).map(|r| &r.host)
+    resource(raw).filter(|r| r.whole()).map(Resource::barrier_host)
+}
+
+/// As [`host`], the resource's own host resource, placed now if it had none; none (any resource) when the host refused
+/// to place it.
+fn own_host<'a>(raw: *mut c_void) -> Option<&'a ID3D12Resource> {
+    resource(raw).filter(|r| r.whole()).and_then(|r| r.own(r.host_state_now()))
 }
 
 /// The title's resource behind a pointer.
@@ -230,10 +236,10 @@ fn shadow_transition(r: &Resource, b: &Barrier, out: &mut HostBarriers) -> bool 
     let sub = b.subresource();
     let (depth_copy, shadow_copy) = if entering { (SOURCE, DEST) } else { (DEST, SOURCE) };
     let all = sub == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-    let (to, from) = if entering { (shadow.clone(), r.host.clone()) } else { (r.host.clone(), shadow.clone()) };
-    transition(&r.host, sub, before, depth_copy).into_iter().chain(transition(&shadow, sub, UAV, shadow_copy)).for_each(|b| out.push(b));
+    let (to, from) = if entering { (shadow.clone(), r.host().clone()) } else { (r.host().clone(), shadow.clone()) };
+    transition(r.host(), sub, before, depth_copy).into_iter().chain(transition(&shadow, sub, UAV, shadow_copy)).for_each(|b| out.push(b));
     out.steps.push(Step::Copy(ShadowCopy { to, from, subresource: (!all).then_some(sub) }));
-    transition(&shadow, sub, shadow_copy, UAV).into_iter().chain(transition(&r.host, sub, depth_copy, after)).for_each(|b| out.push(b));
+    transition(&shadow, sub, shadow_copy, UAV).into_iter().chain(transition(r.host(), sub, depth_copy, after)).for_each(|b| out.push(b));
     let layers = if all { u64::from(r.desc.DepthOrArraySize) } else { 1 };
     super::activity::add(super::activity::Count::ShadowCopies, 1);
     super::activity::add(super::activity::Count::ShadowBytes, r.desc.Width * u64::from(r.desc.Height) * layers * r.host_format_bytes());
@@ -253,7 +259,31 @@ pub(super) fn barriers(count: u32, list: *const Barrier) -> HostBarriers {
         let anon = match D3D12_RESOURCE_BARRIER_TYPE(b.kind as i32) {
             D3D12_RESOURCE_BARRIER_TYPE_TRANSITION => {
                 if let Some(r) = resource(b.a) {
+                    let map = host_states(Some(r));
+                    let changes = r.shared().is_some() && map(b.before()) != map(b.after());
+                    let refused = changes && r.own(D3D12_RESOURCE_STATES(map(b.before()) as i32)).is_none();
                     r.states.set(b.subresource(), b.after());
+                    if refused {
+                        // With no buffer of its own to transition, the transition orders all work, as a sync point does.
+                        out.push(D3D12_RESOURCE_BARRIER {
+                            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                                UAV: ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: ManuallyDrop::new(None) }),
+                            },
+                        });
+                        out.push(D3D12_RESOURCE_BARRIER {
+                            Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
+                            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                                Aliasing: ManuallyDrop::new(D3D12_RESOURCE_ALIASING_BARRIER {
+                                    pResourceBefore: ManuallyDrop::new(None),
+                                    pResourceAfter: ManuallyDrop::new(None),
+                                }),
+                            },
+                        });
+                        continue;
+                    }
                 }
                 const UAV: u32 = D3D12_RESOURCE_STATE_UNORDERED_ACCESS.0 as u32;
                 if let Some(r) = resource(b.a).filter(|r| r.depth_shadowed())
@@ -307,8 +337,8 @@ pub(super) fn barriers(count: u32, list: *const Barrier) -> HostBarriers {
             }
             D3D12_RESOURCE_BARRIER_TYPE_ALIASING => D3D12_RESOURCE_BARRIER_0 {
                 Aliasing: ManuallyDrop::new(D3D12_RESOURCE_ALIASING_BARRIER {
-                    pResourceBefore: host(b.a).map(borrow).unwrap_or_default(),
-                    pResourceAfter: host(b.b as *mut c_void).map(borrow).unwrap_or_default(),
+                    pResourceBefore: own_host(b.a).map(borrow).unwrap_or_default(),
+                    pResourceAfter: own_host(b.b as *mut c_void).map(borrow).unwrap_or_default(),
                 }),
             },
             // A resource the host made without unordered access has no unordered accesses to order.
@@ -575,7 +605,7 @@ fn location(loc: *const Location) -> Option<D3D12_TEXTURE_COPY_LOCATION> {
     let l = unsafe { loc.as_ref() }?;
     let res = resource(l.resource)?;
     let (r, anon) = if l.kind == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX.0 as u32 {
-        (res.host.clone(), D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: l.footprint.Offset as u32 })
+        (res.host().clone(), D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: l.footprint.Offset as u32 })
     } else {
         let need = footprint_bytes(&l.footprint.Footprint);
         let pieces = res.pieces(l.footprint.Offset, need);
@@ -694,8 +724,9 @@ unsafe extern "system" fn copy_resource<T: List>(p: *mut Com<T>, dst: *mut c_voi
     }
     dr.device.inner.fills.map_for_copy(&dr.device.inner.gpu.device, dr, None);
     sr.device.inner.fills.touch(sr);
-    let (d, d_at, s, s_at) = (&dr.host, dr.offset, &sr.host, sr.offset);
-    if d_at == 0 && s_at == 0 && dr.whole() && sr.whole() {
+    let (d_at, s_at) = (dr.offset, sr.offset);
+    if d_at == 0 && s_at == 0 && dr.whole() && sr.whole() && dr.shared().is_none() && sr.shared().is_none() {
+        let (d, s) = (dr.host(), sr.host());
         // SAFETY: live host resources.
         rec(p).record(|l| unsafe { l.CopyResource(d, s) });
         rec(p).probe("CopyResource");
@@ -1217,14 +1248,15 @@ unsafe extern "system" fn resolve_subresource(
     let stored = super::resource::rendered_as(&d.desc).and_then(|_| crate::formats::dxgi::rendered_as(format));
     let format = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(stored.unwrap_or(format) as i32);
     // SAFETY: live host textures.
-    rec(p).record(|l| unsafe { l.ResolveSubresource(&d.host, dst_sub, &s.host, src_sub, format) });
+    rec(p).record(|l| unsafe { l.ResolveSubresource(d.host(), dst_sub, s.host(), src_sub, format) });
 }
 
-/// `DiscardResource(resource, region)`: the region's layout is the PC's.
+/// `DiscardResource(resource, region)`: the region's layout is the PC's. A buffer that is part of its chunk's buffer
+/// keeps its bytes, which a discard allows: the chunk's other bytes aren't the title's to discard.
 unsafe extern "system" fn discard_resource(p: *mut Com<GraphicsList>, res: *mut c_void, region: *const D3D12_DISCARD_REGION) {
-    let Some(r) = resource(res).filter(|r| r.whole()) else { return };
+    let Some(r) = resource(res).filter(|r| r.whole() && r.shared().is_none()) else { return };
     // SAFETY: a live host resource and the title's region, or null.
-    rec(p).record(|l| unsafe { l.DiscardResource(&r.host, (!region.is_null()).then_some(region)) });
+    rec(p).record(|l| unsafe { l.DiscardResource(r.host(), (!region.is_null()).then_some(region)) });
 }
 
 fn queries<T: List>() -> [(&'static str, usize); 3] {

@@ -228,7 +228,7 @@ void TestRunners::initTestCase()
                                                                 {QStringLiteral("url"), QUrl::fromLocalFile(m_zip).toString()},
                                                                 {QStringLiteral("executable"), QStringLiteral("native/engine")}});
     feed.insert(QStringLiteral("percyscarlett"), QJsonObject{{QStringLiteral("keep"), true}});
-    for (const char* id : {"sandbar", "darner", "victory-nvidia", "xvalkyrie", "openscarlett", "mandy", "victory-lite", "foxhound", "whiplash-amd", "whiplash-nvidia"})
+    for (const char* id : {"sandbar", "darner", "victory-nvidia", "xvalkyrie", "openscarlett", "mandy", "victory-lite", "foxhound", "whiplash-amd", "whiplash-nvidia", "larp"})
         feed.insert(QLatin1String(id), QJsonObject{{QStringLiteral("keep"), true}});
     feed.insert(QStringLiteral("victory-dexnom"), QJsonObject{{QStringLiteral("commit"), m_commit.isEmpty() ? QString(40, QLatin1Char('0')) : m_commit},
                                                                {QStringLiteral("repo"), QUrl::fromLocalFile(repo).toString()},
@@ -279,7 +279,7 @@ void TestRunners::aRunnerOnAForgeIsFetchedFromIt()
 void TestRunners::curatedList()
 {
     const QList<RunnerSpec>& list = Runners::curated();
-    QCOMPARE(list.size(), 15);
+    QCOMPARE(list.size(), 16);
     // runners only: no Core ships with the launcher, and the protocol Core is in the list only while
     // XSEMU_EMULATOR names a program (this test sets none)
     QVERIFY(!Runners::find(QStringLiteral("xsemu")));

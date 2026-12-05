@@ -5,10 +5,14 @@
 //! so a value it needs again is made again, a register it reads at a join is a phi whether the paths changed it or not,
 //! and a flag it sets is set whether anything reads it; the host compiler would remove all of these, but its time grows
 //! with what it is given. Calls are repeated or dropped only where their function reads no memory (dropped where it
-//! reads only memory too), never wave or quad operations, whose lanes depend on where they run.
+//! reads only memory too), never wave or quad operations, whose lanes depend on where they run, but for the resource
+//! reads [`super::reads`] proves the same value. Branch facts ([`super::facts`]) make constants of what a branch's
+//! side knows, and send a branch on a constant to its one side.
 
+use super::facts::{facts, fold_branches};
 use super::module::{Attr, BinOp, BlockId, Body, CastOp, FuncId, InstId, Module, Op, Pred, TypeId, Value};
 use super::module::{Const, Md, Type};
+use super::reads::{Read, Reads};
 use crate::hash::FxMap;
 
 /// What an instruction's value is made of, for finding a repeat.
@@ -24,7 +28,7 @@ enum Key {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Purity {
+pub(super) enum Purity {
     /// Reads no memory: may be repeated or dropped.
     Pure,
     /// Reads memory only: may be dropped.
@@ -32,12 +36,12 @@ enum Purity {
     Effect,
 }
 
-fn purity(m: &Module, f: FuncId) -> Purity {
+pub(super) fn purity(m: &Module, f: FuncId) -> Purity {
     let func = &m.functions[f.0 as usize];
     if func.name.starts_with("dx.op.wave") || func.name.starts_with("dx.op.quad") {
         return Purity::Effect;
     }
-    let attrs = func.attrs.map_or(&[][..], |a| &m.attrs[a.0 as usize][..]);
+    let attrs = attrs(m, f);
     if attrs.contains(&Attr::ReadNone) {
         Purity::Pure
     } else if attrs.contains(&Attr::ReadOnly) {
@@ -47,7 +51,19 @@ fn purity(m: &Module, f: FuncId) -> Purity {
     }
 }
 
-fn operands_mut(op: &mut Op, mut f: impl FnMut(&mut Value)) {
+fn attrs(m: &Module, f: FuncId) -> &[Attr] {
+    m.functions[f.0 as usize].attrs.map_or(&[][..], |a| &m.attrs[a.0 as usize][..])
+}
+
+/// Whether a call of `f` may write memory: one with an effect that doesn't read none and isn't a wave or quad
+/// operation.
+fn may_write(m: &Module, f: FuncId) -> bool {
+    let name = &m.functions[f.0 as usize].name;
+    let lanes = name.starts_with("dx.op.wave") || name.starts_with("dx.op.quad");
+    purity(m, f) == Purity::Effect && !attrs(m, f).contains(&Attr::ReadNone) && !lanes
+}
+
+pub(super) fn operands_mut(op: &mut Op, mut f: impl FnMut(&mut Value)) {
     match op {
         Op::Bin(_, a, b, _) | Op::Cmp(_, a, b) => {
             f(a);
@@ -79,7 +95,7 @@ fn operands_mut(op: &mut Op, mut f: impl FnMut(&mut Value)) {
     }
 }
 
-fn successors(op: &Op) -> Vec<BlockId> {
+pub(super) fn successors(op: &Op) -> Vec<BlockId> {
     match op {
         Op::Br(to) => vec![*to],
         Op::CondBr { then, other, .. } => vec![*then, *other],
@@ -88,7 +104,7 @@ fn successors(op: &Op) -> Vec<BlockId> {
     }
 }
 
-fn resolve(map: &FxMap<InstId, Value>, mut v: Value) -> Value {
+pub(super) fn resolve(map: &FxMap<InstId, Value>, mut v: Value) -> Value {
     while let Value::Inst(id) = v {
         match map.get(&id) {
             Some(&to) => v = to,
@@ -205,14 +221,22 @@ fn trivial_phis(body: &Body, map: &mut FxMap<InstId, Value>) -> bool {
     }
 }
 
-/// Repeats of a dominating instruction, added to `map`; whether any was found.
-fn repeats(m: &mut Module, body: &Body, idom: &[Option<usize>], rpo: &[usize], map: &mut FxMap<InstId, Value>) -> bool {
-    let mut children = vec![Vec::new(); body.blocks.len()];
+/// Each block's children in the dominator tree, in reverse post-order.
+pub(super) fn children(idom: &[Option<usize>], rpo: &[usize], n: usize) -> Vec<Vec<usize>> {
+    let mut children = vec![Vec::new(); n];
     for &b in rpo.iter().skip(1) {
         if let Some(d) = idom[b] {
             children[d].push(b);
         }
     }
+    children
+}
+
+/// Repeats of a dominating instruction, added to `map`, a fixed resource read among them, and repeats of a read of
+/// what the program may write within one block, with nothing that may write between; whether any was found.
+fn repeats(m: &mut Module, body: &Body, idom: &[Option<usize>], rpo: &[usize], map: &mut FxMap<InstId, Value>, reads: &Reads) -> bool {
+    let children = children(idom, rpo, body.blocks.len());
+    let mut local: FxMap<(Key, TypeId), InstId> = FxMap::default();
     let mut table: FxMap<(Key, TypeId), InstId> = FxMap::default();
     let mut undo: Vec<(Key, TypeId)> = Vec::new();
     let mut any = false;
@@ -235,11 +259,29 @@ fn repeats(m: &mut Module, body: &Body, idom: &[Option<usize>], rpo: &[usize], m
             Step::Enter(b) => b,
         };
         marks.push(undo.len());
+        local.clear();
         for &id in &body.blocks[b] {
             if map.contains_key(&id) {
                 continue;
             }
             let inst = &body.insts[id.0 as usize];
+            if let Op::Call(f, args) = &inst.op {
+                let read = reads.of(m, body, &inst.op);
+                if read == Some(Read::Written) {
+                    let key = (Key::Call(*f, args.iter().map(|&v| resolve(map, v)).collect()), inst.ty);
+                    match local.get(&key) {
+                        Some(&first) => {
+                            map.insert(id, Value::Inst(first));
+                            any = true;
+                        }
+                        None => _ = local.insert(key, id),
+                    }
+                    continue;
+                }
+                if read.is_none() && may_write(m, *f) {
+                    local.clear();
+                }
+            }
             if let Some(v) = fold(m, &inst.op, inst.ty, |v| resolve(map, v)) {
                 map.insert(id, v);
                 any = true;
@@ -253,7 +295,9 @@ fn repeats(m: &mut Module, body: &Body, idom: &[Option<usize>], rpo: &[usize], m
                 Op::Select { cond, then, other } => Key::Select(r(*cond), r(*then), r(*other)),
                 Op::ExtractValue(a, at) => Key::Extract(r(*a), at.clone()),
                 Op::Gep { inbounds, ptr, indices } => Key::Gep(*inbounds, r(*ptr), indices.iter().map(|&v| r(v)).collect()),
-                Op::Call(f, args) if purity(m, *f) == Purity::Pure => Key::Call(*f, args.iter().map(|&v| r(v)).collect()),
+                Op::Call(f, args) if purity(m, *f) == Purity::Pure || reads.of(m, body, &inst.op) == Some(Read::Fixed) => {
+                    Key::Call(*f, args.iter().map(|&v| r(v)).collect())
+                }
                 _ => continue,
             };
             let key = (key, inst.ty);
@@ -496,14 +540,26 @@ fn fold(m: &mut Module, op: &Op, ty: TypeId, r: impl Fn(Value) -> Value) -> Opti
 
 /// Cleans up `body` (see the module's note).
 pub fn simplify(m: &mut Module, body: &mut Body) {
-    let (idom, rpo) = dominators(body);
     let mut map = FxMap::default();
-    let mut rounds = 0;
+    let mut idom;
+    let mut passes = 0;
     loop {
-        let phis = trivial_phis(body, &mut map);
-        let repeated = repeats(m, body, &idom, &rpo, &mut map);
-        rounds += 1;
-        if !(phis || repeated) || rounds == 4 {
+        let rpo;
+        (idom, rpo) = dominators(body);
+        let reads = Reads::new(m, body);
+        let mut rounds = 0;
+        loop {
+            let phis = trivial_phis(body, &mut map);
+            let known = facts(m, body, &idom, &rpo, &mut map);
+            let hoisted = reads.hoist(m, body, &idom, &map);
+            let repeated = repeats(m, body, &idom, &rpo, &mut map, &reads);
+            rounds += 1;
+            if !(phis || known || hoisted || repeated) || rounds == 4 {
+                break;
+            }
+        }
+        passes += 1;
+        if passes == 4 || !fold_branches(m, body, &map) {
             break;
         }
     }
@@ -905,5 +961,188 @@ mod tests {
         assert_eq!(args[0], m.i32(0), "0 as a float, scaled, is 0");
         assert_eq!(args[1], m.i32(3.0f32.to_bits().into()));
         assert!(matches!(args[2], Value::Inst(_)), "a subnormal result stays, for the shader's denormal mode");
+    }
+
+    #[derive(Clone, Copy)]
+    struct Views {
+        thread_id: FuncId,
+        store: FuncId,
+        heap: FuncId,
+        annotate: FuncId,
+        props: super::super::module::TypeId,
+        load: FuncId,
+        cbuffer: FuncId,
+        write: FuncId,
+        barrier: FuncId,
+        atomic: FuncId,
+    }
+
+    /// [`fixture`] with heap views, their raw loads, cbuffer reads, stores, atomics and a barrier.
+    fn views() -> (Module, Views) {
+        let Fixture { mut m, thread_id, store } = fixture();
+        let (void, i32_ty, i1_ty, i8_ty) = (m.void(), m.int(32), m.int(1), m.int(8));
+        let i8p = m.pointer(i8_ty, 0);
+        let handle = m.ty(Type::Struct(Some("dx.types.Handle".into()), vec![i8p]));
+        let props = m.ty(Type::Struct(Some("dx.types.ResourceProperties".into()), vec![i32_ty, i32_ty]));
+        let (rn, ro, effect) = (&[Attr::NoUnwind, Attr::ReadNone][..], &[Attr::NoUnwind, Attr::ReadOnly][..], &[Attr::NoUnwind][..]);
+        let heap = m.declare("dx.op.createHandleFromHeap", handle, &[i32_ty, i32_ty, i1_ty, i1_ty], rn);
+        let annotate = m.declare("dx.op.annotateHandle", handle, &[i32_ty, handle, props], rn);
+        let load = m.declare("dx.op.rawBufferLoad.i32", i32_ty, &[i32_ty, handle, i32_ty], ro);
+        let cbuffer = m.declare("dx.op.cbufferLoadLegacy.i32", i32_ty, &[i32_ty, handle, i32_ty], ro);
+        let write = m.declare("dx.op.bufferStore.i32", void, &[i32_ty, handle, i32_ty, i32_ty], effect);
+        let barrier = m.declare("dx.op.barrier", void, &[i32_ty], &[Attr::NoDuplicate, Attr::NoUnwind]);
+        let atomic = m.declare("dx.op.atomicBinOp.i32", i32_ty, &[i32_ty, handle, i32_ty], effect);
+        (m, Views { thread_id, store, heap, annotate, props, load, cbuffer, write, barrier, atomic })
+    }
+
+    /// A handle to heap view `index`, a write view where `uav`.
+    fn view(b: &mut Builder<'_>, v: &Views, index: i64, uav: bool) -> Value {
+        use super::super::module::Const;
+        let args = vec![b.module.i32(218), b.module.i32(index), b.module.i1(false), b.module.i1(false)];
+        let h = b.call(v.heap, args);
+        let i32_ty = b.module.int(32);
+        let words = [11 | if uav { 1 << 12 } else { 0 }, 0].map(|w| b.module.constant(Const::Int(i32_ty, w)));
+        let props = Value::Const(b.module.constant(Const::Aggregate(v.props, words.to_vec())));
+        let op = b.module.i32(216);
+        b.call(v.annotate, vec![op, h, props])
+    }
+
+    fn count(m: &Module, ops: &[Op], name: &str) -> usize {
+        ops.iter().filter(|op| matches!(op, Op::Call(f, _) if m.functions[f.0 as usize].name == name)).count()
+    }
+
+    #[test]
+    fn a_write_views_reads_in_a_block_merge_until_something_may_write_and_other_views_reads_merge_across_writes() {
+        let (mut m, v) = views();
+        let void = m.void();
+        let mut b = m.define("main", void, &[], &[]);
+        let (uav, srv) = (view(&mut b, &v, 0, true), view(&mut b, &v, 1, false));
+        let x = opaque(&mut b, v.thread_id);
+        let k = b.module.i32(139);
+        let read = |b: &mut Builder<'_>, h: Value| b.call(v.load, vec![k, h, x]);
+        let (u1, u2, s1) = (read(&mut b, uav), read(&mut b, uav), read(&mut b, srv));
+        let op = b.module.i32(80);
+        b.call(v.barrier, vec![op]);
+        let (u3, s2) = (read(&mut b, uav), read(&mut b, srv));
+        let op = b.module.i32(69);
+        b.call(v.write, vec![op, uav, x, x]);
+        let u4 = read(&mut b, uav);
+        let op = b.module.i32(78);
+        b.call(v.atomic, vec![op, uav, x]);
+        let (u5, s3) = (read(&mut b, uav), read(&mut b, srv));
+        let us = [u1, u2, u3, u4, u5].into_iter().reduce(|a, c| b.bin(BinOp::Add, a, c)).expect("reads");
+        let ss = b.bin(BinOp::Add, s1, s2);
+        b.call(v.store, vec![us, ss, s3, x]);
+        b.ret(None);
+        let main = b.finish();
+        let ops = ops(&m, main);
+        assert_eq!(
+            count(&m, &ops, "dx.op.rawBufferLoad.i32"),
+            5,
+            "the write view's 5 reads are 4 (one after each write or barrier), the read view's 3 are 1"
+        );
+        let srv_reads = ops.iter().filter(|op| matches!(op, Op::Call(_, args) if args.get(1) == Some(&srv))).count();
+        assert_eq!(srv_reads, 1);
+    }
+
+    #[test]
+    fn fixed_reads_merge_and_move_to_where_they_run_once_and_reads_in_a_branch_or_loop_stay() {
+        for writes in [false, true] {
+            let (mut m, v) = views();
+            let (void, i32_ty) = (m.void(), m.int(32));
+            let mut b = m.define("main", void, &[], &[]);
+            let entry = b.current();
+            let (side, join, head, exit) = (b.new_block(), b.new_block(), b.new_block(), b.new_block());
+            let (cb, uav) = (view(&mut b, &v, 0, false), view(&mut b, &v, 1, true));
+            let x = opaque(&mut b, v.thread_id);
+            let zero = b.module.i32(0);
+            let c = b.cmp(Pred::IEq, x, zero);
+            b.cond_br(c, side, join);
+            b.at(side);
+            let k = b.module.i32(59);
+            let in_side = b.call(v.cbuffer, vec![k, cb, zero]);
+            let only_side = b.call(v.cbuffer, vec![k, cb, x]);
+            let u_side = b.call(v.load, vec![k, uav, x]);
+            b.br(join);
+            b.at(join);
+            let p = b.phi(i32_ty, vec![(in_side, side), (zero, entry)]);
+            let q = b.phi(i32_ty, vec![(only_side, side), (zero, entry)]);
+            let r = b.phi(i32_ty, vec![(u_side, side), (zero, entry)]);
+            let after = b.call(v.cbuffer, vec![k, cb, zero]);
+            let u_after = b.call(v.load, vec![k, uav, x]);
+            if writes {
+                let op = b.module.i32(69);
+                b.call(v.write, vec![op, uav, x, x]);
+            }
+            b.br(head);
+            b.at(head);
+            let i = b.phi(i32_ty, vec![(zero, join)]);
+            let one = b.module.i32(1);
+            let in_loop = b.call(v.cbuffer, vec![k, cb, one]);
+            let n = b.bin(BinOp::Add, i, in_loop);
+            b.add_incoming(i, n, head);
+            let done = b.cmp(Pred::IEq, n, x);
+            b.cond_br(done, exit, head);
+            b.at(exit);
+            let sum = [p, q, r, after, u_after].into_iter().reduce(|a, c| b.bin(BinOp::Add, a, c)).expect("values");
+            b.call(v.store, vec![sum, n, x, x]);
+            b.ret(None);
+            let main = b.finish();
+            let body = m.functions[main.0 as usize].body.as_ref().expect("a body");
+            let calls = |block: usize, name: &str| {
+                let ops: Vec<Op> = body.blocks[block].iter().map(|&id| body.insts[id.0 as usize].op.clone()).collect();
+                count(&m, &ops, name)
+            };
+            let cbuffer = "dx.op.cbufferLoadLegacy.i32";
+            assert_eq!(calls(0, cbuffer), 1, "the read made once after the join moves to the entry");
+            assert_eq!(calls(1, cbuffer), 1, "and the branch's repeat of it is that read, while one only the branch makes stays");
+            assert_eq!(calls(3, cbuffer), 1, "a read first made in a loop stays there");
+            let loads = (0..body.blocks.len()).map(|b| calls(b, "dx.op.rawBufferLoad.i32")).collect::<Vec<_>>();
+            assert_eq!(
+                loads,
+                if writes { vec![0, 1, 1, 0, 0] } else { vec![1, 0, 0, 0, 0] },
+                "a write view's reads are fixed only where nothing writes"
+            );
+        }
+    }
+
+    #[test]
+    fn a_branchs_condition_and_its_terms_are_known_on_each_side_alone() {
+        let Fixture { mut m, thread_id, store } = fixture();
+        let (void, i32_ty) = (m.void(), m.int(32));
+        let mut b = m.define("main", void, &[], &[]);
+        let (yes, inner, dead, no, join) = (b.new_block(), b.new_block(), b.new_block(), b.new_block(), b.new_block());
+        let x = opaque(&mut b, thread_id);
+        let (zero, one, two) = (b.module.i32(0), b.module.i32(1), b.module.i32(2));
+        let (low, high) = (b.cmp(Pred::IUlt, x, one), b.cmp(Pred::INe, x, two));
+        let both = b.bin(BinOp::And, low, high);
+        b.cond_br(both, yes, no);
+        b.at(yes);
+        let picked = b.select(high, x, zero);
+        let opposite = b.cmp(Pred::IUge, x, one);
+        let flipped = b.select(opposite, zero, picked);
+        b.cond_br(low, inner, dead);
+        b.at(dead);
+        b.br(inner);
+        b.at(inner);
+        let from_yes = b.phi(i32_ty, vec![(flipped, yes), (one, dead)]);
+        b.br(join);
+        b.at(no);
+        let either = b.bin(BinOp::Or, low, high);
+        let unknown = b.select(either, one, x);
+        b.br(join);
+        b.at(join);
+        let p = b.phi(i32_ty, vec![(from_yes, inner), (unknown, no)]);
+        let at_join = b.select(both, one, x);
+        b.call(store, vec![p, at_join, x, x]);
+        b.ret(None);
+        let main = b.finish();
+        let body = m.functions[main.0 as usize].body.as_ref().expect("a body");
+        assert_eq!(body.blocks.len(), 5, "the branch on what is known goes to its one side, and the block it skipped goes");
+        let ops = ops(&m, main);
+        let selects = ops.iter().filter(|op| matches!(op, Op::Select { .. })).count();
+        assert_eq!(selects, 2, "both selects behind the 'and' fold; the 'or' of its terms and the join know nothing");
+        let Op::Phi(incoming) = ops.iter().find(|op| matches!(op, Op::Phi(_))).expect("the join's phi") else { unreachable!() };
+        assert_eq!(incoming[0].0, x, "x < 1 and x != 2 picks x");
     }
 }

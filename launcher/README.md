@@ -71,6 +71,16 @@ settings and every change to them (from its F3 overlay or the launcher); the lau
 changed value per game in `%LOCALAPPDATA%\XCL\<title>\core-settings.toml` and starts the next run with
 `--settings` pointing at it.
 
+Game details' **Per-game overrides** card (`src/core/GameOverrides`) shows what the game's runner
+takes, each row labelled, with Default meaning "don't override". Every runner gets the console. A
+runner from the catalog adds its switches (`options`; Default is the switch as set on the Runners
+page, which stays the default for every game; a game's own choice is kept in its overrides under
+`option/<runner>/<key>`) and its per-game `settings`. The protocol Core adds the overlay at start, the
+quality preset, and the settings it declared in the last schema it sent (kept in the launcher's
+settings; until a Core has sent one, Ray tracing, `gpu.raytracing`), written to the game's
+`core-settings.toml`, where F3 changes land too. The console setting and the synthetic title's
+`harness.*` settings are left out.
+
 `fake-xsemu` (`tools/fake-xsemu`) stands in for a protocol Core in tests and the screenshot lever.
 Choose its
 behaviour with `FAKE_XSEMU_SCENARIO`: `ok`, `crash`, `device_removed`, `files_missing`,
@@ -187,7 +197,9 @@ The pins move by themselves: `.github/workflows/pin-runners.yml` runs `scripts/p
 which moves a release runner's `releaseTag`, `assetName`, `assetSha256` and `fileSha256` to the
 newest release its repository publishes with a digest (asking the runner's mirrors in order when its
 own forge refuses, under the same rules), and merges the change only when nothing else in the file
-moved. A source build's commit moves by hand.
+moved. A runner with no Git home, whose release asset or source archive comes from an `assetUrl`
+holding `{tag}`, moves the same way, from the `index.json` beside its `{tag}` folders. A source
+build's commit moves by hand.
 
 ## Screenshot lever
 

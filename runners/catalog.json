@@ -2199,6 +2199,63 @@
       "stop": "closeWindow",
       "stopGraceMs": 10000,
       "embed": "docked"
+    },
+    {
+      "id": "larp",
+      "name": "larp",
+      "comments": [
+        "larp has no public Git home. XSEmu hosts it in its own R2 bucket (xsemu-runners): larp-win64.zip, built with cargo build --release --locked -p larp (Rust 1.98.1, MSVC) from larp-src.zip in the same {tag} folder, which is the source as received minus shaders/. That folder held replacement shaders decompiled from one title's own shader programs (game-derived), so neither the source zip nor the build carries them; the package has an empty shader-replace folder because larp run stops without one.",
+        "the source still carries title-derived data: GPU instruction words used as patch templates (larp-shader emit/by_hash), a hook table for one exact executable (larp-game hooks.rs) and bcpack-tables.bin, whose origin is undocumented; XSEMU-PACKAGE.md in the source zip lists them",
+        "larp/index.json beside the {tag} folders lists the versions, and scripts/pin_runners.py moves the pin from it",
+        "the package carries Microsoft's Agility SDK 1.620.2 in D3D12\\ (larp exports D3D12SDKVersion 620 and D3D12SDKPath .\\D3D12\\), AMD FidelityFX SDK v2.4.0's signed DLLs in fsr\\, NVIDIA's DLSS 310.9.16 runtime in dlss\\ (NVIDIA's binaries under NVIDIA's licence, not the GPL), SDL3 3.4.20 and the VC++ runtime, each byte-identical to its vendor's download",
+        "-skipToIIS is the title's own argument for skipping its intro videos; the launch script larp's author ships passes it unless asked to keep the intro"
+      ],
+      "summary": "Community-runtime fork with FSR and DLSS upscaling, frame generation, Reflex and an in-game settings menu (F10).",
+      "badge": "NVIDIA",
+      "licence": "GPL-3.0-or-later",
+      "note": "XSEmu builds this package from larp's source and hosts it with that source beside it. Replacement shaders made from game files are left out, so larp translates those shaders itself. It includes NVIDIA's DLSS files, which come under NVIDIA's own licence. Its author lists an NVIDIA card with a current driver as a requirement.",
+      "windowsOnly": true,
+      "install": "release",
+      "releaseTag": "2026.12.05",
+      "assetName": "larp-win64.zip",
+      "assetSha256": "ee81829c761806abe003bd764343f07acbc71f4be92fc1776535f41d23b10f91",
+      "assetUrl": "https://pub-da8e4edb40894fb6b3e26e9cdffb1688.r2.dev/larp/{tag}/larp-win64.zip",
+      "executable": "larp.exe",
+      "launchArgs": ["run", "{gameExe}", "--execute", "--console", "{console}"],
+      "environment": [
+        "LARP_CACHE_DIR={runnerDir}/cache",
+        "LARP_DATA_DIR={runnerDir}/data",
+        "LARP_FSR_PATH={installDir}\\fsr",
+        "LARP_DLSS_PATH={installDir}\\dlss"
+      ],
+      "clearEnvironment": ["LARP_SHADER_REPLACE", "LARP_GAME_DIR"],
+      "options": [
+        {
+          "key": "skipIntro",
+          "label": "Skip intro videos",
+          "description": "Starts at the title's first interactive screen (its own -skipToIIS argument), as larp's own launch script does unless asked to keep the intro.",
+          "on": true,
+          "arguments": ["--", "-skipToIIS"]
+        }
+      ],
+      "settings": [
+        {
+          "key": "frameRate",
+          "label": "Frame rate",
+          "description": "LARP_FRAME_RATE: the frames a second the title aims for. It wins over the frame-rate cap in larp's F10 menu.",
+          "choices": [
+            {"label": "Default (the F10 menu's)", "value": ""},
+            {"label": "30", "value": "30"},
+            {"label": "40", "value": "40"},
+            {"label": "60", "value": "60"}
+          ],
+          "variable": "LARP_FRAME_RATE"
+        }
+      ],
+      "cacheDir": "{runnerDir}/cache",
+      "stop": "sysCommandClose",
+      "stopGraceMs": 10000,
+      "embed": "docked"
     }
   ]
 }

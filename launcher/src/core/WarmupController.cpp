@@ -371,7 +371,7 @@ void WarmupController::startRunnerStep()
     m_process = p;
     // the game's choices reach a pre-cache the way they reach a run: its environment only, since
     // the pre-cache command line is the runner's own
-    p->setProcessEnvironment(m_spec->processEnvironment(tokens, m_settings.runnerOptions(m_spec->id), true,
+    p->setProcessEnvironment(m_spec->processEnvironment(tokens, m_settings.runnerOptions(m_spec->id, m_game.titleId()), true,
                                                         m_settings.gameOverrides(m_game.titleId())));
     p->setWorkingDirectory(QFileInfo(program).absolutePath());
     connect(p, &QProcess::readyReadStandardOutput, this, [this, p] {

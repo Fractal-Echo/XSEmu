@@ -5,7 +5,9 @@
 #include "DevFixtures.h"
 #include "EmulatorController.h"
 #include "LaunchConfig.h"
+#include "GameOverrides.h"
 #include "Library.h"
+#include "Paths.h"
 #include "Runner.h"
 #include "RunnerManager.h"
 #include "app/Services.h"
@@ -17,6 +19,7 @@
 #include "shell/LaunchErrors.h"
 #include "shell/MainWindow.h"
 #include "theme/Theme.h"
+#include "TitleConfig.h"
 #include "widgets/Badge.h"
 #include "widgets/GameHero.h"
 #include "widgets/Button.h"
@@ -29,6 +32,10 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QGridLayout>
+#include <QJsonArray>
+#include <QLineEdit>
+#include <QMap>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QPixmap>
@@ -61,11 +68,15 @@ private slots:
     void longHeroNameKeepsItsActionsInside();
     void qualityPresetsOffWithoutCore();
     void runnerChoicesArePerGame();
+    void overrideRowsFollowTheRunner();
+    void runnerSwitchesArePerGame();
+    void coreSettingsArePerGame();
 
 private:
     QAbstractButton* button(const char* name) const;
     void click(const char* name);
     Game fixtureGame(const QString& title) const;
+    QStringList overrideCaptions() const;
 
     QTemporaryDir m_fixtures;
     std::unique_ptr<QTemporaryDir> m_dir;
@@ -621,10 +632,10 @@ void TestInGame::shippedDesignSurfaces()
     QVERIFY2(pinnedLine, "the picker line says Series X only");
     QTest::keyClick(m_w.get(), Qt::Key_Escape);
 
-    // the runner's own per-game choices are a card on Game details (#85)
+    // the runner's own per-game choices are rows of Per-game overrides on Game details (#85)
     m_s->settings.setGameOverride(garden.titleId(), QStringLiteral("runner"), QStringLiteral("victory-nvidia"));
-    QTRY_VERIFY_WITH_TIMEOUT(m_w->gameDetailsPage()->findChild<QWidget*>(QStringLiteral("runnerSettingsCard"))->isVisibleTo(m_w->gameDetailsPage()), 5000);
-    QVERIFY(m_w->gameDetailsPage()->findChild<SegmentedControl*>(QStringLiteral("runnerSetting-fps")));
+    QTRY_VERIFY_WITH_TIMEOUT(m_w->gameDetailsPage()->findChild<SegmentedControl*>(QStringLiteral("runnerSetting-fps")), 5000);
+    QVERIFY(m_w->gameDetailsPage()->findChild<SegmentedControl*>(QStringLiteral("runnerSetting-fps"))->isVisibleTo(m_w->gameDetailsPage()));
 }
 
 void TestInGame::qualityPresetsShowAndApply()
@@ -767,6 +778,181 @@ void TestInGame::longHeroNameKeepsItsActionsInside()
     QVERIFY2(play->mapTo(&host, QPoint(play->width(), 0)).x() <= host.width(), "the action stays inside the row");
     // the page can be 520 wide: the hero must not force the scroll content wider than that
     QVERIFY2(hero->minimumSizeHint().width() <= 520, qPrintable(QString::number(hero->minimumSizeHint().width())));
+}
+
+// The caption of every row of Per-game overrides whose control shows, in order. A control that
+// shows without its caption fails the test: that is how the rows lost their labels on a runner's
+// game (the rows were hidden by their captions alone).
+QStringList TestInGame::overrideCaptions() const
+{
+    GameDetailsPage* page = m_w->gameDetailsPage();
+    QWidget* card = page->findChild<QWidget*>(QStringLiteral("overridesCard"));
+    if (!card)
+        return {QStringLiteral("no card")};
+    QStringList out;
+    for (QGridLayout* grid : card->findChildren<QGridLayout*>()) {
+        // each row's single-column cells (the hairlines and headings span both columns)
+        QMap<int, QWidget*> captions;
+        QMap<int, QWidget*> controls;
+        for (int i = 0; i < grid->count(); ++i) {
+            int row = 0, column = 0, rows = 0, columns = 0;
+            grid->getItemPosition(i, &row, &column, &rows, &columns);
+            if (columns == 1 && grid->itemAt(i)->widget())
+                (column == 0 ? captions : controls).insert(row, grid->itemAt(i)->widget());
+        }
+        for (auto it = controls.cbegin(); it != controls.cend(); ++it) {
+            QWidget* control = it.value();
+            if (!(qobject_cast<SegmentedControl*>(control) || qobject_cast<QLineEdit*>(control)) || !control->isVisibleTo(page))
+                continue;
+            auto* label = qobject_cast<QLabel*>(captions.value(it.key()));
+            out << (label && label->isVisibleTo(page) && !label->text().isEmpty() ? label->text() : QStringLiteral("<no caption>"));
+        }
+    }
+    return out;
+}
+
+// Per-game overrides shows what the game's runner takes, every row with its caption: the console
+// and the Core's settings for the XSEmu Core; the console and the runner's own switches and choices
+// for a runner, with nothing that says it is not in the Core yet.
+void TestInGame::overrideRowsFollowTheRunner()
+{
+    const Game garden = fixtureGame(QStringLiteral("Signal Garden"));
+    QTRY_VERIFY_WITH_TIMEOUT(m_s->library.game(garden.titleId()).isValid(), 10000);
+    const QString id = garden.titleId();
+    m_w->showGameDetails(garden);
+    QApplication::processEvents();
+    GameDetailsPage* page = m_w->gameDetailsPage();
+    const auto notInBuild = [page] {
+        for (QLabel* label : page->findChildren<QLabel*>()) {
+            if (label->isVisibleTo(page) && label->text().contains(QStringLiteral("Not in this XSEmu Core build")))
+                return true;
+        }
+        return false;
+    };
+
+    QStringList captions = overrideCaptions();
+    QVERIFY2(!captions.contains(QStringLiteral("<no caption>")), qPrintable(captions.join(QLatin1Char('|'))));
+    QCOMPARE(captions.value(0), QStringLiteral("Console"));
+    QVERIFY2(captions.contains(QStringLiteral("Ray tracing")), qPrintable(captions.join(QLatin1Char('|'))));
+
+    for (const char* runnerId : {"sandbar", "kelvaroq", "victory-nvidia"}) {
+        const RunnerSpec* runner = Runners::find(QLatin1String(runnerId));
+        QVERIFY(runner);
+        m_s->settings.setGameOverride(id, QStringLiteral("runner"), runner->id);
+        QStringList want{QStringLiteral("Console")};
+        for (const RunnerSpec::Option& option : runner->options)
+            want << option.label;
+        for (const RunnerSpec::Setting& setting : runner->settings)
+            want << setting.label;
+        QTRY_COMPARE_WITH_TIMEOUT(overrideCaptions(), want, 5000);
+        QVERIFY2(!notInBuild(), runnerId);
+        auto* coreRow = page->findChild<SegmentedControl*>(QStringLiteral("coreSetting-gpu.raytracing"));
+        QVERIFY2(!coreRow || !coreRow->isVisibleTo(page), runnerId);
+    }
+}
+
+// A runner's switch is set on the Runners page for every game and on Game details for one game:
+// Default there is the Runners page's choice, and the game's own choice reaches its runs only.
+void TestInGame::runnerSwitchesArePerGame()
+{
+    const Game garden = fixtureGame(QStringLiteral("Signal Garden"));
+    QTRY_VERIFY_WITH_TIMEOUT(m_s->library.game(garden.titleId()).isValid(), 10000);
+    const QString id = garden.titleId();
+    const RunnerSpec* larp = Runners::find(QStringLiteral("larp"));
+    QVERIFY(larp);
+    m_s->settings.setGameOverride(id, QStringLiteral("runner"), larp->id);
+    m_w->showGameDetails(garden);
+    GameDetailsPage* page = m_w->gameDetailsPage();
+    QTRY_VERIFY_WITH_TIMEOUT(page->findChild<SegmentedControl*>(QStringLiteral("runnerOption-skipIntro")), 5000);
+    SegmentedControl* skip = page->findChild<SegmentedControl*>(QStringLiteral("runnerOption-skipIntro"));
+    QCOMPARE(skip->items(), (QStringList{QStringLiteral("Default (On)"), QStringLiteral("On"), QStringLiteral("Off")}));
+    QCOMPARE(skip->currentIndex(), 0);
+
+    const auto tokens = larp->tokens(garden.folder, QDir(garden.folder).filePath(garden.exe), id, QStringLiteral("lockhart"), 0);
+    const auto args = [&] { return larp->runArguments(tokens, m_s->settings.runnerOptions(larp->id, id), m_s->settings.gameOverrides(id)); };
+    QVERIFY2(args().contains(QStringLiteral("-skipToIIS")), qPrintable(args().join(QLatin1Char(' '))));
+
+    // Off for this game: kept with the game, and its runs leave the switch out
+    skip->setCurrentIndex(2);
+    QTRY_COMPARE(m_s->settings.gameOverrides(id).value(AppSettings::gameOptionKey(larp->id, QStringLiteral("skipIntro"))), QVariant(false));
+    QVERIFY2(!args().contains(QStringLiteral("-skipToIIS")), qPrintable(args().join(QLatin1Char(' '))));
+    QVERIFY2(m_s->settings.runnerOptions(larp->id).isEmpty(), "the Runners page's choice is left as it was");
+
+    // Default follows the Runners page
+    skip->setCurrentIndex(0);
+    QTRY_VERIFY(!m_s->settings.gameOverrides(id).contains(AppSettings::gameOptionKey(larp->id, QStringLiteral("skipIntro"))));
+    m_s->settings.setRunnerOption(larp->id, QStringLiteral("skipIntro"), false);
+    QTRY_COMPARE(skip->items().value(0), QStringLiteral("Default (Off)"));
+    QVERIFY(!args().contains(QStringLiteral("-skipToIIS")));
+    skip->setCurrentIndex(1);
+    QTRY_VERIFY(args().contains(QStringLiteral("-skipToIIS")));
+}
+
+// The XSEmu Core's settings for one game go into its core-settings.toml, which the Core reads at
+// start: ray tracing before any Core has sent its schema, then every setting the schema declares
+// but the console and the overlay at start (the launcher's rows) and the synthetic title's. Default
+// takes the line out of the file.
+void TestInGame::coreSettingsArePerGame()
+{
+    const Game garden = fixtureGame(QStringLiteral("Signal Garden"));
+    QTRY_VERIFY_WITH_TIMEOUT(m_s->library.game(garden.titleId()).isValid(), 10000);
+    const QString id = garden.titleId();
+    m_w->showGameDetails(garden);
+    QApplication::processEvents();
+    GameDetailsPage* page = m_w->gameDetailsPage();
+    const TitleConfig file(Paths::coreSettingsToml(id));
+
+    SegmentedControl* rt = page->findChild<SegmentedControl*>(QStringLiteral("coreSetting-gpu.raytracing"));
+    QVERIFY2(rt && rt->isVisibleTo(page), "ray tracing is offered before the Core has sent its schema");
+    QCOMPARE(rt->items(), (QStringList{QStringLiteral("Default (Off)"), QStringLiteral("On"), QStringLiteral("Off")}));
+    rt->setCurrentIndex(1);
+    QTRY_COMPARE(file.value(QStringLiteral("gpu.raytracing")), QVariant(true));
+    rt->setCurrentIndex(0);
+    QTRY_VERIFY(!file.contains(QStringLiteral("gpu.raytracing")));
+
+    // the schema a Core sent replaces the stand-in
+    QJsonArray schema = GameOverrides::fallbackCoreSchema();
+    for (const char* entry : {R"({"id":"present.frame_cap","group":"Present","label":"Frame cap","help":"0: no cap.","apply":"live","default":0,"type":"int","min":0,"max":360,"unit":"fps"})",
+                              R"({"id":"audio.output","group":"Audio","label":"Output","help":"","apply":"restart","default":"wasapi","type":"choice","options":["wasapi","null"]})",
+                              R"({"id":"console.profile","group":"System","label":"Console","help":"","apply":"restart","default":"series_s","type":"choice","options":["series_s","series_x"]})",
+                              R"({"id":"harness.title","group":"Harness","label":"Synthetic title","help":"","apply":"restart","default":false,"type":"bool"})",
+                              R"({"id":"overlay.open","group":"Overlay","label":"Open at start","help":"","apply":"restart","default":false,"type":"bool"})"})
+        schema.append(QJsonDocument::fromJson(entry).object());
+    m_s->settings.setCoreSettingsSchema(schema);
+    QTRY_VERIFY_WITH_TIMEOUT(page->findChild<QLineEdit*>(QStringLiteral("coreSetting-present.frame_cap")), 5000);
+    QCOMPARE(overrideCaptions(), (QStringList{QStringLiteral("Console"), QStringLiteral("Overlay at start"), QStringLiteral("Quality preset"),
+                                              QStringLiteral("Ray tracing"),
+                                              QStringLiteral("Frame cap"), QStringLiteral("Output")}));
+
+    QLineEdit* cap = page->findChild<QLineEdit*>(QStringLiteral("coreSetting-present.frame_cap"));
+    QCOMPARE(cap->placeholderText(), QStringLiteral("Default (0 fps)"));
+    cap->setText(QStringLiteral("500"));
+    emit cap->editingFinished();
+    QTRY_COMPARE(file.value(QStringLiteral("present.frame_cap")).toLongLong(), 360); // clamped into its range
+    cap->setText({});
+    emit cap->editingFinished();
+    QTRY_VERIFY(!file.contains(QStringLiteral("present.frame_cap")));
+
+    SegmentedControl* output = page->findChild<SegmentedControl*>(QStringLiteral("coreSetting-audio.output"));
+    QVERIFY(output);
+    output->setCurrentIndex(output->items().indexOf(QStringLiteral("null")));
+    QTRY_COMPARE(file.value(QStringLiteral("audio.output")).toString(), QStringLiteral("null"));
+
+    // a value F3 saved shows as the game's choice, and Use defaults takes it away with the rest
+    QVERIFY(TitleConfig(Paths::coreSettingsToml(id)).set(QStringLiteral("gpu.raytracing"), true));
+    m_s->settings.setGameOverride(id, QStringLiteral("overlay"), true);
+    QTRY_COMPARE(rt->currentIndex(), 1);
+    Button* reset = nullptr;
+    for (Button* b : page->findChildren<Button*>()) {
+        if (b->isVisibleTo(page) && b->text() == QLatin1String("Use defaults"))
+            reset = b;
+    }
+    QVERIFY(reset);
+    reset->click();
+    QTRY_VERIFY(!file.contains(QStringLiteral("gpu.raytracing")));
+    QVERIFY(!file.contains(QStringLiteral("audio.output")));
+    QVERIFY(!m_s->settings.gameOverrides(id).contains(QStringLiteral("overlay")));
+    QTRY_COMPARE(rt->currentIndex(), 0);
 }
 
 int main(int argc, char** argv)

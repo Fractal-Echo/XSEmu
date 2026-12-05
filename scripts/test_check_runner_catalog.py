@@ -114,6 +114,18 @@ class Check(unittest.TestCase):
         code, out = run(edited(replaced))
         self.assertEqual(code, 0, out)
 
+    def test_a_release_runner_without_a_repo_passes_when_a_mirror_index_lists_its_versions(self):
+        def indexed(catalog):
+            darner = runner(catalog, "darner")
+            del darner["forge"], darner["repo"], darner["mirrors"]
+            darner["assetUrl"] = "https://files.example.org/darner/{tag}/darner.exe"
+        code, out = run(edited(indexed))
+        self.assertEqual(code, 0, out)
+        def fixed(catalog):
+            indexed(catalog)
+            runner(catalog, "darner")["assetUrl"] = "https://files.example.org/darner/v1/darner.exe"
+        self.assertRefused(edited(fixed), "darner", "must name a repo")
+
     def test_a_mirror_is_checked_like_the_runners_own_home(self):
         def mirror(value):
             return lambda c: runner(c, "kelvaroq").__setitem__("mirrors", value)

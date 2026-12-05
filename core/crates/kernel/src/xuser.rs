@@ -155,7 +155,7 @@ struct UserTable {
 
 /// `IXUserGamertagImpl`.
 #[repr(C)]
-struct GamertagTable {
+struct GamertagVtbl {
     query_interface: unsafe extern "system" fn(This, *const GUID, *mut *mut c_void) -> Hresult,
     add_ref: unsafe extern "system" fn(This) -> u32,
     release: unsafe extern "system" fn(This) -> u32,
@@ -225,7 +225,7 @@ static USER: Object<UserTable> = Object {
     },
 };
 
-static NAMES: Object<GamertagTable> = Object { table: &GamertagTable { query_interface, add_ref, release, get_gamertag } };
+static NAMES: Object<GamertagVtbl> = Object { table: &GamertagVtbl { query_interface, add_ref, release, get_gamertag } };
 
 /// Writes `value` through `out`, or fails with `E_POINTER` for a null one.
 ///
