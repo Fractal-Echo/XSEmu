@@ -2,18 +2,22 @@
 //! dispatch of the same groups that runs the instructions between two cuts, and hands its registers on to the next
 //! through a scratch UAV, `u0, space 101`.
 //!
-//! A cut is an instruction of a block every wave of the group passes exactly once: a block that dominates every end
-//! and is in no loop. With LDS, a cut sits right after an `s_barrier`, so the whole group is there, and the group's
-//! LDS goes along with its registers. No cut has a float-mode write before it in its block, and none leaves a
-//! descriptor's SGPR offset (which the translator keeps outside the registers) in an earlier part than its image.
+//! A cut is an instruction of a block in no loop, so a wave passes it at most once; each cut dominates the next. A
+//! part runs from its cut (the program's start for the first) to the next cut or an end: a wave that reaches the next
+//! cut hands its registers on, one that reaches an end first is done, and each thread says which in the first dword
+//! it hands on (1 to go on), so the next part ends a done wave at once. With LDS, a cut sits right after an
+//! `s_barrier`, where every wave still running is, and the group's LDS goes along: each wave copies all of it, lane by
+//! lane, so it doesn't matter which waves are done. No cut has a float-mode write before it in its block, and none
+//! leaves a descriptor's SGPR offset (which the translator keeps outside the registers) in an earlier part than its
+//! image.
 //!
 //! The host gives each part a header in the root CBV `b2, space 0` ([`HEADER_REGISTER`]): the dispatch's groups along x
 //! and y, how many groups the scratch has room for (`cap`), the first group it holds (`first`), then for an indirect
 //! dispatch the title address of its arguments, whose groups along x and y are read from there instead (a program
 //! that reads title memory only: [`Split::indirect`]). A part runs groups `first` up to `first + cap` (groups flattened
 //! x first) and every other group ends at once. The scratch holds each held group's LDS, `cap` times, then the
-//! registers the parts hand on, slot-major: register `k` of held host thread `t` (held group times host threads plus
-//! the flat index) at dword `k * cap * host threads + t` of that area.
+//! registers the parts hand on, slot-major, after the go-on dword: register `k` of held host thread `t` (held group
+//! times host threads plus the flat index) at dword `(k + 1) * cap * host threads + t` of that area.
 //!
 //! Parts are translated last to first: a part's prologue keeps none of the registers it sets, and each register the
 //! part reads before writing is loaded at the prologue's end the first time it's read; the part before stores exactly
@@ -22,7 +26,7 @@
 use super::{Ctx, Known, NU, PlaceSampler, RN, Refusal, Refusals, SCC, Slot, Translated, Value};
 use crate::container::{NativeProgram, StageIo};
 use crate::dxil::{BinOp, CastOp, Class, Const, Module, Pred, Type};
-use crate::ir::{Program, Term};
+use crate::ir::Program;
 use crate::isa::{Fields, Format, Op, Operand};
 
 /// The scratch UAV's register space.
@@ -45,7 +49,7 @@ pub struct Cut {
 pub struct Split {
     pub parts: Vec<Translated>,
     pub cuts: Vec<Cut>,
-    /// Registers handed on at the busiest cut, per host thread.
+    /// Dwords handed on at the busiest cut, per host thread: the go-on dword and the registers.
     pub registers: u32,
     /// LDS bytes per group the scratch holds, a multiple of 4.
     pub lds_bytes: u32,
@@ -161,7 +165,7 @@ fn split(
     let uses_lds = program.instructions().any(|i| matches!(i.fields, Fields::Ds(_)));
     let lds_bytes = if uses_lds { native.lds_bytes.div_ceil(4) * 4 } else { 0 };
     let (candidates, total) = candidates(&program, lds_bytes > 0, |after| loads.iter().any(|&(at, load)| after(at) && !after(load)));
-    let cuts = choose(&candidates, total, pieces).ok_or(UNCUT)?;
+    let cuts = choose(&program.idom(), &candidates, total, pieces).ok_or(UNCUT)?;
     let host_threads = super::host_threads(super::layout(&program), super::group_threads(io)?);
     let mut saves = Vec::new();
     let mut parts = Vec::with_capacity(cuts.len() + 1);
@@ -172,7 +176,7 @@ fn split(
         let place = host.as_mut().map(|h| &mut **h as &mut PlaceSampler<'_>);
         parts.push(super::translate_part(native, dump, false, None, &[], place, known, &mut part)?);
         saves = part.map(|p| p.restores).unwrap_or_default();
-        registers = registers.max(saves.len() as u32);
+        registers = registers.max(saves.len() as u32 + 1);
     }
     parts.reverse();
     let indirect = super::memory::uses_memory(&program);
@@ -198,8 +202,6 @@ fn weight(op: Op, fields: &Fields) -> u64 {
 type After<'a> = &'a dyn Fn((usize, usize)) -> bool;
 fn candidates(program: &Program, lds: bool, crosses: impl Fn(After<'_>) -> bool) -> (Vec<(Cut, u64)>, u64) {
     let n = program.blocks.len();
-    let idom = program.idom();
-    let ends: Vec<usize> = (0..n).filter(|&b| matches!(program.blocks[b].term, Term::End)).collect();
     let mut in_loop = vec![false; n];
     for (header, backs) in program.loops() {
         in_loop[header as usize] = true;
@@ -217,7 +219,7 @@ fn candidates(program: &Program, lds: bool, crosses: impl Fn(After<'_>) -> bool)
     let total: u64 = block_weight.iter().sum();
     let mut out = Vec::new();
     for (b, block) in program.blocks.iter().enumerate() {
-        if in_loop[b] || ends.is_empty() || !ends.iter().all(|&e| Program::dominates(&idom, b as u32, e as u32)) {
+        if in_loop[b] {
             continue;
         }
         let mut reach = vec![false; n];
@@ -254,15 +256,19 @@ fn candidates(program: &Program, lds: bool, crosses: impl Fn(After<'_>) -> bool)
     (out, total)
 }
 
-/// `pieces - 1` cuts that split the program's cost most evenly, in order, or `None` with too few places to cut.
-fn choose(candidates: &[(Cut, u64)], total: u64, pieces: usize) -> Option<Vec<Cut>> {
+/// `pieces - 1` cuts, each dominating the next, that split the program's cost most evenly, in order, or `None` with
+/// too few places to cut.
+fn choose(idom: &[u32], candidates: &[(Cut, u64)], total: u64, pieces: usize) -> Option<Vec<Cut>> {
     let pieces = pieces.max(2);
     let mut cuts: Vec<(Cut, u64)> = Vec::new();
+    let follows = |last: &(Cut, u64), c: &Cut| {
+        if last.0.block == c.block { c.index > last.0.index } else { Program::dominates(idom, last.0.block as u32, c.block as u32) }
+    };
     for j in 1..pieces {
         let target = total * j as u64 / pieces as u64;
         let best = candidates
             .iter()
-            .filter(|(_, w)| *w > 0 && *w < total && cuts.last().is_none_or(|l| *w > l.1))
+            .filter(|(c, w)| *w > 0 && *w < total && cuts.last().is_none_or(|l| *w > l.1 && follows(l, c)))
             .min_by_key(|(_, w)| w.abs_diff(target))?;
         cuts.push(*best);
     }
@@ -270,14 +276,15 @@ fn choose(candidates: &[(Cut, u64)], total: u64, pieces: usize) -> Option<Vec<Cu
 }
 
 impl Ctx<'_, '_> {
-    /// Translates only part `p`'s blocks, with its first block entered from the prologue.
+    /// Translates only part `p`'s blocks, with its first block entered from the prologue; the block it ends in
+    /// returns there, so it enters none.
     pub(super) fn enter_part(&mut self, p: Part) {
         let n = self.prologue_index();
         for b in 0..p.blocks.len() {
             if !p.blocks[b] || p.start.is_some_and(|c| c.block == b) {
                 self.preds[b].clear();
             } else {
-                self.preds[b].retain(|&q| q == n || p.blocks[q]);
+                self.preds[b].retain(|&q| q == n || (p.blocks[q] && p.end.is_none_or(|e| e.block != q)));
             }
         }
         if let Some(c) = p.start {
@@ -349,12 +356,23 @@ impl Ctx<'_, '_> {
         let per = self.i32(lds_bytes.into());
         let lds = self.b.bin(BinOp::Mul, g, per);
         let registers = self.b.bin(BinOp::Mul, cap, per);
+        let at = At { scratch, thread, threads, lds, registers };
         if let Some(p) = self.part.as_mut() {
-            p.at = Some(At { scratch, thread, threads, lds, registers });
+            p.at = Some(at);
         }
         if restoring {
+            let byte = self.dword_byte(at, 0);
+            let go = self.raw_load(scratch, byte, None, 1);
+            let go = self.b.extract_value(go, 0);
+            let zero = self.i32(0);
+            let done = self.b.cmp(Pred::IEq, go, zero);
+            let (end, on) = (self.b.new_block(), self.b.new_block());
+            self.b.cond_br(done, end, on);
+            self.b.at(end);
+            self.b.ret(None);
+            self.b.at(on);
             if lds_bytes > 0 {
-                self.copy_lds(host_threads, false);
+                self.copy_lds(false);
                 self.group_barrier();
             }
             let n = self.prologue_index();
@@ -387,6 +405,11 @@ impl Ctx<'_, '_> {
 
     /// The byte offset of this thread's register `k` in the scratch.
     fn slot_byte(&mut self, at: At, k: usize) -> Value {
+        self.dword_byte(at, k + 1)
+    }
+
+    /// The byte offset of this thread's handed-on dword `k`: the go-on dword, then the registers.
+    fn dword_byte(&mut self, at: At, k: usize) -> Value {
         let k = self.i32(k as i64);
         let i = self.b.bin(BinOp::Mul, k, at.threads);
         let i = self.b.bin(BinOp::Add, i, at.thread);
@@ -395,9 +418,18 @@ impl Ctx<'_, '_> {
         self.b.bin(BinOp::Add, i, at.registers)
     }
 
-    /// The end of a part: the registers the next part reads, and the group's LDS, into the scratch.
-    pub(super) fn save(&mut self, host_threads: u32) {
+    /// An end of the program in a part before the last: the thread is done, so the next part ends it at once.
+    pub(super) fn done_in_part(&mut self) {
+        let Some(at) = self.part.as_ref().filter(|p| p.end.is_some()).and_then(|p| p.at) else { return };
+        let (byte, zero) = (self.dword_byte(at, 0), self.i32(0));
+        self.raw_store(at.scratch, byte, zero);
+    }
+
+    /// The end of a part: the go-on dword, the registers the next part reads, and the group's LDS, into the scratch.
+    pub(super) fn save(&mut self) {
         let Some((saves, at, lds_bytes)) = self.part.as_ref().and_then(|p| Some((p.saves.clone(), p.at?, p.lds_bytes))) else { return };
+        let (byte, one) = (self.dword_byte(at, 0), self.i32(1));
+        self.raw_store(at.scratch, byte, one);
         for (k, slot) in saves.into_iter().enumerate() {
             let v = self.get(slot);
             let v = if slot == SCC { self.b.cast(CastOp::ZExt, v, self.t.i32) } else { v };
@@ -406,7 +438,7 @@ impl Ctx<'_, '_> {
         }
         if lds_bytes > 0 {
             self.group_barrier();
-            self.copy_lds(host_threads, true);
+            self.copy_lds(true);
         }
     }
 
@@ -416,13 +448,13 @@ impl Ctx<'_, '_> {
         self.op_call("dx.op.bufferStore.i32", 69, self.t.void, &params, NU, &[view, byte, undef, v, undef, undef, undef, mask]);
     }
 
-    /// Each thread's share of the group's LDS, dword `flat + i * host threads`, out to the scratch (`out`) or back.
-    fn copy_lds(&mut self, host_threads: u32, out: bool) {
+    /// The group's LDS out to the scratch (`out`) or back, all of it by each wave, dword `lane + 32 i` by its lane.
+    fn copy_lds(&mut self, out: bool) {
         let Some((at, dwords)) = self.part.as_ref().and_then(|p| Some((p.at?, p.lds_bytes / 4))) else { return };
         let lds = super::lds::array(self);
-        let flat = self.op_call("dx.op.flattenedThreadIdInGroup.i32", 96, self.t.i32, &[], RN, &[]);
-        for i in 0..dwords.div_ceil(host_threads) {
-            let off = self.i32(i64::from(i * host_threads));
+        let flat = self.op_call("dx.op.waveGetLaneIndex", 111, self.t.i32, &[], super::RO, &[]);
+        for i in 0..dwords.div_ceil(32) {
+            let off = self.i32(i64::from(i * 32));
             let d = self.b.bin(BinOp::Add, flat, off);
             let n = self.i32(dwords.into());
             let inside = self.b.cmp(Pred::IUlt, d, n);

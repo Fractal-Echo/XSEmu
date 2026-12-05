@@ -1249,7 +1249,7 @@ impl<'m, 'p> Ctx<'m, 'p> {
         let pads = self.mesh_pads.get(i).copied().unwrap_or_default();
         match block.term {
             _ if to.is_some() => {
-                self.save(host_threads(self.layout, self.threads));
+                self.save();
                 self.b.ret(None);
             }
             Term::Jump(to) => {
@@ -1276,6 +1276,7 @@ impl<'m, 'p> Ctx<'m, 'p> {
                 self.b.br(self.first[exit]);
             }
             Term::End => {
+                self.done_in_part();
                 self.write_dump();
                 if let Some(p) = self.pixel.clone() {
                     self.pixel_epilogue(&p);
