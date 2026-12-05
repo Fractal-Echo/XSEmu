@@ -347,6 +347,12 @@ void WarmupController::startRunnerStep()
     const RunnerSpec::PrecacheStep& step = m_spec->precache.at(m_step);
     const QString program = m_runners->status(m_spec->id).executable;
     const auto tokens = m_spec->tokens(m_game.folder, QDir(m_game.folder).filePath(m_game.exe), m_game.titleId(), LaunchConfig::deviceType(m_settings, m_game.titleId(), *m_spec), 0);
+    // before the step's needs are looked at: a file another version left there is gone after this
+    if (const QString why = m_spec->clearCachesOfOtherVersions(); !why.isEmpty()) {
+        m_error = why;
+        onRunnerStepFinished(-1, static_cast<int>(QProcess::NormalExit));
+        return;
+    }
     for (const QString& need : step.needs) {
         const QFileInfo file(RunnerSpec::expand(need, tokens));
         if (file.isFile() && file.size() > 0)
@@ -369,10 +375,7 @@ void WarmupController::startRunnerStep()
     m_progress.etaS.reset();
     m_progress.ramFreeMb = qint64(HardwareInfo::availableRam() / (1024 * 1024));
     m_stepClock.start();
-    QString why = m_spec->clearCachesOfOtherVersions();
-    if (why.isEmpty())
-        why = m_spec->writeConfig(tokens);
-    if (!why.isEmpty()) {
+    if (const QString why = m_spec->writeConfig(tokens); !why.isEmpty()) {
         m_error = why;
         onRunnerStepFinished(-1, static_cast<int>(QProcess::NormalExit));
         return;

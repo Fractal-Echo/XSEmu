@@ -221,6 +221,13 @@ void TestRunnerCatalog::anEntryThatBreaksARuleIsLeftOutByName()
          QStringLiteral("clearOnVersionChange")},
         {with(releaseRunner(QStringLiteral("clear-abs")), QStringLiteral("clearOnVersionChange"), QJsonArray{QStringLiteral("C:/Users/x/AppData/Local/larp")}),
          QStringLiteral("clearOnVersionChange")},
+        {with(releaseRunner(QStringLiteral("clear-root")), QStringLiteral("clearOnVersionChange"), QJsonArray{QStringLiteral("{runnerDir}/.")}),
+         QStringLiteral("clearOnVersionChange")},
+        {with(releaseRunner(QStringLiteral("clear-install")), QStringLiteral("clearOnVersionChange"), QJsonArray{QStringLiteral("{installDir}/./")}),
+         QStringLiteral("clearOnVersionChange")},
+        {with(with(releaseRunner(QStringLiteral("broken-retired")), QStringLiteral("brokenVersions"), QJsonArray{QStringLiteral("v0.9.0")}), QStringLiteral("replacedBy"),
+              QStringLiteral("good")),
+         QStringLiteral("replaced runner")},
         {with(releaseRunner(QStringLiteral("config-value")), QStringLiteral("configPaths"),
               QJsonArray{QJsonObject{{QStringLiteral("key"), QStringLiteral("x")}, {QStringLiteral("value"), QStringLiteral("C:/Windows")}, {QStringLiteral("create"), true}}}),
          QStringLiteral("value")},
@@ -563,6 +570,18 @@ void TestRunnerCatalog::aVersionChangeEmptiesOnlyTheDeclaredFoldersAndNeverFollo
         QVERIFY(moved.clearCachesOfOtherVersions().isEmpty());
         QVERIFY(QFileInfo::exists(QDir(shared).filePath(QStringLiteral("shaders/x.bin"))));
         QVERIFY(QFileInfo(movedDir.filePath(QStringLiteral("cache"))).isSymLink());
+
+        // the same for an install folder that is a link
+        RunnerSpec linked = spec;
+        linked.id = QStringLiteral("tidy-linked");
+        linked.clearOnVersionChange = {QStringLiteral("{installDir}/cache")};
+        const QString elsewhereInstall = m_dir.filePath(QStringLiteral("elsewhere-install"));
+        writeFile(QDir(elsewhereInstall).filePath(QStringLiteral("cache/y.bin")), "an install kept elsewhere\n");
+        QVERIFY(QDir().mkpath(linked.dataDir()));
+        QVERIFY(QFile::link(elsewhereInstall, linked.installDir()));
+        writeFile(QDir(linked.dataDir()).filePath(QStringLiteral("runner.json")), QJsonDocument(QJsonObject{{QStringLiteral("version"), QStringLiteral("v1.0.0")}}).toJson());
+        QVERIFY(linked.clearCachesOfOtherVersions().isEmpty());
+        QVERIFY(QFileInfo::exists(QDir(elsewhereInstall).filePath(QStringLiteral("cache/y.bin"))));
     }
 #endif
     writeFile(QDir(elsewhere).filePath(QStringLiteral("kept.bin")), "not the runner's\n");

@@ -107,6 +107,17 @@ class Check(unittest.TestCase):
         self.assertRefused(edited(lambda c: runner(c, "larp")["clearOnVersionChange"].append("{runnerDir}/../NVIDIA/DXCache")),
                            "larp", "clearOnVersionChange")
         self.assertRefused(edited(lambda c: runner(c, "larp")["clearOnVersionChange"].append("C:/Users")), "larp", "clearOnVersionChange")
+        self.assertRefused(edited(lambda c: runner(c, "larp")["clearOnVersionChange"].append("{runnerDir}/.")), "larp", "clearOnVersionChange")
+        self.assertRefused(edited(lambda c: runner(c, "larp")["clearOnVersionChange"].append("{installDir}/")), "larp", "clearOnVersionChange")
+        self.assertRefused(edited(lambda c: runner(c, "victory-nvidia").update(brokenVersions=["v0.0.1"])), "victory-nvidia", "replaced runner")
+
+    def test_a_source_builds_pin_is_its_commit_not_a_tag_it_also_names(self):
+        def both(catalog, broken):
+            dexnom = runner(catalog, "victory-dexnom")
+            dexnom.update(releaseTag="v9.9.9", brokenVersions=[broken(dexnom)])
+        code, out = run(edited(lambda c: both(c, lambda r: "v9.9.9")))
+        self.assertEqual(code, 0, out)
+        self.assertRefused(edited(lambda c: both(c, lambda r: r["commit"][:7])), "victory-dexnom", "pinned version")
 
     def test_the_launchers_own_ids_are_refused(self):
         self.assertRefused(edited(lambda c: runner(c, "sandbar").update(id="xsemu")), "xsemu", "id")

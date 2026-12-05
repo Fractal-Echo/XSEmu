@@ -416,10 +416,14 @@ QString readRunner(const QJsonObject& o, RunnerSpec* out)
         r.failField(QStringLiteral("brokenVersions"), QStringLiteral("has an empty version"));
     else if (s.isBrokenVersion(s.pinnedVersion()))
         r.failField(QStringLiteral("brokenVersions"), QStringLiteral("names the pinned version"));
+    else if (!s.brokenVersions.isEmpty() && !s.replacedBy.isEmpty())
+        r.failField(QStringLiteral("brokenVersions"), QStringLiteral("is set on a replaced runner, which has no update to offer"));
     s.clearOnVersionChange = r.list("clearOnVersionChange");
     for (const QString& folder : s.clearOnVersionChange) {
-        if (!isRunnerPath(folder))
-            r.failField(QStringLiteral("clearOnVersionChange"), QStringLiteral("names %1, which is not inside {runnerDir}/ or {installDir}/").arg(folder));
+        // a folder below the runner's own or its install, never one of those itself
+        const QString below = folder.mid(folder.indexOf(QLatin1Char('/')) + 1);
+        if (!isRunnerPath(folder) || QDir::cleanPath(below) == QLatin1String("."))
+            r.failField(QStringLiteral("clearOnVersionChange"), QStringLiteral("names %1, which is not a folder inside {runnerDir}/ or {installDir}/").arg(folder));
     }
     s.configFile = r.str("configFile");
     if (!s.configFile.isEmpty() && !isRunnerPath(s.configFile))

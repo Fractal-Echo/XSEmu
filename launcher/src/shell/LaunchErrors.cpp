@@ -561,7 +561,13 @@ void LaunchErrors::showLaunchProblem(QWidget* window, Services& s, const Game& g
                 main->showPage(Page::Runners);
         }, Button::Variant::Secondary));
         d->addButton(actionButton(d, QStringLiteral("Update to %1").arg(st.updateVersion.isEmpty() ? runner.pinnedVersion() : st.updateVersion),
-                                  [&s, id = runner.id] { s.runners.install(id); }, Button::Variant::Primary, QStringLiteral("refresh")));
+                                  [&s, window, id = runner.id, st] {
+                                      // exactly the update shown; if the list moved meanwhile, the Runners page shows what it is now
+                                      if (!s.runners.installConfirmed(id, st))
+                                          if (auto* main = qobject_cast<MainWindow*>(window))
+                                              main->showPage(Page::Runners);
+                                  },
+                                  Button::Variant::Primary, QStringLiteral("refresh")));
         d->open();
         return;
     }

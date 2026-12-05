@@ -11,7 +11,8 @@ schema cannot say:
     beside the {tag} folders lists its versions): otherwise nothing (the launcher's update check,
     scripts/pin_runners.py) can look for a newer release of it,
   * a mirror is not the runner's own repository, and no mirror is listed twice,
-  * brokenVersions never names the pin: the launcher would refuse to run the version it installs,
+  * brokenVersions never names the pin (the launcher would refuse to run the version it installs), and
+    is not set on a replaced runner (it has no update to offer),
   * a switch that passes "--" (what follows is the game's) is the last to pass arguments: the launcher
     passes each switch's arguments in order and then each setting's, so any that came later would
     reach the game,
@@ -99,10 +100,15 @@ def problems(path: Path, validator) -> list[str]:
 
     for runner in runners:
         broken = runner.get("brokenVersions")
+        if not isinstance(broken, list) or not broken:
+            continue
+        # the pin as the launcher takes it (RunnerSpec::pinnedVersion): a source build's commit, else the tag
         tag, commit = runner.get("releaseTag"), runner.get("commit")
-        pin = tag if isinstance(tag, str) and tag else commit[:7] if isinstance(commit, str) else ""
-        if pin and isinstance(broken, list) and any(isinstance(v, str) and v.lower() == pin.lower() for v in broken):
+        pin = commit[:7] if runner.get("install") == "source" and isinstance(commit, str) and commit else tag if isinstance(tag, str) else ""
+        if pin and any(isinstance(v, str) and v.lower() == pin.lower() for v in broken):
             out.append(f"{runner.get('id')}: brokenVersions names the pinned version {pin!r}")
+        if runner.get("replacedBy") is not None:
+            out.append(f"{runner.get('id')}: brokenVersions is set on a replaced runner, which has no update to offer")
 
     canonical = runner_catalog.dumps(catalog)
     if text != canonical:

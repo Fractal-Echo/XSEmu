@@ -720,7 +720,9 @@ RunnerManager::Target RunnerManager::target(const RunnerSpec& spec, const QStrin
     const RunnerUpdate::Entry entry = m_updates->entry(spec.id);
     // a source archive is versioned like a release: a newer pin is offered, nothing else
     if (spec.install == RunnerSpec::Install::BuildFromSource && !spec.buildsFromArchive()) {
-        if (entry.kind == RunnerUpdate::Kind::Commit && !entry.commit.isEmpty() && !spec.isBrokenVersion(entry.commit.left(7))) {
+        if (entry.kind == RunnerUpdate::Kind::Commit && !entry.commit.isEmpty()) {
+            if (spec.isBrokenVersion(entry.commit.left(7)))
+                return want; // upstream's newest commit is broken: the installed one stays
             const bool current = entry.commit.startsWith(installed, Qt::CaseInsensitive) || installed.startsWith(entry.commit, Qt::CaseInsensitive);
             if (current)
                 return want; // the installed commit is what upstream has, even if the pin is an older one

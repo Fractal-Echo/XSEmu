@@ -384,7 +384,9 @@ QString RunnerSpec::clearCachesOfOtherVersions() const
         QString path = inInstall ? installDir() : dataDir();
         const QStringList parts = folder.mid(folder.indexOf(QLatin1Char('/')) + 1).split(QRegularExpression(QStringLiteral("[/\\\\]")), Qt::SkipEmptyParts);
         // a folder reached through a link below the runner's own (a cache moved elsewhere) is left alone
-        bool throughLink = false;
+        bool throughLink = inInstall && isLink(QFileInfo(path));
+        if (parts.isEmpty() || QDir::cleanPath(QDir(path).filePath(parts.join(QLatin1Char('/')))) == QDir::cleanPath(path))
+            continue; // never the runner's folder or its install itself
         for (int i = 0; i < parts.size() && !throughLink; ++i) {
             path = QDir(path).filePath(parts.at(i));
             throughLink = i + 1 < parts.size() && isLink(QFileInfo(path));
