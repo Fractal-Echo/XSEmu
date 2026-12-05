@@ -6,8 +6,9 @@
 //! and store made programs the host's compiler took tens of seconds over. A page with a write view is read through
 //! it, never its read view: the dispatch may write it, so it stays in UNORDERED_ACCESS, where a read through an SRV
 //! is invalid. A read loads through both views, the one it doesn't use being the null one, and ORs them. The dwords of
-//! one access span at most two pages: each page's views are loaded four dwords at a time and each dword takes its own
-//! page's, a dword the access doesn't read being 0.
+//! one access span at most two pages, and each dword takes its own page's: the first page's views are loaded four
+//! dwords at a time, the last page's (where the access runs over into it) a dword at a time; a dword the access
+//! doesn't read is 0.
 //!
 //! Scalar loads: `s_load_dword*` from an address in an SGPR pair, `s_buffer_load_dword*` from a V#'s range, each dword
 //! checked against it (bytes `num_records`, times the stride when it has one); a dword out of range, unmapped, or past
@@ -545,8 +546,10 @@ impl Ctx<'_, '_> {
     }
 
     /// `n` dwords from `address` (i64) on, aligned down to a dword, dword `i` read where `read(i)` holds (an i1). They
-    /// span at most two pages, the first dword's and the last's: each page's views are read for every dword, four to a
-    /// load, and each dword takes its own page's.
+    /// span at most two pages, the first dword's and the last's, and each dword takes its own page's: the first page's
+    /// views are read four dwords to a load from the access's place, past the page's end where it runs over; the last
+    /// page's a dword to a load, each at its own place, since the access starts before the page and so, in its views,
+    /// before their start.
     fn read_dwords(&mut self, address: Value, n: u32, non_uniform: bool, mut read: impl FnMut(&mut Self, u32) -> Value) -> Vec<Value> {
         let m = self.i64(!3);
         let address = self.b.bin(BinOp::And, address, m);
@@ -560,7 +563,7 @@ impl Ctx<'_, '_> {
             let at = self.in_page(&last, address);
             let page = self.i32(directory::PAGE_BYTES as i64);
             let at = self.b.bin(BinOp::Sub, at, page);
-            let later = self.page_dwords(&last, at, n, 4, non_uniform);
+            let later = self.page_dwords(&last, at, n, 1, non_uniform);
             let k = self.i32((directory::PAGE_BYTES - 1) as i64);
             let low = self.b.cast(CastOp::Trunc, address, self.t.i32);
             let low = self.b.bin(BinOp::And, low, k);
