@@ -233,7 +233,7 @@ impl Ctx<'_, '_> {
         c
     }
 
-    fn group_barrier(&mut self) {
+    pub(super) fn group_barrier(&mut self) {
         let mode = self.i32(1 | 8);
         self.op_call("dx.op.barrier", 80, self.t.void, &[self.t.i32], &[Attr::NoDuplicate, Attr::NoUnwind], &[mode]);
     }

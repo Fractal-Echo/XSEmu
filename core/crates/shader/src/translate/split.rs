@@ -1,0 +1,446 @@
+//! A compute program in parts, for a host that refuses it whole or compiles it faster in pieces: each part is a
+//! dispatch of the same groups that runs the instructions between two cuts, and hands its registers on to the next
+//! through a scratch UAV, `u0, space 101`.
+//!
+//! A cut is an instruction of a block every wave of the group passes exactly once: a block that dominates every end
+//! and is in no loop. With LDS, a cut sits right after an `s_barrier`, so the whole group is there, and the group's
+//! LDS goes along with its registers. No cut has a float-mode write before it in its block, and none leaves a
+//! descriptor's SGPR offset (which the translator keeps outside the registers) in an earlier part than its image.
+//!
+//! The scratch buffer starts with four dwords the host writes: the dispatch's groups along x and y, how many groups
+//! it has room for (`cap`), and the first group it holds (`first`). A part runs groups `first` up to `first + cap`
+//! (groups flattened x first) and every other group ends at once. After the header comes each held group's LDS, `cap`
+//! times, then the registers the parts hand on, slot-major: register `k` of held host thread `t` (held group times
+//! host threads plus the flat index) at dword `k * cap * host threads + t` of that area.
+//!
+//! Parts are translated last to first: a part's prologue keeps none of the registers it sets, and each register the
+//! part reads before writing is loaded at the prologue's end the first time it's read; the part before stores exactly
+//! those, so only live registers cross a cut.
+
+use super::{Ctx, Known, NU, PlaceSampler, RN, Refusal, Refusals, SCC, Slot, Translated, Value};
+use crate::container::{NativeProgram, StageIo};
+use crate::dxil::{BinOp, CastOp, Class, Const, Module, Pred, Type};
+use crate::ir::{Program, Term};
+use crate::isa::{Fields, Format, Op, Operand};
+
+/// The scratch UAV's register space.
+pub const SPLIT_SPACE: u32 = 101;
+
+/// Bytes before the first group's LDS: the host's four dwords.
+pub const HEADER_BYTES: u32 = 16;
+
+/// Instruction `index` of block `block`, the first of a part after the first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Cut {
+    pub block: usize,
+    pub index: usize,
+}
+
+/// A program translated as parts, run in order on the same groups with the scratch UAV between them.
+#[derive(Clone, Debug)]
+pub struct Split {
+    pub parts: Vec<Translated>,
+    pub cuts: Vec<Cut>,
+    /// Registers handed on at the busiest cut, per host thread.
+    pub registers: u32,
+    /// LDS bytes per group the scratch holds, a multiple of 4.
+    pub lds_bytes: u32,
+    /// Host threads per group.
+    pub host_threads: u32,
+}
+
+impl Split {
+    /// Scratch bytes per group held.
+    pub fn group_bytes(&self) -> u64 {
+        u64::from(self.lds_bytes) + u64::from(self.host_threads) * u64::from(self.registers) * 4
+    }
+
+    /// Scratch bytes for `cap` groups held, header included.
+    pub fn scratch_bytes(&self, cap: u64) -> u64 {
+        u64::from(HEADER_BYTES) + cap * self.group_bytes()
+    }
+}
+
+/// What one part runs and hands on.
+pub(super) struct Part {
+    pub start: Option<Cut>,
+    end: Option<Cut>,
+    /// The registers the next part reads, stored at `end` in this order.
+    saves: Vec<Slot>,
+    /// The registers this part reads from the part before, in the order they're loaded.
+    restores: Vec<Slot>,
+    /// The blocks this part runs.
+    pub blocks: Vec<bool>,
+    /// The LDS bytes that go along with the registers.
+    lds_bytes: u32,
+    at: Option<At>,
+}
+
+/// Where the part's thread is in the scratch, once its prologue has read the header.
+#[derive(Clone, Copy)]
+struct At {
+    scratch: Value,
+    /// This thread's index among the held host threads, and how many there are.
+    thread: Value,
+    threads: Value,
+    /// The byte its group's LDS starts at, and the byte the registers start at.
+    lds: Value,
+    registers: Value,
+}
+
+impl Part {
+    fn new(program: &Program, start: Option<Cut>, end: Option<Cut>, saves: Vec<Slot>, lds_bytes: u32) -> Part {
+        let mut blocks = vec![false; program.blocks.len()];
+        let from = start.map_or(0, |c| c.block);
+        let mut stack = vec![from];
+        blocks[from] = true;
+        while let Some(b) = stack.pop() {
+            if end.is_some_and(|e| e.block == b) {
+                continue;
+            }
+            for s in program.blocks[b].term.successors() {
+                if !blocks[s as usize] {
+                    blocks[s as usize] = true;
+                    stack.push(s as usize);
+                }
+            }
+        }
+        Part { start, end, saves, restores: Vec::new(), blocks, lds_bytes, at: None }
+    }
+
+    /// The instructions of block `b` this part runs: from the first, up to the end (`None`) or before the second.
+    pub fn range(&self, b: usize) -> (usize, Option<usize>) {
+        let from = self.start.filter(|c| c.block == b).map_or(0, |c| c.index);
+        (from, self.end.filter(|c| c.block == b).map(|c| c.index))
+    }
+}
+
+/// [`super::translate_on_host`] in `pieces` parts.
+pub fn translate_on_host(native: &NativeProgram, place: &mut PlaceSampler<'_>, known: &Known, pieces: usize) -> Result<Split, Refusals> {
+    split(native, &[], Some(place), known, pieces)
+}
+
+/// [`super::translate_dumping_known`] in `pieces` parts; the last part writes the dump.
+#[cfg(any(test, feature = "testing"))]
+pub fn translate_dumping(native: &NativeProgram, dump: &[Operand], known: &Known, pieces: usize) -> Result<Split, Refusals> {
+    split(native, dump, None, known, pieces)
+}
+
+fn split(
+    native: &NativeProgram,
+    dump: &[Operand],
+    mut host: Option<&mut PlaceSampler<'_>>,
+    known: &Known,
+    pieces: usize,
+) -> Result<Split, Refusals> {
+    const UNCUT: Refusal = Refusal::Form(Op::SEndpgm, "no places to cut it into parts");
+    let StageIo::Cs(io) = &native.io else { return Err(Refusal::Stage(native.stage).into()) };
+    let code = native.code_with_exports(|_| super::ExportFormat::Abgr32);
+    let program = Program::build(&code, native.stage, native.wave).map_err(Refusal::Cfg)?;
+    let sources = crate::ir::sources::Sources::new(&program);
+    let (bounds, _, _) = super::images::bind(&sources, native, &mut |_| Some(0), known.images_apart)?;
+    let loads: Vec<((usize, usize), (usize, usize))> = bounds
+        .iter()
+        .flat_map(|(&at, b)| {
+            let sampler = match &b.sampler {
+                Some(super::images::SamplerAt::Heap(p)) => Some(p),
+                _ => None,
+            };
+            [Some(&b.place), sampler].into_iter().flatten().filter_map(move |p| match p {
+                super::images::Place::At { load: Some(load), .. } => Some((at, *load)),
+                _ => None,
+            })
+        })
+        .collect();
+    let uses_lds = program.instructions().any(|i| matches!(i.fields, Fields::Ds(_)));
+    let lds_bytes = if uses_lds { native.lds_bytes.div_ceil(4) * 4 } else { 0 };
+    let (candidates, total) = candidates(&program, lds_bytes > 0, |after| loads.iter().any(|&(at, load)| after(at) && !after(load)));
+    let cuts = choose(&candidates, total, pieces).ok_or(UNCUT)?;
+    let host_threads = super::host_threads(super::layout(&program), super::group_threads(io)?);
+    let mut saves = Vec::new();
+    let mut parts = Vec::with_capacity(cuts.len() + 1);
+    let mut registers = 0;
+    for j in (0..=cuts.len()).rev() {
+        let start = j.checked_sub(1).map(|k| cuts[k]);
+        let mut part = Some(Part::new(&program, start, cuts.get(j).copied(), std::mem::take(&mut saves), lds_bytes));
+        let place = host.as_mut().map(|h| &mut **h as &mut PlaceSampler<'_>);
+        parts.push(super::translate_part(native, dump, false, None, &[], place, known, &mut part)?);
+        saves = part.map(|p| p.restores).unwrap_or_default();
+        registers = registers.max(saves.len() as u32);
+    }
+    parts.reverse();
+    Ok(Split { parts, cuts, registers, lds_bytes, host_threads })
+}
+
+/// A rough cost of an instruction's lowering, for balancing parts.
+fn weight(op: Op, fields: &Fields) -> u64 {
+    match fields {
+        Fields::Mimg(_) => 900,
+        Fields::Buf(_) if op.name().contains("format") => 900,
+        Fields::Buf(_) | Fields::Flat(_) => 100,
+        Fields::Smem(_) => 120,
+        Fields::Valu(_) | Fields::Ds(_) => 10,
+        _ if matches!(op.format(), Format::Mubuf | Format::Mtbuf) => 100,
+        _ => 3,
+    }
+}
+
+/// The places a program can be cut, each with the cost of what runs before it, cheapest first, and the whole cost.
+/// `crosses` gets whether an instruction (block and index) runs after the cut, and says the cut would part something
+/// the translator holds outside the registers.
+type After<'a> = &'a dyn Fn((usize, usize)) -> bool;
+fn candidates(program: &Program, lds: bool, crosses: impl Fn(After<'_>) -> bool) -> (Vec<(Cut, u64)>, u64) {
+    let n = program.blocks.len();
+    let idom = program.idom();
+    let ends: Vec<usize> = (0..n).filter(|&b| matches!(program.blocks[b].term, Term::End)).collect();
+    let mut in_loop = vec![false; n];
+    for (header, backs) in program.loops() {
+        in_loop[header as usize] = true;
+        let mut stack: Vec<u32> = backs.clone();
+        while let Some(b) = stack.pop() {
+            if in_loop[b as usize] {
+                continue;
+            }
+            in_loop[b as usize] = true;
+            stack.extend(program.blocks[b as usize].preds.iter().copied());
+        }
+    }
+    let weights: Vec<Vec<u64>> = program.blocks.iter().map(|b| b.insts.iter().map(|i| weight(i.op, &i.fields)).collect()).collect();
+    let block_weight: Vec<u64> = weights.iter().map(|w| w.iter().sum()).collect();
+    let total: u64 = block_weight.iter().sum();
+    let mut out = Vec::new();
+    for (b, block) in program.blocks.iter().enumerate() {
+        if in_loop[b] || ends.is_empty() || !ends.iter().all(|&e| Program::dominates(&idom, b as u32, e as u32)) {
+            continue;
+        }
+        let mut reach = vec![false; n];
+        let mut stack = vec![b];
+        while let Some(x) = stack.pop() {
+            for s in program.blocks[x].term.successors() {
+                if s as usize != b && !reach[s as usize] {
+                    reach[s as usize] = true;
+                    stack.push(s as usize);
+                }
+            }
+        }
+        let later: u64 = (0..n).filter(|&x| reach[x]).map(|x| block_weight[x]).sum();
+        let mut before = 0;
+        for i in 0..block.insts.len() {
+            if i > 0 {
+                before += weights[b][i - 1];
+            }
+            if super::hwreg::accesses(block.insts[i].op) {
+                break;
+            }
+            if lds && (i == 0 || block.insts[i - 1].op != Op::SBarrier) {
+                continue;
+            }
+            let after = |(x, j): (usize, usize)| if x == b { j >= i } else { reach[x] };
+            if crosses(&after) {
+                continue;
+            }
+            let rest = later + block_weight[b] - before;
+            out.push((Cut { block: b, index: i }, total - rest));
+        }
+    }
+    out.sort_by_key(|c| c.1);
+    (out, total)
+}
+
+/// `pieces - 1` cuts that split the program's cost most evenly, in order, or `None` with too few places to cut.
+fn choose(candidates: &[(Cut, u64)], total: u64, pieces: usize) -> Option<Vec<Cut>> {
+    let pieces = pieces.max(2);
+    let mut cuts: Vec<(Cut, u64)> = Vec::new();
+    for j in 1..pieces {
+        let target = total * j as u64 / pieces as u64;
+        let best = candidates
+            .iter()
+            .filter(|(_, w)| *w > 0 && *w < total && cuts.last().is_none_or(|l| *w > l.1))
+            .min_by_key(|(_, w)| w.abs_diff(target))?;
+        cuts.push(*best);
+    }
+    Some(cuts.into_iter().map(|c| c.0).collect())
+}
+
+impl Ctx<'_, '_> {
+    /// Translates only part `p`'s blocks, with its first block entered from the prologue.
+    pub(super) fn enter_part(&mut self, p: Part) {
+        let n = self.prologue_index();
+        for b in 0..p.blocks.len() {
+            if !p.blocks[b] || p.start.is_some_and(|c| c.block == b) {
+                self.preds[b].clear();
+            } else {
+                self.preds[b].retain(|&q| q == n || p.blocks[q]);
+            }
+        }
+        if let Some(c) = p.start {
+            self.preds[c.block].push(n);
+        }
+        self.part = Some(p);
+    }
+
+    /// Ends the prologue of a part after the first in its first block, and the blocks the part doesn't run.
+    pub(super) fn leave_part(&mut self) {
+        let Some(p) = self.part.as_ref() else { return };
+        let (start, blocks) = (p.start, p.blocks.clone());
+        if let Some(start) = start {
+            self.b.at(self.exit[self.prologue_index()]);
+            self.b.br(self.first[start.block]);
+        }
+        for (b, on) in blocks.into_iter().enumerate() {
+            if !on {
+                self.b.at(self.first[b]);
+                self.b.ret(None);
+            }
+        }
+    }
+
+    /// The scratch UAV, its header, this thread's place, and for a part after the first, the group's LDS back; a
+    /// group the scratch doesn't hold ends here.
+    pub(super) fn part_prologue(&mut self, host_threads: u32) {
+        let Some((restoring, lds_bytes)) = self.part.as_ref().map(|p| (p.start.is_some(), p.lds_bytes)) else { return };
+        let scratch = self.split_handle();
+        let zero = self.i32(0);
+        let header = self.raw_load(scratch, zero, None, 0xF);
+        let [x, y, cap, first] = [0, 1, 2, 3].map(|i| self.b.extract_value(header, i));
+        let id = |cx: &mut Self, axis| {
+            let axis = cx.i32(axis);
+            cx.op_call("dx.op.groupId.i32", 94, cx.t.i32, &[cx.t.i32], RN, &[axis])
+        };
+        let (gx, gy, gz) = (id(self, 0), id(self, 1), id(self, 2));
+        let g = self.b.bin(BinOp::Mul, gz, y);
+        let g = self.b.bin(BinOp::Add, g, gy);
+        let g = self.b.bin(BinOp::Mul, g, x);
+        let g = self.b.bin(BinOp::Add, g, gx);
+        let g = self.b.bin(BinOp::Sub, g, first);
+        let past = self.b.cmp(Pred::IUge, g, cap);
+        let (end, on) = (self.b.new_block(), self.b.new_block());
+        self.b.cond_br(past, end, on);
+        self.b.at(end);
+        self.b.ret(None);
+        self.b.at(on);
+        let flat = self.op_call("dx.op.flattenedThreadIdInGroup.i32", 96, self.t.i32, &[], RN, &[]);
+        let k = self.i32(host_threads.into());
+        let t = self.b.bin(BinOp::Mul, g, k);
+        let thread = self.b.bin(BinOp::Add, t, flat);
+        let threads = self.b.bin(BinOp::Mul, cap, k);
+        let (header_bytes, per) = (self.i32(HEADER_BYTES.into()), self.i32(lds_bytes.into()));
+        let lds = self.b.bin(BinOp::Mul, g, per);
+        let lds = self.b.bin(BinOp::Add, lds, header_bytes);
+        let registers = self.b.bin(BinOp::Mul, cap, per);
+        let registers = self.b.bin(BinOp::Add, registers, header_bytes);
+        if let Some(p) = self.part.as_mut() {
+            p.at = Some(At { scratch, thread, threads, lds, registers });
+        }
+        if restoring {
+            if lds_bytes > 0 {
+                self.copy_lds(host_threads, false);
+                self.group_barrier();
+            }
+            let n = self.prologue_index();
+            self.defs.retain(|&(_, b), _| b != n);
+        }
+    }
+
+    /// Register `slot` loaded from the scratch at the end of the prologue, as the next register this part takes.
+    pub(super) fn restore(&mut self, slot: Slot) -> Value {
+        let Some((at, k)) = self.part.as_mut().and_then(|p| {
+            p.restores.push(slot);
+            Some((p.at?, p.restores.len() - 1))
+        }) else {
+            return self.i32(0);
+        };
+        let here = self.b.current();
+        self.b.at(self.exit[self.prologue_index()]);
+        let byte = self.slot_byte(at, k);
+        let v = self.raw_load(at.scratch, byte, None, 1);
+        let v = self.b.extract_value(v, 0);
+        let v = if slot == SCC {
+            let zero = self.i32(0);
+            self.b.cmp(Pred::INe, v, zero)
+        } else {
+            v
+        };
+        self.b.at(here);
+        v
+    }
+
+    /// The byte offset of this thread's register `k` in the scratch.
+    fn slot_byte(&mut self, at: At, k: usize) -> Value {
+        let k = self.i32(k as i64);
+        let i = self.b.bin(BinOp::Mul, k, at.threads);
+        let i = self.b.bin(BinOp::Add, i, at.thread);
+        let four = self.i32(4);
+        let i = self.b.bin(BinOp::Mul, i, four);
+        self.b.bin(BinOp::Add, i, at.registers)
+    }
+
+    /// The end of a part: the registers the next part reads, and the group's LDS, into the scratch.
+    pub(super) fn save(&mut self, host_threads: u32) {
+        let Some((saves, at, lds_bytes)) = self.part.as_ref().and_then(|p| Some((p.saves.clone(), p.at?, p.lds_bytes))) else { return };
+        for (k, slot) in saves.into_iter().enumerate() {
+            let v = self.get(slot);
+            let v = if slot == SCC { self.b.cast(CastOp::ZExt, v, self.t.i32) } else { v };
+            let byte = self.slot_byte(at, k);
+            self.raw_store(at.scratch, byte, v);
+        }
+        if lds_bytes > 0 {
+            self.group_barrier();
+            self.copy_lds(host_threads, true);
+        }
+    }
+
+    fn raw_store(&mut self, view: Value, byte: Value, v: Value) {
+        let (undef, mask) = (self.b.module.undef(self.t.i32), self.b.module.i8(1));
+        let params = [&[self.t.handle][..], &[self.t.i32; 6], &[self.t.i8]].concat();
+        self.op_call("dx.op.bufferStore.i32", 69, self.t.void, &params, NU, &[view, byte, undef, v, undef, undef, undef, mask]);
+    }
+
+    /// Each thread's share of the group's LDS, dword `flat + i * host threads`, out to the scratch (`out`) or back.
+    fn copy_lds(&mut self, host_threads: u32, out: bool) {
+        let Some((at, dwords)) = self.part.as_ref().and_then(|p| Some((p.at?, p.lds_bytes / 4))) else { return };
+        let lds = super::lds::array(self);
+        let flat = self.op_call("dx.op.flattenedThreadIdInGroup.i32", 96, self.t.i32, &[], RN, &[]);
+        for i in 0..dwords.div_ceil(host_threads) {
+            let off = self.i32(i64::from(i * host_threads));
+            let d = self.b.bin(BinOp::Add, flat, off);
+            let n = self.i32(dwords.into());
+            let inside = self.b.cmp(Pred::IUlt, d, n);
+            let (then, join) = (self.b.new_block(), self.b.new_block());
+            self.b.cond_br(inside, then, join);
+            self.b.at(then);
+            let zero = self.i32(0);
+            let ptr = self.b.gep(lds, vec![zero, d]);
+            let four = self.i32(4);
+            let byte = self.b.bin(BinOp::Mul, d, four);
+            let byte = self.b.bin(BinOp::Add, byte, at.lds);
+            if out {
+                let v = self.b.load(ptr, 4);
+                self.raw_store(at.scratch, byte, v);
+            } else {
+                let v = self.raw_load(at.scratch, byte, None, 1);
+                let v = self.b.extract_value(v, 0);
+                self.b.store(ptr, v, 4);
+            }
+            self.b.br(join);
+            self.b.at(join);
+        }
+    }
+
+    /// `u0, space 101`, the scratch.
+    fn split_handle(&mut self) -> Value {
+        let m = &mut *self.b.module;
+        let bind_ty = m.ty(Type::Struct(Some("dx.types.ResBind".into()), vec![self.t.i32, self.t.i32, self.t.i32, self.t.i8]));
+        let props_ty = m.ty(Type::Struct(Some("dx.types.ResourceProperties".into()), vec![self.t.i32, self.t.i32]));
+        let int = |m: &mut Module, ty, v| m.constant(Const::Int(ty, v));
+        let space = int(m, self.t.i32, SPLIT_SPACE.into());
+        let bind = vec![int(m, self.t.i32, 0), int(m, self.t.i32, 0), space, int(m, self.t.i8, Class::Uav as i64)];
+        let bind = Value::Const(m.constant(Const::Aggregate(bind_ty, bind)));
+        let props = vec![int(m, self.t.i32, i64::from(crate::dxil::entry::shape::RAW_BUFFER) | 1 << 12), int(m, self.t.i32, 0)];
+        let props = Value::Const(m.constant(Const::Aggregate(props_ty, props)));
+        let (index, no) = (self.i32(0), self.b.module.i1(false));
+        let h =
+            self.op_call("dx.op.createHandleFromBinding", 217, self.t.handle, &[bind_ty, self.t.i32, self.t.i1], RN, &[bind, index, no]);
+        self.op_call("dx.op.annotateHandle", 216, self.t.handle, &[self.t.handle, props_ty], RN, &[h, props])
+    }
+}

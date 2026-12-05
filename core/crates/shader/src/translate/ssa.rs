@@ -45,6 +45,7 @@ impl Ctx<'_, '_> {
             }
             match self.preds[at].len() {
                 // A register the hardware doesn't set reads as zero: the validator refuses reads of undefined values.
+                0 if self.part.as_ref().is_some_and(|p| p.start.is_some()) && at == self.prologue_index() => break self.restore(slot),
                 0 => break if slot == SCC { self.b.module.i1(false) } else { self.b.module.i32(0) },
                 1 => {
                     chain.push(at);
