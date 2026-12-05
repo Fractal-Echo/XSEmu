@@ -89,6 +89,16 @@ pub trait Os {
     fn take_log(&self, start: u64, len: u64) -> Option<Vec<u64>>;
     /// As [`Os::take_log`], clearing nothing.
     fn peek_log(&self, start: u64, len: u64) -> Option<Vec<u64>>;
+    /// [`Os::protection`] of each of `pages`.
+    fn protections(&self, pages: &[u64]) -> Vec<Option<u32>> {
+        pages.iter().map(|&p| self.protection(p)).collect()
+    }
+    /// Sets the protection of every page of `[start, start + len)` in one change; false when the
+    /// OS refused (a page not committed, or a range across allocations or views).
+    fn protect_run(&self, start: u64, len: u64, protection: u32) -> bool {
+        let mut pages = (start..start + len).step_by(PAGE);
+        pages.clone().all(|p| self.protection(p).is_some()) && pages.all(|p| self.protect(p, protection))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -382,6 +392,40 @@ impl Pages {
         self.set(at, to);
     }
 
+    /// [`Pages::arm_page`] for each of `pages`, in address order: the OS is asked about them
+    /// all at once, and each run of adjoining pages with one protection is made read-only in one
+    /// change, page by page only where the OS refuses the run.
+    fn arm_pages(&mut self, os: &impl Os, pages: &[u64]) {
+        if pages.is_empty() {
+            return;
+        }
+        let now = os.protections(pages);
+        let read_only_at = |s: &Self, k: usize| now[k].and_then(read_only).filter(|_| !s.held(pages[k]));
+        let mut i = 0;
+        while i < pages.len() {
+            let Some(to) = read_only_at(self, i) else {
+                self.arm_page(os, pages[i]);
+                i += 1;
+                continue;
+            };
+            let mut j = i + 1;
+            while j < pages.len() && pages[j] == pages[j - 1] + P && now[j] == now[i] && read_only_at(self, j).is_some() {
+                j += 1;
+            }
+            let run = &pages[i..j];
+            let whole = run.len() > 1 && os.protect_run(run[0], run.len() as u64 * P, to);
+            for &at in run {
+                if whole || os.protect(at, to) {
+                    self.pages.get_mut(&at).expect("watched").protection = now[i].expect("writable");
+                    self.set(at, State::Armed);
+                } else {
+                    self.arm_page(os, at);
+                }
+            }
+            i = j;
+        }
+    }
+
     /// Watches every page of `[address, address + len)` for writes.
     pub fn arm(&mut self, os: &impl Os, address: u64, len: u64) {
         let _scope = owner_scope(Owner::CoreHeap);
@@ -435,6 +479,11 @@ impl Pages {
         let _scope = owner_scope(Owner::CoreHeap);
         self.settle();
         let shadows: Vec<u64> = self.written.range(range.clone()).copied().filter(|a| self.pages[a].arms == 0 && !self.held(*a)).collect();
+        let open: Vec<u64> = shadows.iter().copied().filter(|a| self.pages[a].state == State::Written).collect();
+        for at in &open {
+            self.written.remove(at);
+        }
+        self.arm_pages(os, &open);
         for at in shadows {
             self.guard(os, at);
             if self.pages.get(&at).is_some_and(|p| p.state != State::Written) {
@@ -510,6 +559,7 @@ impl Pages {
             }
         }
         taken.sort_unstable();
+        let mut rearm = Vec::new();
         for &at in &taken {
             self.written.remove(&at);
             match self.pages[&at].state {
@@ -519,8 +569,11 @@ impl Pages {
                     Some(now) => self.set(at, State::Compared(now)),
                     None => self.arm_page(os, at),
                 },
-                _ => self.arm_page(os, at),
+                _ => rearm.push(at),
             }
+        }
+        self.arm_pages(os, &rearm);
+        for &at in &taken {
             self.guard(os, at);
         }
         self.publish();
@@ -886,23 +939,28 @@ pub(crate) mod windows_os {
     pub struct Host;
 
     impl Os for Host {
-        /// A resident page's protection comes from its page table entry, one page's worth of work;
-        /// `VirtualQuery` walks on from the page to where its attributes change to size the run,
-        /// milliseconds in a large one, and is asked only for pages that aren't resident.
+        /// A resident page's protection comes from its page table entry, one page's worth of work.
         fn protection(&self, page: u64) -> Option<u32> {
-            if let Some(protection) = resident_protection(page) {
-                return Some(protection);
-            }
-            let mut m = MEMORY_BASIC_INFORMATION::default();
-            // SAFETY: queries this process's own address space into `m`.
-            let n = unsafe { VirtualQuery(Some(page as *const c_void), &mut m, size_of::<MEMORY_BASIC_INFORMATION>()) };
-            (n != 0 && m.State == MEM_COMMIT).then_some(m.Protect.0)
+            resident_protection(page).or_else(|| queried_protection(page))
+        }
+
+        /// One working-set query for every page, `VirtualQuery` only for those not resident.
+        fn protections(&self, pages: &[u64]) -> Vec<Option<u32>> {
+            resident_protections(pages)
+                .into_iter()
+                .zip(pages)
+                .map(|(resident, &page)| resident.or_else(|| queried_protection(page)))
+                .collect()
         }
 
         fn protect(&self, page: u64, protection: u32) -> bool {
+            self.protect_run(page, PAGE as u64, protection)
+        }
+
+        fn protect_run(&self, start: u64, len: u64, protection: u32) -> bool {
             let mut was = PAGE_PROTECTION_FLAGS::default();
-            // SAFETY: changes one committed page of this process's own memory.
-            unsafe { VirtualProtect(page as *const c_void, PAGE, PAGE_PROTECTION_FLAGS(protection), &mut was) }.is_ok()
+            // SAFETY: changes committed pages of this process's own memory.
+            unsafe { VirtualProtect(start as *const c_void, len as usize, PAGE_PROTECTION_FLAGS(protection), &mut was) }.is_ok()
         }
 
         /// Copied with `ReadProcessMemory`, which fails where the page can't be read instead of
@@ -952,16 +1010,39 @@ pub(crate) mod windows_os {
 
     /// The protection of the page at `page` from the working set, if the page is resident.
     pub fn resident_protection(page: u64) -> Option<u32> {
+        resident_protections(&[page])[0]
+    }
+
+    /// [`resident_protection`] of each of `pages`, in one query.
+    fn resident_protections(pages: &[u64]) -> Vec<Option<u32>> {
         const VALID: usize = 1;
-        let mut e = PSAPI_WORKING_SET_EX_INFORMATION { VirtualAddress: page as *mut c_void, ..Default::default() };
-        let size = size_of::<PSAPI_WORKING_SET_EX_INFORMATION>() as u32;
-        // SAFETY: one entry, for a page of this process; reads its own page tables.
-        if !unsafe { K32QueryWorkingSetEx(GetCurrentProcess(), (&raw mut e).cast(), size) }.as_bool() {
-            return None;
+        let mut entries: Vec<PSAPI_WORKING_SET_EX_INFORMATION> = pages
+            .iter()
+            .map(|&page| PSAPI_WORKING_SET_EX_INFORMATION { VirtualAddress: page as *mut c_void, ..Default::default() })
+            .collect();
+        let size = (entries.len() * size_of::<PSAPI_WORKING_SET_EX_INFORMATION>()) as u32;
+        // SAFETY: `entries` holds `size` bytes of entries, each for a page of this process; reads
+        // its own page tables.
+        if !unsafe { K32QueryWorkingSetEx(GetCurrentProcess(), entries.as_mut_ptr().cast(), size) }.as_bool() {
+            return vec![None; pages.len()];
         }
-        // SAFETY: every bit pattern is a valid `usize`.
-        let flags = unsafe { e.VirtualAttributes.Flags };
-        Some(((flags >> 4) & 0x7FF) as u32).filter(|&p| flags & VALID != 0 && p != 0)
+        entries
+            .iter()
+            .map(|e| {
+                // SAFETY: every bit pattern is a valid `usize`.
+                let flags = unsafe { e.VirtualAttributes.Flags };
+                Some(((flags >> 4) & 0x7FF) as u32).filter(|&p| flags & VALID != 0 && p != 0)
+            })
+            .collect()
+    }
+
+    /// `VirtualQuery` walks on from the page to where its attributes change to size the run,
+    /// milliseconds in a large one: asked only for pages that aren't resident.
+    fn queried_protection(page: u64) -> Option<u32> {
+        let mut m = MEMORY_BASIC_INFORMATION::default();
+        // SAFETY: queries this process's own address space into `m`.
+        let n = unsafe { VirtualQuery(Some(page as *const c_void), &mut m, size_of::<MEMORY_BASIC_INFORMATION>()) };
+        (n != 0 && m.State == MEM_COMMIT).then_some(m.Protect.0)
     }
 
     pub const CONTINUE_EXECUTION: i32 = -1;
@@ -998,7 +1079,7 @@ pub(crate) mod windows_os {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::collections::HashMap;
 
     use super::*;
@@ -1224,6 +1305,80 @@ mod tests {
         assert_eq!(p.take_written(&fake, 0, 0x10000), [0x2000]);
         assert_eq!(fake.protection(0x2000), Some(RO), "armed again");
         assert_eq!(p.take_written(&fake, 0, 0x10000), Vec::<u64>::new());
+    }
+
+    /// A [`Fake`] counting the protection changes it is asked for, which can refuse every change
+    /// of more than one page, as the OS does across views.
+    struct Counted {
+        fake: Fake,
+        changes: Cell<usize>,
+        refuse_runs: bool,
+    }
+
+    impl Os for Counted {
+        fn protection(&self, page: u64) -> Option<u32> {
+            self.fake.protection(page)
+        }
+
+        fn protect(&self, page: u64, protection: u32) -> bool {
+            self.changes.set(self.changes.get() + 1);
+            self.fake.protect(page, protection)
+        }
+
+        fn protect_run(&self, start: u64, len: u64, protection: u32) -> bool {
+            self.changes.set(self.changes.get() + 1);
+            !self.refuse_runs && self.fake.protect_run(start, len, protection)
+        }
+
+        fn digest(&self, page: u64) -> Option<u64> {
+            self.fake.digest(page)
+        }
+
+        fn take_log(&self, start: u64, len: u64) -> Option<Vec<u64>> {
+            self.fake.take_log(start, len)
+        }
+
+        fn peek_log(&self, start: u64, len: u64) -> Option<Vec<u64>> {
+            self.fake.peek_log(start, len)
+        }
+    }
+
+    #[test]
+    fn written_pages_are_armed_again_a_run_at_a_time_and_page_by_page_where_the_os_refuses_the_run() {
+        const RWX: u32 = 0x40;
+        let written = [0x1000, 0x2000, 0x3000, 0x5000, 0x6000];
+        for (refuse_runs, changes) in [(false, 3), (true, 6)] {
+            let os = Counted {
+                fake: os(&[(0x1000, RW), (0x2000, RW), (0x3000, RW), (0x5000, RW), (0x6000, RWX)]),
+                changes: Cell::new(0),
+                refuse_runs,
+            };
+            let mut p = Pages::default();
+            p.arm(&os, 0x1000, 0x6000);
+            assert!(written.iter().all(|&at| p.fault(&os, at)));
+            os.changes.set(0);
+            assert_eq!(p.take_all_written(&os), written);
+            assert_eq!(os.changes.get(), changes, "the run of three, then each page apart or of another protection");
+            let now: Vec<_> = written.iter().map(|&at| os.protection(at)).collect();
+            assert_eq!(now, [Some(RO), Some(RO), Some(RO), Some(RO), Some(0x20)], "all armed again");
+            assert!(written.iter().all(|&at| p.fault(&os, at)), "and each first write is seen again");
+            assert_eq!(os.protection(0x6000), Some(RWX), "with its own protection back");
+        }
+    }
+
+    #[test]
+    fn written_shadows_are_armed_again_a_run_at_a_time() {
+        let os = Counted { fake: os(&[(A, RW), (A + 0x1000, RW), (B, RW), (B + 0x1000, RW)]), changes: Cell::new(0), refuse_runs: false };
+        let mut p = Pages::default();
+        p.mapped(&os, A, UNIT, 0x100_0000);
+        p.mapped(&os, B, UNIT, 0x100_0000);
+        p.arm(&os, A, 0x2000);
+        assert!(p.fault(&os, B) && p.fault(&os, B + 0x1000), "written through the shadows");
+        os.changes.set(0);
+        assert_eq!(p.take_all_written(&os), [A, A + 0x1000]);
+        assert_eq!(os.changes.get(), 1, "one change for both shadows; the watched pages stayed read-only");
+        assert_eq!((os.protection(B), os.protection(B + 0x1000)), (Some(RO), Some(RO)), "the shadows armed again");
+        assert!(p.written.is_empty());
     }
 
     #[test]
