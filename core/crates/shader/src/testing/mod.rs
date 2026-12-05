@@ -4,6 +4,7 @@
 //! empty-EXEC first-lane read, lane reads and writes across halves, partial waves); [`generate`] writes random programs
 //! from the operations the translator and the reference both take, in each layout.
 
+pub mod accesses;
 pub mod draw;
 pub mod generate;
 mod half_float;
@@ -64,22 +65,33 @@ pub fn set_ident_nonce(n: u32) {
 
 /// Whether translations tally what each console operation costs ([`take_op_costs`]).
 pub(crate) static OP_COSTS_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-/// Per console operation: how many were lowered, and the DXIL instructions they were lowered to.
-pub(crate) static OP_COSTS: std::sync::Mutex<std::collections::BTreeMap<&'static str, (u64, u64)>> =
+/// Per console operation: how many were lowered, the DXIL instructions they were lowered to, and those of them the
+/// cleanup kept.
+pub(crate) static OP_COSTS: std::sync::Mutex<std::collections::BTreeMap<&'static str, (u64, u64, u64)>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
-/// Tallies, in every translation from now on, the DXIL instructions each console operation is lowered to (before the
-/// driver's own optimisation), or stops; the compile lever's per-operation cost.
+/// Tallies, in every translation from now on, the DXIL instructions each console operation is lowered to, and those
+/// the translator's cleanup keeps (both before the driver's own optimisation), or stops; the compile lever's
+/// per-operation cost.
 pub fn set_op_costs(on: bool) {
     OP_COSTS_ON.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// The tally [`set_op_costs`] keeps, emptied: each operation, how many were lowered and their instructions, most
-/// instructions first.
-pub fn take_op_costs() -> Vec<(&'static str, u64, u64)> {
+/// One console operation's line of the [`set_op_costs`] tally: how many were lowered, the DXIL instructions their
+/// lowerings made, and those the cleanup kept.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OpCost {
+    pub op: &'static str,
+    pub lowered: u64,
+    pub made: u64,
+    pub kept: u64,
+}
+
+/// The tally [`set_op_costs`] keeps, emptied, most instructions made first.
+pub fn take_op_costs() -> Vec<OpCost> {
     let costs = std::mem::take(&mut *OP_COSTS.lock().unwrap_or_else(|e| e.into_inner()));
-    let mut costs: Vec<_> = costs.into_iter().map(|(op, (n, insts))| (op, n, insts)).collect();
-    costs.sort_by_key(|&(op, _, insts)| (std::cmp::Reverse(insts), op));
+    let mut costs: Vec<OpCost> = costs.into_iter().map(|(op, (lowered, made, kept))| OpCost { op, lowered, made, kept }).collect();
+    costs.sort_by_key(|c| (std::cmp::Reverse(c.made), c.op));
     costs
 }
 

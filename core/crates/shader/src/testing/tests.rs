@@ -1030,7 +1030,8 @@ fn the_op_cost_tally_counts_each_operation_and_its_instructions() {
     case.translate().unwrap();
     set_op_costs(false);
     let costs = take_op_costs();
-    let loads = costs.iter().find(|c| c.0 == "s_load_dwordx4").copied();
-    assert!(loads.is_some_and(|c| c.1 >= 5), "the program's five, and any a test beside it lowered: {costs:?}");
-    assert!(costs.iter().all(|c| c.1 > 0) && costs.iter().any(|c| c.2 > 0), "{costs:?}");
+    let loads = costs.iter().find(|c| c.op == "s_load_dwordx4").copied();
+    assert!(loads.is_some_and(|c| c.lowered >= 5), "the program's five, and any a test beside it lowered: {costs:?}");
+    assert!(costs.iter().all(|c| c.lowered > 0) && costs.iter().any(|c| c.made > 0), "{costs:?}");
+    assert!(costs.iter().all(|c| c.kept <= c.made) && costs.iter().any(|c| c.kept < c.made), "{costs:?}");
 }

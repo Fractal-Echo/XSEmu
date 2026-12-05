@@ -23,10 +23,12 @@ pub enum Owner {
     Telemetry,
     CoreHeap,
     Harness,
-    /// Measured, never charged: the process heaps that aren't the Core's, less its Rust heap.
+    /// Measured, never charged: plain private memory outside the Core's ranges, less the Rust heap:
+    /// the process heaps (the GPU driver's and the D3D12 runtime's small allocations among them),
+    /// thread stacks and the host DLLs' writable data.
     HostHeaps,
-    /// Measured, never charged: private memory outside the Core's ranges and the heaps, the GPU
-    /// driver's and the D3D12 runtime's, and the host DLLs' writable data.
+    /// Measured, never charged: write-combined and uncached private memory outside the Core's
+    /// ranges, what the GPU driver allocates for the GPU to read.
     HostDriver,
 }
 

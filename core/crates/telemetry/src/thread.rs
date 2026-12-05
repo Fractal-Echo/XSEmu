@@ -40,6 +40,13 @@ impl Role {
         }
     }
 
+    /// The threads a frame waits on: the title's, and the Core's that record, submit and present its
+    /// work. The rest (compiles, audio, storage, telemetry, the window, the host's) run beside the
+    /// frames, so the verdict lists them apart.
+    pub fn is_frame_path(self) -> bool {
+        matches!(self, Role::Main | Role::Title | Role::Harness | Role::GpuRecord | Role::GpuSubmit | Role::GpuComplete | Role::Present)
+    }
+
     /// Title threads (and the harness's stand-ins for them) against the Core's own: the verdict
     /// treats a busy title thread and a busy Core thread as different problems.
     pub fn is_title(self) -> bool {

@@ -34,6 +34,27 @@ pub struct GpuMemory {
     pub nonlocal_budget: u64,
 }
 
+/// The GPU module's background shader compiles, as it last said ([`set_compiles`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Compiles {
+    /// Driver compiles running now.
+    pub running: u32,
+    /// Large ones waiting for the memory gate to let them start.
+    pub held: u32,
+    /// When the oldest one running started.
+    pub oldest: Option<Instant>,
+}
+
+static COMPILES: Mutex<Compiles> = Mutex::new(Compiles { running: 0, held: 0, oldest: None });
+
+pub fn set_compiles(compiles: Compiles) {
+    *COMPILES.lock().unwrap_or_else(|e| e.into_inner()) = compiles;
+}
+
+pub fn compiles() -> Compiles {
+    *COMPILES.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 pub trait GpuProbe: Send + Sync {
     fn adapter(&self) -> AdapterInfo;
     fn memory(&self) -> GpuMemory;
