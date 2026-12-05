@@ -9,7 +9,7 @@
 //! - [`sampler`]: a 4 Hz thread that turns all of it into a [`sampler::Snapshot`] with a
 //!   [`verdict::Verdict`].
 
-pub static DIAG: [std::sync::atomic::AtomicI64; 4] = [const { std::sync::atomic::AtomicI64::new(0) }; 4];
+pub static DIAG: [std::sync::atomic::AtomicI64; 6] = [const { std::sync::atomic::AtomicI64::new(0) }; 6];
 
 pub mod alloc;
 pub mod frames;
