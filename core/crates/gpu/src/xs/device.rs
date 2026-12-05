@@ -3,6 +3,7 @@
 //! methods arrive with the classes they make.
 
 use std::ffi::c_void;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use windows::Win32::Foundation::HANDLE;
@@ -97,6 +98,8 @@ pub struct Device {
     pub page_pools: super::pages::Pools,
     /// The memory model's page remap; tests put their own.
     pub remap: Mutex<xsemu_memory::pages::Remapper>,
+    /// A queue's remap returns once it is queued, applied when the queue reaches it ([`super::pages::queued`]).
+    pub queued_remaps: AtomicBool,
     /// The host buffer standing in as `host` for buffers placed on title memory not all mapped
     /// (`resource::Unplaced`), whose bytes are their runs; made with the first.
     unplaced: OnceLock<(ID3D12Resource, xsemu_telemetry::Charge)>,
@@ -266,6 +269,7 @@ impl Device {
             code: Default::default(),
             page_pools: Default::default(),
             remap: Mutex::new(xsemu_memory::pages::remap),
+            queued_remaps: AtomicBool::new(super::pages::queued()),
             unplaced: OnceLock::new(),
             _null_constant_buffer: null_cb,
         })

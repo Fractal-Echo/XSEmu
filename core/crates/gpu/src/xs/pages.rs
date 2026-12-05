@@ -7,6 +7,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub use xsemu_memory::pages::{PAGE, Remap, Source};
 
@@ -30,6 +31,17 @@ pub struct Batch {
 }
 
 const _: () = assert!(size_of::<Range>() == 12 && size_of::<Batch>() == 24);
+
+static QUEUED: AtomicBool = AtomicBool::new(false);
+
+/// Devices made from now on return from a queue's remap once it is queued (`gpu.queued_remaps`), or once it is done.
+pub fn set_queued(on: bool) {
+    QUEUED.store(on, Ordering::Relaxed);
+}
+
+pub fn queued() -> bool {
+    QUEUED.load(Ordering::Relaxed)
+}
 
 /// Why a title's records were refused.
 #[derive(Debug, PartialEq, Eq)]
