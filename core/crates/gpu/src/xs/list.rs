@@ -7,7 +7,7 @@
 //! closes, and each kickoff sends the part recorded so far.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::ffi::c_void;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -509,6 +509,14 @@ impl Recorder {
             Some(runs.len() as u8 - 1)
         };
         let mut known = binder::known(layout, args, static_tables, places, |at| bindless.heap_word(at), run);
+        if known.buffer_word3.len() < places.len() {
+            let _scope = owner_scope(Owner::GpuObjects);
+            for &place in places {
+                if let Some(why) = binder::unread(layout, args, static_tables, place, |at| bindless.heap_word(at)) {
+                    say_unread(why);
+                }
+            }
+        }
         known.images_apart = !pairs.is_empty() && binder::images_apart(layout, args, &r.roots, pairs);
         known
     }
@@ -1007,3 +1015,13 @@ unsafe extern "system" fn end_event<T: List>(p: *mut Com<T>) {
 unsafe extern "system" fn insert_gpu_marker<T: List>(_: *mut Com<T>, _kind: u8, _data: *const c_void, _size: u32) {}
 
 unsafe extern "system" fn insert_timing_marker<T: List>(_: *mut Com<T>, _kind: u8) {}
+
+/// Says once per reason why a bind under `gpu.specialize_buffers` left a V#'s word 3 unread, so its program reads it
+/// as it runs.
+fn say_unread(why: String) {
+    static SAID: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if said.len() < 16 && said.insert(why.clone()) {
+        eprintln!("xsemu-core: d3d12_xs: gpu.specialize_buffers: a bind reads a V#'s word 3 as the program runs: {why}");
+    }
+}
