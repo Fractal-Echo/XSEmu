@@ -545,10 +545,11 @@ impl HeapMemory {
             }
         }
         pages.clear();
-        if let Err(e) = self.take_written(pages) {
+        if let Err(e) = super::activity::timed(super::activity::Count::SyncTakeNs, || self.take_written(pages)) {
             eprintln!("xsemu-core: d3d12_xs: a descriptor heap's written pages: {e}");
             return;
         }
+        let started = super::activity::on().then(std::time::Instant::now);
         let mut now = [0u8; PAGE];
         for &page in pages.iter() {
             let start = (page - base) as usize;
@@ -575,6 +576,9 @@ impl HeapMemory {
                 }
             }
             seen.bytes[start..end].copy_from_slice(now);
+        }
+        if let Some(started) = started {
+            super::activity::add(super::activity::Count::SyncPagesNs, started.elapsed().as_nanos() as u64);
         }
     }
 

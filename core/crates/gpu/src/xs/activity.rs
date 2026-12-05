@@ -82,13 +82,17 @@ pub enum Count {
     /// with before: a cache of host views by descriptor bytes would have them made already.
     ImageSlotsWritten,
     ImageSlotsRepeated,
+    /// Of the sync's time: finding the heaps' written pages, and reading, comparing and mirroring the slots on them.
+    /// In nanoseconds, logged as milliseconds.
+    SyncTakeNs,
+    SyncPagesNs,
 }
 
-const COUNTS: usize = Count::ImageSlotsRepeated as usize + 1;
+const COUNTS: usize = Count::SyncPagesNs as usize + 1;
 /// The counters kept in microseconds and logged in milliseconds.
 const MICROS: [Count; 4] = [Count::FillTakeUs, Count::FillUntileUs, Count::FillUs, Count::SyncUs];
 /// The counters kept in nanoseconds and logged in milliseconds.
-const NANOS: [Count; 4] = [Count::SyncWaitNs, Count::LookupNs, Count::ViewNs, Count::BindingWaitNs];
+const NANOS: [Count; 6] = [Count::SyncWaitNs, Count::LookupNs, Count::ViewNs, Count::BindingWaitNs, Count::SyncTakeNs, Count::SyncPagesNs];
 const NAMES: [&str; COUNTS] = [
     "presents",
     "frame events",
@@ -128,6 +132,8 @@ const NAMES: [&str; COUNTS] = [
     "host writes refused outside GPU memory",
     "slots written with a T#",
     "of them with bytes written before",
+    "ms finding written descriptor pages",
+    "ms on written descriptor pages",
 ];
 /// How often the counters are logged.
 pub const PERIOD: Duration = Duration::from_secs(10);
