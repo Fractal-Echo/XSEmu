@@ -3,7 +3,7 @@
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_FAILED};
 use windows::Win32::Media::Audio::{
-    AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+    AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
     AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, IAudioClient, IAudioRenderClient, IMMDeviceEnumerator, MMDeviceEnumerator, WAVEFORMATEX,
     WAVEFORMATEXTENSIBLE, WAVEFORMATEXTENSIBLE_0, eConsole, eRender,
 };
@@ -12,8 +12,9 @@ use windows::Win32::Media::Multimedia::KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
 use windows::Win32::System::Com::{CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx};
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 
-use super::Sink;
 use super::mix::RATE;
+use super::{STATS, Sink};
+use std::sync::atomic::Ordering;
 
 /// How much the device buffers, in 100 ns units: 40 ms.
 const BUFFER: i64 = 400_000;
@@ -24,6 +25,10 @@ pub(super) struct Wasapi {
     event: HANDLE,
     /// The device buffer's size, in frames.
     size: u32,
+    /// The device's period, in frames.
+    period: u32,
+    /// Written since it started: from then on an empty buffer means the device ran dry.
+    primed: bool,
 }
 
 // SAFETY: WASAPI's interfaces are free-threaded; the sink is opened and used on `audio.mix`,
@@ -60,7 +65,10 @@ impl Wasapi {
             client.SetEventHandle(event).map_err(at("SetEventHandle"))?;
             let render: IAudioRenderClient = client.GetService().map_err(at("IAudioRenderClient"))?;
             let size = client.GetBufferSize().map_err(at("GetBufferSize"))?;
-            Ok(Wasapi { client, render, event, size })
+            let mut period = 0i64;
+            client.GetDevicePeriod(Some(&raw mut period), None).map_err(at("GetDevicePeriod"))?;
+            let period = (u64::try_from(period).unwrap_or(0) * u64::from(RATE) / 10_000_000).clamp(1, u64::from(size)) as u32;
+            Ok(Wasapi { client, render, event, size, period, primed: false })
         }
     }
 }
@@ -74,10 +82,26 @@ impl Sink for Wasapi {
         format!("wasapi (the default device, {} ms buffered)", u64::from(self.size) * 1000 / u64::from(RATE))
     }
 
+    /// Starting, the buffer is filled with silence but for a period first: else the first wait
+    /// finds it empty and the mixer takes the whole buffer at once from streams that hold less,
+    /// an underrun at every start.
     fn play(&mut self, playing: bool) -> Result<(), String> {
-        // SAFETY: the client is initialized.
-        unsafe { if playing { self.client.Start() } else { self.client.Stop().and_then(|()| self.client.Reset()) } }
-            .map_err(|e| e.to_string())
+        self.primed = false;
+        let lead = self.size - self.period;
+        // SAFETY: the client is initialized; GetBuffer gives room for `lead` frames of a stopped,
+        // reset (so empty) buffer, released at once as silence.
+        unsafe {
+            if playing {
+                if lead > 0 {
+                    self.render.GetBuffer(lead).map_err(|e| e.to_string())?;
+                    self.render.ReleaseBuffer(lead, AUDCLNT_BUFFERFLAGS_SILENT.0 as u32).map_err(|e| e.to_string())?;
+                }
+                self.client.Start()
+            } else {
+                self.client.Stop().and_then(|()| self.client.Reset())
+            }
+        }
+        .map_err(|e| e.to_string())
     }
 
     fn wait(&mut self) -> Result<usize, String> {
@@ -87,6 +111,9 @@ impl Sink for Wasapi {
         }
         // SAFETY: the client is initialized.
         let padding = unsafe { self.client.GetCurrentPadding() }.map_err(|e| e.to_string())?;
+        if self.primed && padding == 0 {
+            STATS.late.fetch_add(1, Ordering::Relaxed);
+        }
         Ok(self.size.saturating_sub(padding) as usize)
     }
 
@@ -100,8 +127,10 @@ impl Sink for Wasapi {
         unsafe {
             let buffer = self.render.GetBuffer(n).map_err(|e| e.to_string())?;
             std::ptr::copy_nonoverlapping(frames.as_ptr().cast::<u8>(), buffer, frames.len() * 8);
-            self.render.ReleaseBuffer(n, 0).map_err(|e| e.to_string())
+            self.render.ReleaseBuffer(n, 0).map_err(|e| e.to_string())?;
         }
+        self.primed = true;
+        Ok(())
     }
 }
 

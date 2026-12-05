@@ -10,8 +10,9 @@
 
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Instant;
 
-use crate::output::mix::{Format, Mixer, Sample, Stream};
+use crate::output::mix::{Format, Mixer, Sample, Stream, mix_times};
 use xsemu_telemetry::Owner;
 use xsemu_telemetry::alloc::owner_scope;
 
@@ -149,6 +150,9 @@ pub struct Stats {
     pub dropped: AtomicU64,
     /// Objects whose life ended because a pass gave them no buffer.
     pub lapsed: AtomicU64,
+    /// With `audio.mix_times` on: passes timed, and the time spent panning and queueing them.
+    pub timed_passes: AtomicU64,
+    pub pass_nanos: AtomicU64,
 }
 
 pub static STATS: Stats = Stats {
@@ -161,6 +165,8 @@ pub static STATS: Stats = Stats {
     frames: AtomicU64::new(0),
     dropped: AtomicU64::new(0),
     lapsed: AtomicU64::new(0),
+    timed_passes: AtomicU64::new(0),
+    pass_nanos: AtomicU64::new(0),
 };
 
 /// Spatial sound's line for the overlay and the log; `None` until a stream opened.
@@ -178,7 +184,13 @@ pub fn status() -> Option<String> {
             get(&s.frames) as f64 / f64::from(OBJECT_FORMAT.rate),
             get(&s.dropped),
             get(&s.lapsed)
-        )
+        ) + &match get(&s.timed_passes) {
+            0 => String::new(),
+            timed => {
+                let ms = get(&s.pass_nanos) as f64 / 1e6;
+                format!(", {timed} passes in {ms:.1} ms ({:.1} us a pass)", ms * 1e3 / timed as f64)
+            }
+        }
     })
 }
 
@@ -352,8 +364,10 @@ impl SpatialStream {
         self.pass.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Called on the mixer's thread after each period, so it takes no lock the title holds through
+    /// a pass: the mixer stream plays exactly while the stream is started.
     fn signal_if_room(&self) {
-        if !(self.pass().started && self.out.queued() < 2 * self.frames as usize) {
+        if !(self.out.playing() && self.out.queued() < 2 * self.frames as usize) {
             return;
         }
         let signal = self.event.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -547,6 +561,7 @@ impl SpatialStream {
                 return Err(SPTLAUDCLNT_E_OUT_OF_ORDER);
             }
             pass.updating = false;
+            let started = mix_times().then(Instant::now);
             let frames = self.frames as usize;
             let sample = self.format.sample;
             let step = sample.bytes();
@@ -594,6 +609,10 @@ impl SpatialStream {
             STATS.passes.fetch_add(1, Ordering::Relaxed);
             STATS.frames.fetch_add(queued as u64 * u64::from(OBJECT_FORMAT.rate) / u64::from(self.format.rate), Ordering::Relaxed);
             STATS.dropped.fetch_add((frames - queued) as u64, Ordering::Relaxed);
+            if let Some(started) = started {
+                STATS.timed_passes.fetch_add(1, Ordering::Relaxed);
+                STATS.pass_nanos.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            }
         }
         self.signal_if_room();
         Ok(())
@@ -754,6 +773,82 @@ mod tests {
         let out = render(&mixer, 480);
         assert!(out.iter().all(|f| close(*f, [0.5, 0.125])), "{:?}", out[0]);
         assert_eq!(s.out().played(), 480);
+    }
+
+    /// The mixer's period callback asks for the next pass without the pass's lock, which the
+    /// title holds while it pans a pass: a render never waits on the title.
+    #[test]
+    fn the_mixer_never_waits_on_a_pass() {
+        let mixer = Arc::new(Mixer::default());
+        let s = SpatialStream::open(&mixer, params(FRONT_LEFT, 1)).unwrap();
+        let signals = Arc::new(AtomicUsize::new(0));
+        let counted = signals.clone();
+        s.set_event(Some(Arc::new(move || {
+            counted.fetch_add(1, Ordering::Relaxed);
+        })));
+        s.start().unwrap();
+        let held = s.pass();
+        let (done, rendered) = std::sync::mpsc::channel();
+        let renderer = mixer.clone();
+        xsemu_telemetry::thread::spawn("spatial test render", xsemu_telemetry::thread::Role::Other, move || {
+            render(&renderer, 480);
+            let _ = done.send(());
+        })
+        .unwrap();
+        assert!(rendered.recv_timeout(std::time::Duration::from_secs(5)).is_ok(), "the render waited on the pass");
+        drop(held);
+        assert!(signals.load(Ordering::Relaxed) >= 2, "signalled at the start and after the period");
+    }
+
+    /// Release benchmark of a 10 ms pass of a 7.1.4 bed and 64 dynamic objects, panned and
+    /// queued:
+    /// `cargo test --release -p xsemu-audio spatial_pass_throughput -- --ignored --nocapture --test-threads=1`.
+    #[test]
+    #[ignore = "benchmark"]
+    fn spatial_pass_throughput() {
+        let mixer = Mixer::default();
+        let s = SpatialStream::open(&mixer, params(STATIC, 64)).unwrap();
+        let bed: Vec<Arc<Object>> = (0..18).filter(|b| STATIC & (1 << b) != 0).map(|b| s.activate(1 << b).unwrap()).collect();
+        let objects: Vec<Arc<Object>> = (0..64).map(|_| s.activate(DYNAMIC).unwrap()).collect();
+        let rounds = 2000;
+        let mut best = f64::MAX;
+        for _ in 0..5 {
+            let started = std::time::Instant::now();
+            for round in 0..rounds {
+                s.begin().unwrap();
+                for (i, o) in bed.iter().chain(&objects).enumerate() {
+                    fill(&s, o, 0.01 * (i % 7) as f32);
+                }
+                for (i, o) in objects.iter().enumerate() {
+                    s.set_position(o, [((round + i) % 9) as f32 - 4.0, 0.0, 1.0]).unwrap();
+                }
+                s.end().unwrap();
+                s.out().reset();
+            }
+            best = best.min(started.elapsed().as_secs_f64() * 1e6 / rounds as f64);
+        }
+        println!("spatial: {} static + 64 dynamic objects: {best:.1} us a pass", bed.len());
+    }
+
+    #[test]
+    fn passes_are_timed_only_with_the_setting_on() {
+        let _times = crate::output::mix::tests::TIMES.lock().unwrap_or_else(|e| e.into_inner());
+        let mixer = Mixer::default();
+        let s = SpatialStream::open(&mixer, params(FRONT_LEFT, 1)).unwrap();
+        let o = s.activate(FRONT_LEFT).unwrap();
+        let pass = || {
+            s.begin().unwrap();
+            fill(&s, &o, 0.5);
+            s.end().unwrap();
+        };
+        let timed = STATS.timed_passes.load(Ordering::Relaxed);
+        pass();
+        assert_eq!(STATS.timed_passes.load(Ordering::Relaxed), timed);
+        crate::output::mix::set_mix_times(true);
+        pass();
+        crate::output::mix::set_mix_times(false);
+        // Other tests' passes may land while it is on.
+        assert!(STATS.timed_passes.load(Ordering::Relaxed) > timed);
     }
 
     #[test]

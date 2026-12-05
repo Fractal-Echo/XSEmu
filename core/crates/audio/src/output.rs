@@ -18,14 +18,24 @@ use xsemu_settings::{Apply, Def, Kind};
 
 use self::mix::{Mixer, RATE};
 
-pub const SETTINGS: &[Def] = &[Def {
-    id: "audio.output",
-    group: "Audio",
-    label: "Output",
-    help: "wasapi: the Core's mix plays on the PC's default output device. null: the mix is made at the same pace and dropped: no sound, and no device needed.",
-    kind: Kind::Choice { options: Mode::OPTIONS, default: 0 },
-    apply: Apply::Restart,
-}];
+pub const SETTINGS: &[Def] = &[
+    Def {
+        id: "audio.output",
+        group: "Audio",
+        label: "Output",
+        help: "wasapi: the Core's mix plays on the PC's default output device. null: the mix is made at the same pace and dropped: no sound, and no device needed.",
+        kind: Kind::Choice { options: Mode::OPTIONS, default: 0 },
+        apply: Apply::Restart,
+    },
+    Def {
+        id: "audio.mix_times",
+        group: "Audio",
+        label: "Time the mixer and spatial passes",
+        help: "Diagnostics: time each period the mixer renders and each spatial sound pass, and show their time, count and time each beside the Opus, XMA and DSP times in the overlay and the log. Costs two clock reads a period and a pass.",
+        kind: Kind::Bool { default: false },
+        apply: Apply::Restart,
+    },
+];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
@@ -97,8 +107,14 @@ impl Sink for Null {
         let now = Instant::now();
         match self.next.checked_duration_since(now) {
             Some(left) => std::thread::sleep(left),
-            None if now - self.next > 10 * Self::PERIOD => self.next = now,
-            None => {}
+            None => {
+                if now - self.next > Self::PERIOD {
+                    STATS.late.fetch_add(1, Ordering::Relaxed);
+                }
+                if now - self.next > 10 * Self::PERIOD {
+                    self.next = now;
+                }
+            }
         }
         Ok((RATE / 100) as usize)
     }
@@ -113,9 +129,12 @@ impl Sink for Null {
 pub struct Stats {
     /// Times the device failed and the mix went to `null` instead.
     pub failures: AtomicU64,
+    /// Waits that found the output already out of frames: `audio.mix` came late and the device
+    /// ran dry (a glitch the streams' underruns don't see).
+    pub late: AtomicU64,
 }
 
-pub static STATS: Stats = Stats { failures: AtomicU64::new(0) };
+pub static STATS: Stats = Stats { failures: AtomicU64::new(0), late: AtomicU64::new(0) };
 
 static DESCRIPTION: Mutex<String> = Mutex::new(String::new());
 
@@ -210,13 +229,23 @@ pub fn status() -> Option<String> {
         return None;
     }
     let s = &mixer().stats;
-    Some(format!(
-        "Audio output: {description}, {} streams open, {:.1} s mixed, {} underruns, {} device failures",
+    let get = |c: &AtomicU64| c.load(Ordering::Relaxed);
+    let mut line = format!(
+        "Audio output: {description}, {} streams open, {:.1} s mixed, {} underruns ({} starved, {} short), {} late, {} device failures",
         s.streams.load(Ordering::Relaxed),
-        s.frames.load(Ordering::Relaxed) as f64 / f64::from(RATE),
-        s.underruns.load(Ordering::Relaxed),
-        STATS.failures.load(Ordering::Relaxed)
-    ))
+        get(&s.frames) as f64 / f64::from(RATE),
+        get(&s.underruns),
+        get(&s.starved),
+        get(&s.short),
+        get(&STATS.late),
+        get(&STATS.failures)
+    );
+    let periods = get(&s.periods);
+    if periods > 0 {
+        let ms = get(&s.nanos) as f64 / 1e6;
+        line += &format!(", {periods} periods mixed in {ms:.1} ms ({:.1} us a period)", ms * 1e3 / periods as f64);
+    }
+    Some(line)
 }
 
 #[cfg(test)]

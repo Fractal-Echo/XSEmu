@@ -253,10 +253,11 @@ fn audio() -> Section {
         flagged(
             "DSP",
             format!(
-                "{} streams, {} blocks ({} silent, not computed), {}",
+                "{} streams, {} blocks ({} silent, not computed; {} skipped as silent), {}",
                 d.streams.load(Ordering::Relaxed),
                 get(&d.blocks),
                 get(&d.silent),
+                get(&d.skipped),
                 ms(get(&d.nanos))
             ),
             get(&d.silent) > 0,
@@ -295,19 +296,28 @@ fn audio() -> Section {
 fn output() -> Row {
     use xsemu_audio::output;
     let s = &output::mixer().stats;
-    let (underruns, failures) = (get(&s.underruns), get(&output::STATS.failures));
+    let (underruns, late, failures) = (get(&s.underruns), get(&output::STATS.late), get(&output::STATS.failures));
     let text = match output::status() {
         None => "not open".to_owned(),
-        Some(_) => format!(
-            "{}: {}, {:.1} s mixed, {}, {}",
-            output::mode_name(),
-            count(u64::from(s.streams.load(Ordering::Relaxed)), "stream"),
-            get(&s.frames) as f64 / f64::from(output::mix::RATE),
-            count(underruns, "underrun"),
-            count(failures, "device failure"),
-        ),
+        Some(_) => {
+            let mut text = format!(
+                "{}: {}, {:.1} s mixed, {} ({} starved, {} short), {} late, {}",
+                output::mode_name(),
+                count(u64::from(s.streams.load(Ordering::Relaxed)), "stream"),
+                get(&s.frames) as f64 / f64::from(output::mix::RATE),
+                count(underruns, "underrun"),
+                get(&s.starved),
+                get(&s.short),
+                late,
+                count(failures, "device failure"),
+            );
+            if get(&s.periods) > 0 {
+                text += &format!(", mixing {}", ms(get(&s.nanos)));
+            }
+            text
+        }
     };
-    flagged("output", text, underruns + failures > 0)
+    flagged("output", text, underruns + late + failures > 0)
 }
 
 /// Spatial sound, once the title opened a stream.
@@ -327,7 +337,7 @@ fn spatial() -> Option<Row> {
             s.peak_dynamic.load(Ordering::Relaxed),
             if get(&s.passes) == 1 { "1 pass".to_owned() } else { format!("{} passes", get(&s.passes)) },
             count(dropped, "frame"),
-        ),
+        ) + &if get(&s.timed_passes) > 0 { format!(", panning {}", ms(get(&s.pass_nanos))) } else { String::new() },
         dropped > 0,
     ))
 }
