@@ -334,16 +334,60 @@ fn load_of(sources: &Sources, native: &NativeProgram, made: Made) -> Result<(Loa
 }
 
 /// The definition of `reg` reaching instruction `index` of block `block`, seen through SGPR copies (`s_mov_b32` and
-/// `s_mov_b64` of SGPRs): where the value was made, and the register it was made in.
-fn def(sources: &Sources, mut block: BlockId, mut index: usize, mut reg: u8) -> (Source, u8) {
-    for _ in 0..64 {
-        let s = sources.source(block, index, Reg::S(reg));
-        let Source::At(b, i) = s else { return (s, reg) };
-        let inst = &sources.program.blocks[b as usize].insts[i];
-        let Some(from) = copied(inst, reg) else { return (s, reg) };
-        (block, index, reg) = (b, i, from);
+/// `s_mov_b64` of SGPRs): where the value was made, and the register it was made in. Where several definitions reach
+/// it, the one they all come down to, a loop that copies the value round aside; [`Source::Many`] where they come down
+/// to more than one.
+fn def(sources: &Sources, block: BlockId, index: usize, reg: u8) -> (Source, u8) {
+    match origin(sources, block, index, reg, &mut Vec::new(), &mut 64) {
+        Reached::One(s, r) => (s, r),
+        Reached::Cycle | Reached::Several => (Source::Many, reg),
     }
-    (Source::Many, reg)
+}
+
+/// Where [`def`] finds a value made.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reached {
+    One(Source, u8),
+    /// Every way back leads through copies to a copy still being followed.
+    Cycle,
+    Several,
+}
+
+/// [`def`]'s search: `open` the copies being followed, `steps` the copies it may still look through.
+fn origin(sources: &Sources, block: BlockId, index: usize, reg: u8, open: &mut Vec<(BlockId, usize)>, steps: &mut u32) -> Reached {
+    let definitions = match sources.source(block, index, Reg::S(reg)) {
+        Source::Many => match sources.definitions(block, index, Reg::S(reg)) {
+            Some(d) => d,
+            None => return Reached::Several,
+        },
+        s => vec![s],
+    };
+    let mut found = Reached::Cycle;
+    for d in definitions {
+        let one = match d {
+            Source::At(b, i) => match copied(&sources.program.blocks[b as usize].insts[i], reg) {
+                Some(_) if open.contains(&(b, i)) => Reached::Cycle,
+                Some(from) => {
+                    let Some(left) = steps.checked_sub(1) else { return Reached::Several };
+                    *steps = left;
+                    open.push((b, i));
+                    let o = origin(sources, b, i, from, open, steps);
+                    open.pop();
+                    o
+                }
+                None => Reached::One(d, reg),
+            },
+            d => Reached::One(d, reg),
+        };
+        found = match (found, one) {
+            (_, Reached::Several) | (Reached::Several, _) => return Reached::Several,
+            (f, Reached::Cycle) => f,
+            (Reached::Cycle, o) => o,
+            (f, o) if f == o => f,
+            _ => return Reached::Several,
+        };
+    }
+    found
 }
 
 /// The SGPR an operand names, VCC's halves (106 and 107) among them.
@@ -865,6 +909,43 @@ mod tests {
         assert_eq!(
             traced(a, 30, 4),
             Origin::Indexed { param: 1, root: RootType::Table, load: (0, 2), offset: 0x70, soffset: None, high, address: None }
+        );
+    }
+
+    #[test]
+    fn a_base_copied_round_a_loop_or_on_one_path_is_one_definition() {
+        let mut a = Asm::new();
+        a.sop1("s_mov_b32", Sgpr(68), Sgpr(4));
+        a.sopk("s_movk_i32", Sgpr(69), 0);
+        let top = a.label();
+        a.place(top);
+        a.sop1("s_mov_b64", Sgpr(58), Sgpr(68));
+        a.smem("s_load_dwordx8", 96, 68, 0x40, None);
+        a.sop1("s_mov_b64", Sgpr(68), Sgpr(58));
+        a.branch("s_cbranch_scc0", top);
+        let high = "high half a constant".to_string();
+        assert_eq!(
+            traced(a, 96, 8),
+            Origin::Indexed { param: 1, root: RootType::Table, load: (1, 1), offset: 0x40, soffset: None, high, address: None }
+        );
+        let paths = |other: Operand| {
+            let mut a = Asm::new();
+            a.sop1("s_mov_b32", Sgpr(20), Sgpr(4));
+            a.sopk("s_movk_i32", Sgpr(21), 0);
+            let (skip, join) = (a.label(), a.label());
+            a.branch("s_cbranch_scc1", skip);
+            a.sop1("s_mov_b32", Sgpr(20), other);
+            a.branch("s_branch", join);
+            a.place(skip);
+            a.place(join);
+            a.smem("s_load_dwordx8", 8, 20, 0x60, None);
+            a
+        };
+        assert!(matches!(traced(paths(Sgpr(4)), 8, 8), Origin::Indexed { param: 1, .. }), "copied from the same user SGPR on both");
+        assert_eq!(
+            traced(paths(Sgpr(0)), 8, 8),
+            Origin::Other("s_load from an address with several definitions, high half a constant".into()),
+            "from another user SGPR on one path"
         );
     }
 
