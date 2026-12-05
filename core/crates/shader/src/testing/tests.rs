@@ -1063,12 +1063,13 @@ fn the_op_cost_tally_counts_each_operation_and_its_instructions() {
 fn scratch_any_parts() {
     use crate::translate::split::{Cut, FORCE};
     let case = suite().into_iter().find(|c| c.name == "any-32-13").unwrap();
-    *FORCE.lock().unwrap() = Some(vec![Cut { block: 7, index: 4 }]);
-    let s = case.translate_split(2).unwrap();
-    *FORCE.lock().unwrap() = None;
-    eprintln!("registers {} host_threads {}", s.registers, s.host_threads);
-    for (i, p) in s.parts.iter().enumerate() {
-        std::fs::write(format!("/tmp/any{i}.dxil"), &p.container).unwrap();
+    for k in [3usize, 4] {
+        *FORCE.lock().unwrap() = Some(vec![Cut { block: 7, index: k }]);
+        let s = case.translate_split(2).unwrap();
+        *FORCE.lock().unwrap() = None;
+        for (i, p) in s.parts.iter().enumerate() {
+            std::fs::write(format!("/tmp/any{k}-{i}.dxil"), &p.container).unwrap();
+        }
     }
 }
 

@@ -462,6 +462,16 @@ impl Ctx<'_, '_> {
         self.dword_byte(at, k + 1)
     }
 
+    /// Probe only: `v` at dword 59.
+    pub(super) fn probe_store(&mut self, v: Value) {
+        if FORCE.lock().unwrap().is_none() {
+            return;
+        }
+        let Some(at) = self.part.as_ref().filter(|p| p.end.is_some()).and_then(|p| p.at) else { return };
+        let byte = self.dword_byte(at, 59);
+        self.raw_store(at.scratch, byte, v);
+    }
+
     /// Probe only: the last block a thread of a part before the last entered, at dword 60.
     pub(super) fn probe_mark(&mut self, b: usize) {
         if FORCE.lock().unwrap().is_none() {

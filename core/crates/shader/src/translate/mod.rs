@@ -1200,6 +1200,9 @@ impl<'m, 'p> Ctx<'m, 'p> {
             }
             #[cfg(any(test, feature = "testing"))]
             let before = crate::testing::OP_COSTS_ON.load(std::sync::atomic::Ordering::Relaxed).then(|| self.b.emitted());
+            if (6..=7).contains(&i) {
+                self.probe_mark(1000 * i + index);
+            }
             let lowered = self.inst(inst);
             #[cfg(any(test, feature = "testing"))]
             if let Some(before) = before {
@@ -1239,6 +1242,12 @@ impl<'m, 'p> Ctx<'m, 'p> {
                     self.group_barriers_where(not, pads[1] - both);
                 }
                 let c = self.uniform(c);
+                if i == 6 {
+                    let one = self.i32(3001);
+                    let two = self.i32(3000);
+                    let v = self.b.select(c, one, two);
+                    self.probe_store(v);
+                }
                 self.b.cond_br(c, self.first[taken as usize], self.first[next as usize]);
             }
             Term::End if let Some(exit) = self.mesh_exit => {
