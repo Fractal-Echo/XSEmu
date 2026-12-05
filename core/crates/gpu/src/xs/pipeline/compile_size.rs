@@ -19,6 +19,14 @@ fn compile_size() {
         let Ok(file) = std::fs::read(path.trim()) else { continue };
         let Ok(Pipeline::Compute { registers, metadata, code }) = Pipeline::decode(&file) else { continue };
         let Ok(native) = serialized::compute(registers, metadata, code) else { continue };
+        if let Ok(p) = xsemu_shader::ir::Program::build(&native.code, native.stage, native.wave) {
+            let cross = xsemu_shader::ir::halves::cross_half(&p);
+            let mut kinds = std::collections::BTreeMap::new();
+            for c in &cross {
+                *kinds.entry(format!("{c:?}")).or_insert(0) += 1;
+            }
+            println!("  wave {:?}, layout {:?}, cross {kinds:?}", native.wave, xsemu_shader::translate::layout(&p));
+        }
         if let Ok(range) = std::env::var("XSEMU_SIZE_CFG") {
             let r: Vec<u32> = range.split(',').filter_map(|x| x.parse().ok()).collect();
             if let Ok(p) = xsemu_shader::ir::Program::build(&native.code, native.stage, native.wave) {

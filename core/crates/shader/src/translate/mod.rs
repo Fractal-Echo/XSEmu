@@ -596,7 +596,7 @@ pub fn layout(program: &Program) -> Layout {
     if program.wave == Wave::W32 {
         return Layout::Wave32;
     }
-    if cross_half(program).is_empty() { Layout::Halves } else { Layout::Pairs }
+    if cross_half(program).is_empty() || std::env::var_os("ABL_HALVES").is_some() { Layout::Halves } else { Layout::Pairs }
 }
 
 /// The host group for a console group of `threads`: whole host waves of 32, flat. A console wave is always whole too,
