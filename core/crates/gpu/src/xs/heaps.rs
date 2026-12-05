@@ -1081,7 +1081,7 @@ impl Bindless {
             return;
         }
         let null = KnownRun { srv: NULL_PAIR, uav: NULL_PAIR + self.uav_offset, delta: 0, reserved: 0 };
-        let mut s = self.lock();
+        let s = self.lock();
         for c in checks {
             let now = s.directory.run_covering(c.base, c.bytes).map_or(null, |(srv, uav, delta)| KnownRun { srv, uav, delta, reserved: 0 });
             if now == c.run {

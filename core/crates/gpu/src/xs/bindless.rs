@@ -118,6 +118,11 @@ pub fn readable_prefix(count: u32, readable: impl Fn(u32) -> bool) -> u32 {
     good
 }
 
+/// Whether page entry `next` continues `e`, the page before it: the same views, its bytes right after.
+fn continues(e: Entry, next: Entry) -> bool {
+    e.srv != NONE && next.srv == e.srv && next.uav == e.uav && Some(next.offset) == e.offset.checked_add(1 << PAGE_SHIFT)
+}
+
 /// The top index and the page in its block of a title GPU address.
 pub fn split(address: u64) -> (usize, usize) {
     ((address >> TOP_SHIFT) as usize, ((address >> PAGE_SHIFT) as usize) & (BLOCK_PAGES - 1))
@@ -179,18 +184,21 @@ impl Directory {
     pub fn map(&mut self, address: u64, bytes: u64, srv: u32, uav: u32, first_offset: u32) -> bool {
         let pages = bytes.div_ceil(1 << PAGE_SHIFT);
         let mut done = 0;
+        let mut replaced = false;
         for i in 0..pages {
             let (top, page) = split(address + (i << PAGE_SHIFT));
             let Some(b) = self.block_for(top) else { break };
             let e = &mut self.blocks[b][page];
             if e.srv == NONE {
                 self.mapped[b] += 1;
+            } else {
+                replaced = true;
             }
             *e = Entry { srv, uav, offset: first_offset + ((i as u32) << PAGE_SHIFT), run: 0 };
             self.dirty.push(b * BLOCK_PAGES + page);
             done += 1;
         }
-        self.fix_runs(address, done);
+        self.fix_runs(address, done, replaced);
         done == pages
     }
 
@@ -215,14 +223,16 @@ impl Directory {
                 }
             }
         }
-        self.fix_runs(address, pages);
+        self.fix_runs(address, pages, true);
     }
 
     /// Brings [`Entry::run`] up to date after the `pages` pages from `address` changed: theirs, back to front, now, and
-    /// those of the pages before them whose run reached them or now does at the next [`Directory::settle`]. Pages
-    /// placed one after another each lengthen the run of every page before them, so walking those at each change
-    /// would cost the square of the pages. A run never leaves its block.
-    fn fix_runs(&mut self, address: u64, pages: u64) {
+    /// those of the pages before them whose run reached them or now does, now when `shortened` (a page that was mapped
+    /// changed, so a run before it may now reach too far), else at the next [`Directory::settle`]. Pages placed where
+    /// nothing was only lengthen the runs before them, and placed one after another they lengthen every one of those,
+    /// so walking them at each placement would cost the square of the pages. So a run is never longer than its pages,
+    /// only shorter until settled. A run never leaves its block.
+    fn fix_runs(&mut self, address: u64, pages: u64, shortened: bool) {
         let end = address + (pages << PAGE_SHIFT);
         let mut at = end;
         while at > address {
@@ -236,7 +246,11 @@ impl Directory {
                     self.fix_run(b, page);
                 }
                 if block_start <= address && first > 0 {
-                    self.unsettled.push(b * BLOCK_PAGES + first);
+                    if shortened {
+                        self.walk_down(b, first);
+                    } else {
+                        self.unsettled.push(b * BLOCK_PAGES + first);
+                    }
                 }
             }
             at = block_start.max(address);
@@ -251,11 +265,15 @@ impl Directory {
         starts.sort_unstable_by(|a, b| b.cmp(a));
         starts.dedup();
         for start in starts {
-            let (b, first) = (start / BLOCK_PAGES, start % BLOCK_PAGES);
-            for page in (0..first).rev() {
-                if !self.fix_run(b, page) {
-                    break;
-                }
+            self.walk_down(start / BLOCK_PAGES, start % BLOCK_PAGES);
+        }
+    }
+
+    /// Fixes the runs of the pages of block `b` below `first`, down to the first that doesn't change.
+    fn walk_down(&mut self, b: usize, first: usize) {
+        for page in (0..first).rev() {
+            if !self.fix_run(b, page) {
+                break;
             }
         }
     }
@@ -265,9 +283,7 @@ impl Directory {
         let blk = &mut self.blocks[b];
         let e = blk[page];
         let run = match blk.get(page + 1) {
-            Some(n) if e.srv != NONE && n.srv == e.srv && n.uav == e.uav && Some(n.offset) == e.offset.checked_add(1 << PAGE_SHIFT) => {
-                n.run + 1
-            }
+            Some(n) if continues(e, *n) => n.run + 1,
             _ => 0,
         };
         if run == e.run {
@@ -290,11 +306,27 @@ impl Directory {
     /// The views of the one run of pages holding all of `[address, address + bytes)` (`bytes` at least 1), and what
     /// to add to an address in it, in wrapping 32-bit arithmetic, for its byte in them: `(srv, uav, delta)`. `None`
     /// when a page of the range is unmapped or the range spans more than one run.
-    pub fn run_covering(&mut self, address: u64, bytes: u64) -> Option<(u32, u32, u32)> {
+    /// A run is never longer than its pages, so the walk follows each run to its end and checks only the page after
+    /// it: as many steps as runs not settled yet in the range, with no settling.
+    pub fn run_covering(&self, address: u64, bytes: u64) -> Option<(u32, u32, u32)> {
         let e = self.lookup(address);
-        let pages = (address + bytes.max(1) - 1) >> PAGE_SHIFT;
-        (e.srv != NONE && pages - (address >> PAGE_SHIFT) <= u64::from(e.run))
-            .then(|| (e.srv, e.uav, e.offset.wrapping_sub(address as u32 & !((1 << PAGE_SHIFT) - 1))))
+        if e.srv == NONE {
+            return None;
+        }
+        let last = (address + bytes.max(1) - 1) >> PAGE_SHIFT;
+        let (mut page, mut at) = (address >> PAGE_SHIFT, e);
+        while page + u64::from(at.run) < last {
+            let end = page + u64::from(at.run);
+            if (end + 1) >> (TOP_SHIFT - PAGE_SHIFT) != end >> (TOP_SHIFT - PAGE_SHIFT) {
+                return None;
+            }
+            let (end_entry, next) = (self.lookup(end << PAGE_SHIFT), self.lookup((end + 1) << PAGE_SHIFT));
+            if !continues(end_entry, next) {
+                return None;
+            }
+            (page, at) = (end + 1, next);
+        }
+        Some((e.srv, e.uav, e.offset.wrapping_sub(address as u32 & !((1 << PAGE_SHIFT) - 1))))
     }
 
     /// The entry at `slot` of the flat array of blocks.
@@ -303,8 +335,7 @@ impl Directory {
     }
 
     /// The page's entry, as a shader would find it.
-    pub fn lookup(&mut self, address: u64) -> Entry {
-        self.settle();
+    pub fn lookup(&self, address: u64) -> Entry {
         let (top, page) = split(address);
         match self.top.get(top) {
             Some(&b) if b != NONE => self.blocks[b as usize][page],
@@ -730,7 +761,10 @@ mod tests {
     fn a_pages_run_counts_the_pages_after_it_that_continue_it_and_is_cut_when_they_go() {
         const P: u64 = 1 << PAGE_SHIFT;
         let mut d = Directory::new(4);
-        let run = |d: &mut Directory, page: u64| d.lookup(page * P).run;
+        let run = |d: &mut Directory, page: u64| {
+            d.settle();
+            d.lookup(page * P).run
+        };
         assert!(d.map(0, 4 * P, 1, 2, 0));
         assert_eq!((0..5).map(|p| run(&mut d, p)).collect::<Vec<_>>(), [3, 2, 1, 0, 0]);
         let dirty = d.take_dirty();
@@ -800,6 +834,29 @@ mod tests {
         assert_eq!(d.lookup(base).run as u64, PAGES / 2 - 1, "unmapping from the top cuts the run once settled");
     }
 
+    /// A run read between placements follows the runs not settled yet instead of settling them, and a page mapped again
+    /// with other views cuts the runs before it at once: a run is never longer than its pages.
+    #[test]
+    fn runs_read_between_placements_settle_nothing_and_never_reach_too_far() {
+        const P: u64 = 1 << PAGE_SHIFT;
+        const PAGES: u64 = 64;
+        let mut d = Directory::new(2);
+        let base = 0x3_0000_0000;
+        for i in 0..PAGES {
+            assert!(d.map(base + i * P, P, 5, 6, (i * P) as u32));
+            assert_eq!(d.run_covering(base, (i + 1) * P).map(|(srv, ..)| srv), Some(5), "the whole placed range is one run");
+            assert_eq!(d.run_covering(base, (i + 2) * P), None, "and not past it");
+        }
+        assert_eq!(d.dirty.len() as u64, PAGES, "reading settled nothing");
+        assert!(d.map(base + 10 * P, P, 7, 8, 0));
+        assert!(d.lookup(base + 9 * P).run == 0 && d.lookup(base).run <= 9, "no run before a page mapped again reaches it");
+        assert_eq!(d.run_covering(base, 10 * P).map(|(srv, ..)| srv), Some(5));
+        assert_eq!(d.run_covering(base, 11 * P), None);
+        d.settle();
+        assert_eq!(d.lookup(base).run, 9);
+        assert_eq!(d.run_covering(base + 11 * P, (PAGES - 11) * P).map(|(srv, ..)| srv), Some(5));
+    }
+
     #[test]
     fn packed_ranges_share_pages_and_keep_their_offsets_across_4_gib() {
         let a = 0x1_ffff_fff0;
@@ -809,7 +866,7 @@ mod tests {
         assert_eq!(p.pieces(a, 0x80), vec![(0x1_fff0, 0, 0x10), (0x2_0000, 0x10, 0x70)]);
         assert_eq!(p.pieces(a + 0x80, 0x80), vec![(0x2_0070, 0, 0x80)], "the adjacent range on the same host page");
         assert!(p.pieces(0x5_0000, 4).is_empty());
-        let mut d = p.directory(3, 4);
+        let d = p.directory(3, 4);
         assert_eq!(d.blocks.len(), 3, "a block per 4 GiB region touched");
         assert_eq!(d.lookup(a), Entry { srv: 3, uav: 4, offset: 0x1_0000, run: 0 });
         assert_eq!(d.lookup(a + 0x10).offset, 0x2_0000);
