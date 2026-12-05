@@ -7,11 +7,13 @@
 //! LDS goes along with its registers. No cut has a float-mode write before it in its block, and none leaves a
 //! descriptor's SGPR offset (which the translator keeps outside the registers) in an earlier part than its image.
 //!
-//! The scratch buffer starts with four dwords the host writes: the dispatch's groups along x and y, how many groups
-//! it has room for (`cap`), and the first group it holds (`first`). A part runs groups `first` up to `first + cap`
-//! (groups flattened x first) and every other group ends at once. After the header comes each held group's LDS, `cap`
-//! times, then the registers the parts hand on, slot-major: register `k` of held host thread `t` (held group times
-//! host threads plus the flat index) at dword `k * cap * host threads + t` of that area.
+//! The host gives each part a header in the root CBV `b2, space 0` ([`HEADER_REGISTER`]): the dispatch's groups along x
+//! and y, how many groups the scratch has room for (`cap`), the first group it holds (`first`), then for an indirect
+//! dispatch the title address of its arguments, whose groups along x and y are read from there instead (a program
+//! that reads title memory only: [`Split::indirect`]). A part runs groups `first` up to `first + cap` (groups flattened
+//! x first) and every other group ends at once. The scratch holds each held group's LDS, `cap` times, then the
+//! registers the parts hand on, slot-major: register `k` of held host thread `t` (held group times host threads plus
+//! the flat index) at dword `k * cap * host threads + t` of that area.
 //!
 //! Parts are translated last to first: a part's prologue keeps none of the registers it sets, and each register the
 //! part reads before writing is loaded at the prologue's end the first time it's read; the part before stores exactly
@@ -26,8 +28,10 @@ use crate::isa::{Fields, Format, Op, Operand};
 /// The scratch UAV's register space.
 pub const SPLIT_SPACE: u32 = 101;
 
-/// Bytes before the first group's LDS: the host's four dwords.
-pub const HEADER_BYTES: u32 = 16;
+/// The header's root CBV, `b<HEADER_REGISTER>, space 0`, and its bytes: groups x and y, `cap`, `first`, then the
+/// indirect arguments' title address, low and high dwords (0 for a direct dispatch), and two dwords of padding.
+pub const HEADER_REGISTER: u32 = 2;
+pub const HEADER_BYTES: u32 = 32;
 
 /// Instruction `index` of block `block`, the first of a part after the first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -47,6 +51,8 @@ pub struct Split {
     pub lds_bytes: u32,
     /// Host threads per group.
     pub host_threads: u32,
+    /// Whether its parts can read an indirect dispatch's groups from title memory.
+    pub indirect: bool,
 }
 
 impl Split {
@@ -55,9 +61,9 @@ impl Split {
         u64::from(self.lds_bytes) + u64::from(self.host_threads) * u64::from(self.registers) * 4
     }
 
-    /// Scratch bytes for `cap` groups held, header included.
+    /// Scratch bytes for `cap` groups held.
     pub fn scratch_bytes(&self, cap: u64) -> u64 {
-        u64::from(HEADER_BYTES) + cap * self.group_bytes()
+        cap * self.group_bytes()
     }
 }
 
@@ -169,7 +175,8 @@ fn split(
         registers = registers.max(saves.len() as u32);
     }
     parts.reverse();
-    Ok(Split { parts, cuts, registers, lds_bytes, host_threads })
+    let indirect = super::memory::uses_memory(&program);
+    Ok(Split { parts, cuts, registers, lds_bytes, host_threads, indirect })
 }
 
 /// A rough cost of an instruction's lowering, for balancing parts.
@@ -300,9 +307,24 @@ impl Ctx<'_, '_> {
     pub(super) fn part_prologue(&mut self, host_threads: u32) {
         let Some((restoring, lds_bytes)) = self.part.as_ref().map(|p| (p.start.is_some(), p.lds_bytes)) else { return };
         let scratch = self.split_handle();
-        let zero = self.i32(0);
-        let header = self.raw_load(scratch, zero, None, 0xF);
-        let [x, y, cap, first] = [0, 1, 2, 3].map(|i| self.b.extract_value(header, i));
+        let header = self.cbuffer_handle(HEADER_REGISTER, HEADER_BYTES);
+        let ret = self.b.module.ty(Type::Struct(Some("dx.types.CBufRet.i32".into()), vec![self.t.i32; 4]));
+        let rows = [0, 1].map(|r| {
+            let r = self.i32(r);
+            self.op_call("dx.op.cbufferLoadLegacy.i32", 59, ret, &[self.t.handle, self.t.i32], super::RO, &[header, r])
+        });
+        let [mut x, mut y, cap, first] = [0, 1, 2, 3].map(|i| self.b.extract_value(rows[0], i));
+        if self.memory.is_some() {
+            let (lo, hi) = (self.b.extract_value(rows[1], 0), self.b.extract_value(rows[1], 1));
+            let address = self.join(lo, hi);
+            let yes = self.b.module.i1(true);
+            let groups = self.read_dwords(address, 2, false, |_, _| yes);
+            let any = self.b.bin(BinOp::Or, lo, hi);
+            let zero = self.i32(0);
+            let indirect = self.b.cmp(Pred::INe, any, zero);
+            x = self.b.select(indirect, groups[0], x);
+            y = self.b.select(indirect, groups[1], y);
+        }
         let id = |cx: &mut Self, axis| {
             let axis = cx.i32(axis);
             cx.op_call("dx.op.groupId.i32", 94, cx.t.i32, &[cx.t.i32], RN, &[axis])
@@ -324,11 +346,9 @@ impl Ctx<'_, '_> {
         let t = self.b.bin(BinOp::Mul, g, k);
         let thread = self.b.bin(BinOp::Add, t, flat);
         let threads = self.b.bin(BinOp::Mul, cap, k);
-        let (header_bytes, per) = (self.i32(HEADER_BYTES.into()), self.i32(lds_bytes.into()));
+        let per = self.i32(lds_bytes.into());
         let lds = self.b.bin(BinOp::Mul, g, per);
-        let lds = self.b.bin(BinOp::Add, lds, header_bytes);
         let registers = self.b.bin(BinOp::Mul, cap, per);
-        let registers = self.b.bin(BinOp::Add, registers, header_bytes);
         if let Some(p) = self.part.as_mut() {
             p.at = Some(At { scratch, thread, threads, lds, registers });
         }

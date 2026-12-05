@@ -250,7 +250,7 @@ impl Warp {
 
     /// [`Warp::run_bound`] for a program in parts (`xsemu_shader::translate::split`): `parts` in order, each a dispatch
     /// of `groups` on the same list with a UAV barrier between, and the scratch at `u0, space 101` holding every group,
-    /// `group_bytes` each, after its header.
+    /// `group_bytes` each, and its header at `b2`.
     #[allow(clippy::too_many_arguments)]
     pub fn run_split(
         &self,
@@ -392,6 +392,7 @@ impl Warp {
         ];
         if split.is_some() {
             params.push(root_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 0, xsemu_shader::translate::split::SPLIT_SPACE));
+            params.push(root_descriptor(D3D12_ROOT_PARAMETER_TYPE_CBV, xsemu_shader::translate::split::HEADER_REGISTER, 0));
         }
         let root = root_signature(
             device,
@@ -528,9 +529,9 @@ impl Warp {
         let held = u64::from(groups[0]) * u64::from(groups[1]) * u64::from(groups[2]);
         let scratch = match &split {
             Some(s) => {
-                let header = [groups[0], groups[1], held as u32, 0];
-                let bytes = u64::from(xsemu_shader::translate::split::HEADER_BYTES) + held * s.group_bytes;
-                Some((uav_buffer(device, bytes, D3D12_RESOURCE_STATE_COPY_DEST)?, upload(device, as_bytes(&header), 16)?))
+                let header = [groups[0], groups[1], held as u32, 0, 0, 0, 0, 0];
+                let bytes = (held * s.group_bytes).max(4);
+                Some((uav_buffer(device, bytes, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)?, upload(device, as_bytes(&header), 256)?))
             }
             None => None,
         };
@@ -653,13 +654,8 @@ impl Warp {
                     list.SetComputeRootConstantBufferView(1, bindings.GetGPUVirtualAddress());
                     list.SetComputeRootUnorderedAccessView(2, out.GetGPUVirtualAddress());
                     if let Some((scratch, header)) = &scratch {
-                        list.CopyBufferRegion(scratch, 0, header, 0, 16);
-                        list.ResourceBarrier(&[d3d::transition(
-                            scratch,
-                            D3D12_RESOURCE_STATE_COPY_DEST,
-                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                        )]);
                         list.SetComputeRootUnorderedAccessView(3, scratch.GetGPUVirtualAddress());
+                        list.SetComputeRootConstantBufferView(4, header.GetGPUVirtualAddress());
                     }
                     list.Dispatch(groups[0], groups[1], groups[2]);
                     let all = D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() };
