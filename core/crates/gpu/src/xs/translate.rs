@@ -108,6 +108,12 @@ fn mapping_for(dst_sel: DstSel, source: DstSel) -> u32 {
     0x1000 | (0..4).fold(0, |m, i| m | component(dst_sel[i]) << (3 * i))
 }
 
+/// Whether the 32-byte console slot `words` holds a T#: the only slots shaders read host views of, through the
+/// resource remap. A V# is read from title memory through the directory by address.
+pub fn holds_image(words: &[u32; 8]) -> bool {
+    TextureDescriptor::plausible(words).is_some()
+}
+
 /// The mirror of the 32-byte console slot `words`; `find(address, buffer)` gives the live buffer
 /// holding an address, or the texture starting at it.
 pub fn slot(words: &[u32; 8], find: impl Fn(u64, bool) -> Option<Target>) -> Twins {
