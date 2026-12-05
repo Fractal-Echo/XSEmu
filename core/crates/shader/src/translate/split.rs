@@ -8,14 +8,14 @@
 //! it hands on (1 to go on), so the next part ends a done wave at once. With LDS, the group's LDS goes along: a part
 //! ends with a group barrier, where every wave still running has reached the cut (a wave that ended counts as there,
 //! as the whole translation assumes for the console's own barriers), and each wave copies all of it, lane by lane, so
-//! it doesn't matter which waves are done; the next part copies it back before a group barrier. No cut has a float-mode write before it in its block. A scalar
-//! load's SGPR offset, which the translator keeps outside the registers for the image places it names, is handed on
-//! like a register when an image after the cut needs it.
+//! it doesn't matter which waves are done; the next part copies it back before a group barrier. No cut has a
+//! float-mode write before it in its block. A scalar load's SGPR offset, which the translator keeps outside the
+//! registers for the image places it names, is handed on like a register when an image after the cut needs it.
 //!
 //! The host gives each part a header in the root CBV `b2, space 0` ([`HEADER_REGISTER`]): the dispatch's groups along x
-//! and y, how many groups the scratch has room for (`cap`), the first group it holds (`first`), then for an indirect
-//! dispatch the title address of its arguments, whose groups along x and y are read from there instead (a program
-//! that reads title memory only: [`Split::indirect`]). A part runs groups `first` up to `first + cap` (groups flattened
+//! and y, how many groups the scratch has room for (`cap`), the first group it holds (`first`), then 1 for an indirect
+//! dispatch, whose groups along x and y are read instead from its arguments, which the host binds as the root SRV
+//! `t0, space 101` ([`SPLIT_SPACE`]). A part runs groups `first` up to `first + cap` (groups flattened
 //! x first) and every other group ends at once. The scratch holds each held group's LDS, `cap` times, then the
 //! registers the parts hand on, slot-major, after the go-on dword: register `k` of held host thread `t` (held group
 //! times host threads plus the flat index) at dword `(k + 1) * cap * host threads + t` of that area.
@@ -30,11 +30,11 @@ use crate::dxil::{BinOp, CastOp, Class, Const, Module, Pred, Type};
 use crate::ir::Program;
 use crate::isa::{Fields, Format, Op, Operand};
 
-/// The scratch UAV's register space.
+/// The register space of the scratch UAV (`u0`) and of an indirect dispatch's arguments (`t0`).
 pub const SPLIT_SPACE: u32 = 101;
 
-/// The header's root CBV, `b<HEADER_REGISTER>, space 0`, and its bytes: groups x and y, `cap`, `first`, then the
-/// indirect arguments' title address, low and high dwords (0 for a direct dispatch), and two dwords of padding.
+/// The header's root CBV, `b<HEADER_REGISTER>, space 0`, and its bytes: groups x and y, `cap`, `first`, then 1 for an
+/// indirect dispatch (0 for a direct one), and three dwords of padding.
 pub const HEADER_REGISTER: u32 = 2;
 pub const HEADER_BYTES: u32 = 32;
 
@@ -56,8 +56,6 @@ pub struct Split {
     pub lds_bytes: u32,
     /// Host threads per group.
     pub host_threads: u32,
-    /// Whether its parts can read an indirect dispatch's groups from title memory.
-    pub indirect: bool,
 }
 
 impl Split {
@@ -173,8 +171,7 @@ fn split(
         registers = registers.max(saves.len() as u32 + 1);
     }
     parts.reverse();
-    let indirect = super::memory::uses_memory(&program);
-    Ok(Split { parts, cuts, registers, lds_bytes, host_threads, indirect })
+    Ok(Split { parts, cuts, registers, lds_bytes, host_threads })
 }
 
 /// A rough cost of an instruction's lowering, for balancing parts.
@@ -342,7 +339,7 @@ impl Ctx<'_, '_> {
     /// group the scratch doesn't hold ends here.
     pub(super) fn part_prologue(&mut self, host_threads: u32) {
         let Some((restoring, lds_bytes)) = self.part.as_ref().map(|p| (p.start.is_some(), p.lds_bytes)) else { return };
-        let scratch = self.split_handle();
+        let scratch = self.split_view(Class::Uav);
         let header = self.cbuffer_handle(HEADER_REGISTER, HEADER_BYTES);
         let ret = self.b.module.ty(Type::Struct(Some("dx.types.CBufRet.i32".into()), vec![self.t.i32; 4]));
         let rows = [0, 1].map(|r| {
@@ -350,16 +347,17 @@ impl Ctx<'_, '_> {
             self.op_call("dx.op.cbufferLoadLegacy.i32", 59, ret, &[self.t.handle, self.t.i32], super::RO, &[header, r])
         });
         let [mut x, mut y, cap, first] = [0, 1, 2, 3].map(|i| self.b.extract_value(rows[0], i));
-        if self.memory.is_some() {
-            let (lo, hi) = (self.b.extract_value(rows[1], 0), self.b.extract_value(rows[1], 1));
-            let address = self.join(lo, hi);
-            let yes = self.b.module.i1(true);
-            let groups = self.read_dwords(address, 2, false, |_, _| yes);
-            let any = self.b.bin(BinOp::Or, lo, hi);
+        {
+            let arguments = self.split_view(Class::Srv);
+            let at = self.i32(0);
+            let groups = self.raw_load(arguments, at, None, 3);
+            let flag = self.b.extract_value(rows[1], 0);
             let zero = self.i32(0);
-            let indirect = self.b.cmp(Pred::INe, any, zero);
-            x = self.b.select(indirect, groups[0], x);
-            y = self.b.select(indirect, groups[1], y);
+            let indirect = self.b.cmp(Pred::INe, flag, zero);
+            let gx = self.b.extract_value(groups, 0);
+            x = self.b.select(indirect, gx, x);
+            let gy = self.b.extract_value(groups, 1);
+            y = self.b.select(indirect, gy, y);
         }
         let id = |cx: &mut Self, axis| {
             let axis = cx.i32(axis);
@@ -536,16 +534,17 @@ impl Ctx<'_, '_> {
         }
     }
 
-    /// `u0, space 101`, the scratch.
-    fn split_handle(&mut self) -> Value {
+    /// The scratch UAV (`u0`) or an indirect dispatch's arguments (`t0`), raw buffers in [`SPLIT_SPACE`].
+    fn split_view(&mut self, class: Class) -> Value {
         let m = &mut *self.b.module;
         let bind_ty = m.ty(Type::Struct(Some("dx.types.ResBind".into()), vec![self.t.i32, self.t.i32, self.t.i32, self.t.i8]));
         let props_ty = m.ty(Type::Struct(Some("dx.types.ResourceProperties".into()), vec![self.t.i32, self.t.i32]));
         let int = |m: &mut Module, ty, v| m.constant(Const::Int(ty, v));
         let space = int(m, self.t.i32, SPLIT_SPACE.into());
-        let bind = vec![int(m, self.t.i32, 0), int(m, self.t.i32, 0), space, int(m, self.t.i8, Class::Uav as i64)];
+        let bind = vec![int(m, self.t.i32, 0), int(m, self.t.i32, 0), space, int(m, self.t.i8, class as i64)];
         let bind = Value::Const(m.constant(Const::Aggregate(bind_ty, bind)));
-        let props = vec![int(m, self.t.i32, i64::from(crate::dxil::entry::shape::RAW_BUFFER) | 1 << 12), int(m, self.t.i32, 0)];
+        let uav = if class == Class::Uav { 1 << 12 } else { 0 };
+        let props = vec![int(m, self.t.i32, i64::from(crate::dxil::entry::shape::RAW_BUFFER) | uav), int(m, self.t.i32, 0)];
         let props = Value::Const(m.constant(Const::Aggregate(props_ty, props)));
         let (index, no) = (self.i32(0), self.b.module.i1(false));
         let h =

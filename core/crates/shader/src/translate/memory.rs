@@ -550,13 +550,7 @@ impl Ctx<'_, '_> {
     /// views are read four dwords to a load from the access's place, past the page's end where it runs over; the last
     /// page's a dword to a load, each at its own place, since the access starts before the page and so, in its views,
     /// before their start.
-    pub(super) fn read_dwords(
-        &mut self,
-        address: Value,
-        n: u32,
-        non_uniform: bool,
-        mut read: impl FnMut(&mut Self, u32) -> Value,
-    ) -> Vec<Value> {
+    fn read_dwords(&mut self, address: Value, n: u32, non_uniform: bool, mut read: impl FnMut(&mut Self, u32) -> Value) -> Vec<Value> {
         let m = self.i64(!3);
         let address = self.b.bin(BinOp::And, address, m);
         let first = self.page(address);

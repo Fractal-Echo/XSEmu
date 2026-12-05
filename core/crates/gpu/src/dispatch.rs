@@ -393,6 +393,7 @@ impl Warp {
         if split.is_some() {
             params.push(root_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 0, xsemu_shader::translate::split::SPLIT_SPACE));
             params.push(root_descriptor(D3D12_ROOT_PARAMETER_TYPE_CBV, xsemu_shader::translate::split::HEADER_REGISTER, 0));
+            params.push(root_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, 0, xsemu_shader::translate::split::SPLIT_SPACE));
         }
         let root = root_signature(
             device,
@@ -656,6 +657,7 @@ impl Warp {
                     if let Some((scratch, header)) = &scratch {
                         list.SetComputeRootUnorderedAccessView(3, scratch.GetGPUVirtualAddress());
                         list.SetComputeRootConstantBufferView(4, header.GetGPUVirtualAddress());
+                        list.SetComputeRootShaderResourceView(5, header.GetGPUVirtualAddress());
                     }
                     list.Dispatch(groups[0], groups[1], groups[2]);
                     let all = D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() };
