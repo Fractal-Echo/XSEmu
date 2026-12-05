@@ -517,14 +517,13 @@ impl Pages {
             }
         }
         taken.sort_unstable();
-        let clock = (range == (0..u64::MAX)).then(|| {
-            self.takes += 1;
-            self.takes
-        });
+        let all = range == (0..u64::MAX);
+        self.takes += u64::from(all);
+        let round = self.takes + u64::from(!all);
         for &at in &taken {
             self.written.remove(&at);
-            if let (Some(now), Some(last)) = (clock, self.hot.get_mut(&at)) {
-                *last = now;
+            if let Some(last) = self.hot.get_mut(&at) {
+                *last = round;
             }
             let state = self.pages[&at].state;
             match state {
@@ -534,28 +533,29 @@ impl Pages {
                     Some(now) => self.set(at, State::Compared(now)),
                     None => self.arm_page(os, at),
                 },
-                State::Written if clock.is_some_and(|now| self.heats(at, now)) && self.keep_open(os, at) => {}
+                State::Written if self.heats(at, round) && self.keep_open(os, at) => {}
                 _ => self.arm_page(os, at),
             }
             self.guard(os, at);
         }
-        if let Some(now) = clock {
-            self.cool(os, now);
+        if all {
+            self.cool(os, round);
         }
         self.publish();
         taken
     }
 
-    /// Whether the page at `at`, written by the take of every range at `now`, has been by [`HOT`] such takes in a row.
-    /// One with another address (an alias) stays armed: a write at one address only reaches the other's record
-    /// through a fault.
-    fn heats(&mut self, at: u64, now: u64) -> bool {
+    /// Whether the page at `at`, taken written in `round` (the takes up to and including the `round`th take of every
+    /// range), has been taken written in each of the [`HOT`] rounds up to it. One with another address (an alias)
+    /// stays armed: a write at one address only reaches the other's record through a fault.
+    fn heats(&mut self, at: u64, round: u64) -> bool {
         let streak = match self.streaks.get(&at) {
-            Some(&(last, n)) if last + 1 == now => n + 1,
+            Some(&(last, _)) if last == round => return false,
+            Some(&(last, n)) if last + 1 == round => n + 1,
             _ => 1,
         };
         if streak < HOT {
-            self.streaks.insert(at, (now, streak));
+            self.streaks.insert(at, (round, streak));
             return false;
         }
         self.streaks.remove(&at);
@@ -583,7 +583,7 @@ impl Pages {
         if !now.is_multiple_of(COOL) {
             return;
         }
-        let cold: Vec<u64> = self.hot.iter().filter(|&(_, &last)| now - last >= COOL).map(|(&a, _)| a).collect();
+        let cold: Vec<u64> = self.hot.iter().filter(|&(_, &last)| now.saturating_sub(last) >= COOL).map(|(&a, _)| a).collect();
         for at in cold {
             self.hot.remove(&at);
             let was = self.pages[&at].state;
@@ -1346,9 +1346,10 @@ mod tests {
         }
     }
 
-    /// Takes of one range don't count toward a page's streak, and neither do takes that skip it.
+    /// A page is hot by the rounds between takes of every range it is written in, whichever take finds it: rounds
+    /// without one of those takes, and rounds that skip it, don't count.
     #[test]
-    fn only_takes_of_every_range_in_a_row_make_a_page_hot() {
+    fn a_page_is_hot_by_rounds_in_a_row_it_is_written_in() {
         let os = Open::new(&[0x1000], true);
         let mut p = Pages::default();
         p.arm(&os, 0x1000, 0x1000);
@@ -1356,13 +1357,24 @@ mod tests {
             os.write(&mut p, 0x1000, word);
             assert_eq!(p.take_written(&os, 0x1000, 0x1000), [0x1000]);
         }
-        assert_eq!(os.protection(0x1000), Some(RO), "ranged takes");
+        assert_eq!(os.protection(0x1000), Some(RO), "takes of one range alone are one round");
         for word in 0..2 * HOT as u64 {
             os.write(&mut p, 0x1000, word);
             assert_eq!(p.take_all_written(&os), [0x1000]);
             assert_eq!(p.take_all_written(&os), Vec::<u64>::new());
         }
-        assert_eq!(os.protection(0x1000), Some(RO), "every other take");
+        assert_eq!(os.protection(0x1000), Some(RO), "every other round");
+        for word in 0..HOT as u64 {
+            os.write(&mut p, 0x1000, word);
+            assert_eq!(p.take_written(&os, 0x1000, 0x1000), [0x1000], "a heap's own take");
+            os.write(&mut p, 0x1000, word + 100);
+            assert_eq!(p.take_written(&os, 0x1000, 0x1000), [0x1000], "twice in one round");
+            assert_eq!(p.take_all_written(&os), Vec::<u64>::new());
+        }
+        assert_eq!(os.protection(0x1000), Some(RW), "written in every round by takes of one range");
+        os.write(&mut p, 0x1000, 7);
+        assert_eq!(p.take_written(&os, 0x1000, 0x1000), [0x1000], "taken while open");
+        assert_eq!(p.take_all_written(&os), Vec::<u64>::new(), "once");
     }
 
     #[test]
