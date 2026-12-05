@@ -951,9 +951,23 @@ fn ws_watch() {
         std::thread::sleep(std::time::Duration::from_millis(20));
         let mut cb = (buf.len() * size_of::<PSAPI_WS_WATCH_INFORMATION_EX>()) as u32;
         // SAFETY: `buf` holds `cb` bytes.
-        let ok = unsafe { K32GetWsChangesEx(GetCurrentProcess(), buf.as_mut_ptr(), &mut cb) }.as_bool();
+        let mut ok = unsafe { K32GetWsChangesEx(GetCurrentProcess(), buf.as_mut_ptr(), &mut cb) }.as_bool();
         if !ok {
-            full += 1;
+            // SAFETY: this thread's last error.
+            let e = unsafe { windows::Win32::Foundation::GetLastError() }.0;
+            if e == 122 && (cb as usize) < (64 << 20) {
+                buf.resize(cb as usize / size_of::<PSAPI_WS_WATCH_INFORMATION_EX>() * 2 + 1024, PSAPI_WS_WATCH_INFORMATION_EX::default());
+                let mut cb2 = (buf.len() * size_of::<PSAPI_WS_WATCH_INFORMATION_EX>()) as u32;
+                // SAFETY: `buf` holds `cb2` bytes.
+                ok = unsafe { K32GetWsChangesEx(GetCurrentProcess(), buf.as_mut_ptr(), &mut cb2) }.as_bool();
+            }
+            if !ok {
+                full += 1;
+                if full < 3 {
+                    // SAFETY: as above.
+                    eprintln!("xsemu-core: ws diag: drain failed: error {e}, {cb} bytes asked for, buffer {} entries", buf.len());
+                }
+            }
         }
         for r in buf.iter().take_while(|r| !r.BasicInfo.FaultingPc.is_null()) {
             seen += 1;
