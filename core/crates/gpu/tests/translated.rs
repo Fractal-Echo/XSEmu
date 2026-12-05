@@ -37,7 +37,8 @@ fn run(warp: &Warp, translated: &Translated, case: &Case) -> Result<Drawn, Strin
     bound.tables[0] = 0;
     let vertex_buffers = case.vertex_buffers();
     let bound = if images.is_empty() { Bound::default() } else { bound };
-    let bound = Bound { vertex_buffers: &vertex_buffers, ..bound };
+    let known_runs = case.known_runs();
+    let bound = Bound { vertex_buffers: &vertex_buffers, known_runs: &known_runs, ..bound };
     match case.stage() {
         HwStage::Ps => {
             let attributes = case.pixel.as_ref().map(|p| p.attributes.clone()).unwrap_or_default();
@@ -53,10 +54,7 @@ fn run(warp: &Warp, translated: &Translated, case: &Case) -> Result<Drawn, Strin
             let size = [PIXEL_DUMP_WIDTH, 1];
             warp.draw_bound(&vertex, geometry.as_deref(), container, &case.b0(), &memory, bound, case.out_bytes(), size, targets)
         }
-        _ if !case.images.is_empty() => warp
-            .run_bound(container, &case.b0(), &memory, bound, case.out_bytes(), [case.groups, 1, 1])
-            .map(|(dump, ranges)| Drawn { dump, ranges, targets: Vec::new() }),
-        _ => warp.run_with(container, &case.b0(), &memory, case.out_bytes(), [case.groups, 1, 1]).map(|(dump, ranges)| Drawn {
+        _ => warp.run_bound(container, &case.b0(), &memory, bound, case.out_bytes(), [case.groups, 1, 1]).map(|(dump, ranges)| Drawn {
             dump,
             ranges,
             targets: Vec::new(),

@@ -303,7 +303,7 @@ fn remap_shader() -> Vec<u8> {
     };
     let cb_props = props(&mut m, [shape::CBUFFER.into(), 32]);
     let raw_uav = props(&mut m, [0x1000 | i64::from(shape::RAW_BUFFER), 0]);
-    let remap_props = props(&mut m, [shape::STRUCTURED_BUFFER.into(), 4]);
+    let remap_props = props(&mut m, [shape::STRUCTURED_BUFFER.into(), 8]);
     let b0 = bound(&mut m, Class::Cbv, 0, 0);
     let b1 = bound(&mut m, Class::Cbv, 1, 0);
     let u0 = bound(&mut m, Class::Uav, 0, 100);
@@ -325,6 +325,11 @@ fn remap_shader() -> Vec<u8> {
         let r = b.call(load, args);
         b.extract_value(r, 0)
     };
+    let load_y = |b: &mut xsemu_shader::dxil::Builder<'_>, h: Value, index: Value, offset: Value| {
+        let args = vec![b.module.i32(139), h, index, offset, b.module.i8(3), b.module.i32(4)];
+        let r = b.call(load, args);
+        b.extract_value(r, 1)
+    };
     let cb0 = binding(&mut b, b0, 0, cb_props);
     let cb1 = binding(&mut b, b1, 1, cb_props);
     let dump = binding(&mut b, u0, 0, raw_uav);
@@ -333,9 +338,6 @@ fn remap_shader() -> Vec<u8> {
     let args = vec![b.module.i32(59), cb0, b.module.i32(0)];
     let user = b.call(cbuffer, args);
     let s = b.extract_value(user, 0);
-    let args = vec![b.module.i32(59), cb1, b.module.i32(0)];
-    let row0 = b.call(cbuffer, args);
-    let uav_offset = b.extract_value(row0, 3);
     let args = vec![b.module.i32(59), cb1, b.module.i32(1)];
     let row1 = b.call(cbuffer, args);
     let (remap_index, table) = (b.extract_value(row1, 0), b.extract_value(row1, 1));
@@ -352,10 +354,10 @@ fn remap_shader() -> Vec<u8> {
     let four = b.module.i32(4);
     let at = b.bin(BinOp::Mul, tid, four);
     let undef = b.module.undef(i32_ty);
-    let w_l = b.bin(BinOp::Add, r_l, uav_offset);
+    let w_l = load_y(&mut b, remap, per_lane, zero);
     let lane_view = heap(&mut b, w_l, true, raw_uav);
     let v = load_x(&mut b, lane_view, at, undef);
-    let w_u = b.bin(BinOp::Add, r_u, uav_offset);
+    let w_u = load_y(&mut b, remap, uniform, zero);
     let wave_view = heap(&mut b, w_u, false, raw_uav);
     let k = b.module.i32(256);
     let to = b.bin(BinOp::Add, at, k);
@@ -400,7 +402,7 @@ fn a_console_heap_larger_than_the_host_heap_is_reached_through_the_remap() {
     tables[0] = table;
     let bytes: Vec<u8> = (0..2 * THREADS).flat_map(|t| (0xC0DE_0000 | t).to_le_bytes()).collect();
     let memory = [TitleMemory { address: 0x5_0000_0000, bytes: &bytes }];
-    let bound = Bound { tables, remap: &remap, images: &[], samplers: &[], vertex_buffers: &[] };
+    let bound = Bound { tables, remap: &remap, images: &[], samplers: &[], vertex_buffers: &[], known_runs: &[] };
     let (dump, after) = warp.run_bound(&remap_shader(), &[s], &memory, bound, THREADS as usize * 12, [1, 1, 1]).unwrap();
     for t in 0..THREADS {
         let even = t % 2 == 0;

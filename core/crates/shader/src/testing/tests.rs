@@ -980,9 +980,18 @@ fn buffers_read_from_a_table_translate_for_the_words_a_bind_read() {
     let native = case.native();
     let known = case.known(&native);
     assert_eq!(known.buffer_word3.len(), 5, "{known:?}");
+    assert_eq!(known.buffer_runs.iter().map(|(_, k)| *k).collect::<Vec<_>>(), [0, 1, 2], "the raw V#s: {known:?}");
     let generic = crate::translate::translate_dumping(&native, &case.dump).unwrap();
+    let words = Known { buffer_runs: Vec::new(), ..known.clone() };
+    let words = crate::translate::translate_dumping_known(&native, &case.dump, &words).unwrap();
     let specialized = case.translate().unwrap();
-    eprintln!("{} bytes of DXIL specialized, {} generic", specialized.container.len(), generic.container.len());
+    eprintln!(
+        "{} bytes of DXIL specialized with known runs, {} with words alone, {} generic",
+        specialized.container.len(),
+        words.container.len(),
+        generic.container.len()
+    );
+    assert!(specialized.container.len() < words.container.len(), "known runs read no directory");
     assert!(
         specialized.container.len() * 10 < generic.container.len() * 9,
         "{} bytes specialized, {} generic",
