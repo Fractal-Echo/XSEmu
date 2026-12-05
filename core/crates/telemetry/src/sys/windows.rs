@@ -599,9 +599,9 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
             let _ = probe.sample();
         }
-        assert!(probe.host.tids.contains(&(current_tid() as u32)), "the snapshot lists this thread");
-        assert!(probe.host.outside > 0, "and private memory outside the Core's ranges");
         let named = crate::thread::registered();
-        assert!(named.iter().any(|n| n.name == "telemetry/host"), "a registered telemetry thread");
+        let host = named.iter().find(|n| n.name == "telemetry/host").expect("a registered telemetry thread");
+        assert!(probe.host.tids.contains(&(host.tid as u32)), "the snapshot lists the thread that took it");
+        assert!(probe.host.outside > 0, "and private memory outside the Core's ranges");
     }
 }
