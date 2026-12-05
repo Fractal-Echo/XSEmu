@@ -353,8 +353,9 @@ enum Reached {
     Several,
 }
 
-/// [`def`]'s search: `open` the copies being followed, `steps` the copies it may still look through.
-fn origin(sources: &Sources, block: BlockId, index: usize, reg: u8, open: &mut Vec<(BlockId, usize)>, steps: &mut u32) -> Reached {
+/// [`def`]'s search: `open` the copies being followed, each by the register it writes (an `s_mov_b64` writes two, from
+/// different sources), `steps` the copies it may still look through.
+fn origin(sources: &Sources, block: BlockId, index: usize, reg: u8, open: &mut Vec<Def>, steps: &mut u32) -> Reached {
     let definitions = match sources.source(block, index, Reg::S(reg)) {
         Source::Many => match sources.definitions(block, index, Reg::S(reg)) {
             Some(d) => d,
@@ -366,11 +367,11 @@ fn origin(sources: &Sources, block: BlockId, index: usize, reg: u8, open: &mut V
     for d in definitions {
         let one = match d {
             Source::At(b, i) => match copied(&sources.program.blocks[b as usize].insts[i], reg) {
-                Some(_) if open.contains(&(b, i)) => Reached::Cycle,
+                Some(_) if open.contains(&(b, i, reg)) => Reached::Cycle,
                 Some(from) => {
                     let Some(left) = steps.checked_sub(1) else { return Reached::Several };
                     *steps = left;
-                    open.push((b, i));
+                    open.push((b, i, reg));
                     let o = origin(sources, b, i, from, open, steps);
                     open.pop();
                     o
@@ -947,6 +948,23 @@ mod tests {
             Origin::Other("s_load from an address with several definitions, high half a constant".into()),
             "from another user SGPR on one path"
         );
+    }
+
+    #[test]
+    fn a_loop_that_swaps_two_bases_is_several_definitions() {
+        let mut a = Asm::new();
+        a.sop1("s_mov_b32", Sgpr(20), Sgpr(4));
+        a.sop1("s_mov_b32", Sgpr(21), Sgpr(0));
+        a.sopk("s_movk_i32", Sgpr(31), 0);
+        let top = a.label();
+        a.place(top);
+        a.sop1("s_mov_b64", Sgpr(22), Sgpr(20));
+        a.sop1("s_mov_b32", Sgpr(20), Sgpr(23));
+        a.sop1("s_mov_b32", Sgpr(21), Sgpr(22));
+        a.sop1("s_mov_b32", Sgpr(30), Sgpr(20));
+        a.smem("s_load_dwordx8", 8, 30, 0x40, None);
+        a.branch("s_cbranch_scc0", top);
+        assert_eq!(traced(a, 8, 8), Origin::Other("s_load from an address with several definitions, high half a constant".into()));
     }
 
     /// Block 1 loads `s[8:15]` from `offsets[0]` and block 2 from `offsets[1]`, as `s0` picks; block 3 joins them.
