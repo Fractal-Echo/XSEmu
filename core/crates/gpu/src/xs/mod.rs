@@ -85,6 +85,8 @@ pub use entry::{install, set_place, set_title_gdk};
 #[cfg(windows)]
 pub use fence::signal_from_cpu as signal_fence;
 #[cfg(windows)]
+pub use fill::set_take_ahead;
+#[cfg(windows)]
 pub use frame::{Plane, ScreenFrame};
 #[cfg(windows)]
 pub use queue::presents;

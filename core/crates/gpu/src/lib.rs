@@ -164,6 +164,14 @@ pub const SETTINGS: &[Def] = &[
         apply: Apply::Live,
     },
     Def {
+        id: "gpu.fill_take_ms",
+        group: "GPU",
+        label: "Take written texture pages ahead",
+        help: "How often a thread of the Core's takes the texture pages the title wrote, ahead of its submits, so a submit only takes what was written since; a page written since the thread's last look waits for its next one. 0 takes them all at each submit.",
+        kind: Kind::Int { min: 0, max: 100, default: 0, unit: "ms" },
+        apply: Apply::Live,
+    },
+    Def {
         id: "gpu.spill_user_data",
         group: "GPU",
         label: "Spill compute user data past 16 registers",

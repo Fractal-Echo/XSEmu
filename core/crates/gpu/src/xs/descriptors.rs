@@ -400,8 +400,17 @@ impl Owed {
 /// watched heap are kept for its next sync, in the same step, so a sync that finds the watch
 /// already drained waits here and finds them owed.
 pub fn take_all_written() -> BTreeSet<u64> {
+    take_owing(xsemu_memory::watch::take_all_written)
+}
+
+/// [`take_all_written`] for the written pages of `runs` only.
+pub fn take_written_in(runs: &[std::ops::Range<u64>]) -> BTreeSet<u64> {
+    take_owing(|| runs.iter().flat_map(|r| xsemu_memory::watch::take_written(r.start, r.end - r.start)).collect())
+}
+
+fn take_owing(take: impl FnOnce() -> Vec<u64>) -> BTreeSet<u64> {
     let mut owed = Owed::get();
-    let pages: BTreeSet<u64> = xsemu_memory::watch::take_all_written().into_iter().collect();
+    let pages: BTreeSet<u64> = take().into_iter().collect();
     let heaps: Vec<(u64, u64)> = owed.heaps.iter().map(|(&a, &b)| (a, b)).collect();
     for (start, end) in heaps {
         owed.pages.extend(pages.range(start..end));

@@ -54,6 +54,12 @@ pub enum Count {
     FillRecordUs,
     FillGpuUntiles,
     FillCpuUntiles,
+    /// Of the submits' time taking written pages, after the take: finding the textures over them (logged as
+    /// milliseconds). Then the `gpu.fill-take` thread's time taking written pages ahead of the submits (logged as
+    /// milliseconds) and the pages it took (`gpu.fill_take_ms`).
+    FillFindUs,
+    FillAheadUs,
+    FillAheadPages,
     /// Presses and releases a `--input-script` gave the title.
     ScriptedInput,
     /// The microseconds submits spent bringing the mirrors of shader-visible heaps up to date (logged as
@@ -87,7 +93,16 @@ pub enum Count {
 
 const COUNTS: usize = Count::WritesRefused as usize + 1;
 /// The counters kept in microseconds and logged in milliseconds.
-const MICROS: [Count; 6] = [Count::FillTakeUs, Count::FillUntileUs, Count::FillUs, Count::FillPlanUs, Count::FillRecordUs, Count::SyncUs];
+const MICROS: [Count; 8] = [
+    Count::FillTakeUs,
+    Count::FillUntileUs,
+    Count::FillUs,
+    Count::FillPlanUs,
+    Count::FillRecordUs,
+    Count::FillFindUs,
+    Count::FillAheadUs,
+    Count::SyncUs,
+];
 /// The counters kept in nanoseconds and logged in milliseconds.
 const NANOS: [Count; 4] = [Count::SyncWaitNs, Count::LookupNs, Count::ViewNs, Count::BindingWaitNs];
 const NAMES: [&str; COUNTS] = [
@@ -116,6 +131,9 @@ const NAMES: [&str; COUNTS] = [
     "ms recording fills",
     "subresources untiled on the GPU",
     "subresources untiled on the CPU",
+    "ms finding written textures",
+    "ms taking pages ahead",
+    "pages taken ahead",
     "scripted inputs",
     "ms syncing descriptors",
     "slots remirrored for their resource",

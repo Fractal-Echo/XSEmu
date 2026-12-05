@@ -1696,6 +1696,29 @@ mod resources {
         crate::xs::entry::tests::assert_no_debug_errors();
     }
 
+    /// Pages taken ahead of the submit by the `gpu.fill-take` thread's pass are filled at the next submit as if the
+    /// submit had taken them: a page written since the pass before waits one pass, then is taken and armed again.
+    #[test]
+    fn pages_taken_ahead_of_the_submit_fill_the_texture_there() {
+        let Some(d) = title_device() else { return };
+        let p = Placed::new(d.clone(), 64, 1);
+        p.write(0, 1);
+        let texture = p.place();
+        p.check(&texture, 0, 1);
+        p.write(0, 2);
+        let base = p.region.base();
+        let mine = || xsemu_memory::watch::written_pages().into_iter().filter(|&a| a >= base && a < base + 0x10000).count();
+        let mut seen = std::collections::BTreeSet::new();
+        crate::xs::fill::take_ahead(&mut seen);
+        crate::xs::fill::take_ahead(&mut seen);
+        assert_eq!(mine(), 0, "taken on the second pass");
+        p.check(&texture, 0, 2);
+        p.write(0, 3);
+        p.check(&texture, 0, 3);
+        drop(texture);
+        crate::xs::entry::tests::assert_no_debug_errors();
+    }
+
     /// A submit on another device takes the process's write watch, and the title's device still fills its texture
     /// again from the pages written before.
     #[test]

@@ -486,6 +486,12 @@ impl Pages {
         self.take(os, 0..u64::MAX)
     }
 
+    /// The pages faulted since they were armed or last taken that a take would hand over now (armed by a range, not
+    /// being written by the Core), in address order, without taking them.
+    pub fn written_pages(&self) -> Vec<u64> {
+        self.written.iter().copied().filter(|a| !self.held(*a) && self.pages.get(a).is_some_and(|p| p.arms > 0)).collect()
+    }
+
     fn take(&mut self, os: &impl Os, range: std::ops::Range<u64>) -> Vec<u64> {
         let _scope = owner_scope(Owner::CoreHeap);
         self.settle();
@@ -824,6 +830,11 @@ pub fn titles_own_log_released(base: u64) {
 fn titles_own(start: u64, len: u64) -> bool {
     let own = TITLES_OWN.lock().unwrap_or_else(|e| e.into_inner());
     own.range(..start + len).next_back().is_some_and(|(&base, &l)| base + l > start)
+}
+
+/// [`Pages::written_pages`] for the process's tracker.
+pub fn written_pages() -> Vec<u64> {
+    with(|p| p.written_pages())
 }
 
 /// [`Pages::take_all_written`] for the process's tracker.
@@ -1316,6 +1327,23 @@ mod tests {
         assert_eq!(p.take_written(&fake, 0, 0x10000), [0x2000]);
         assert_eq!(fake.protection(0x2000), Some(RO), "armed again");
         assert_eq!(p.take_written(&fake, 0, 0x10000), Vec::<u64>::new());
+    }
+
+    #[test]
+    fn the_pages_written_are_seen_without_taking_them() {
+        let fake = os(&[(0x1000, RW), (0x2000, RW), (0x3000, RW)]);
+        let mut p = Pages::default();
+        p.arm(&fake, 0x1000, 0x2000);
+        assert!(p.written_pages().is_empty());
+        assert!(p.fault(&fake, 0x2010));
+        assert!(p.fault(&fake, 0x1000));
+        assert_eq!(p.written_pages(), [0x1000, 0x2000]);
+        assert_eq!(p.written_pages(), [0x1000, 0x2000], "seen, not taken");
+        assert_eq!(fake.protection(0x2000), Some(RW), "and not armed again");
+        assert_eq!(p.take_written(&fake, 0x2000, 0x1000), [0x2000]);
+        assert_eq!(p.written_pages(), [0x1000]);
+        let _held = p.writing(&fake, 0x1000, 0x10);
+        assert!(p.written_pages().is_empty(), "a page the Core is writing waits");
     }
 
     /// A [`Fake`] counting the protection changes it is asked for, which can refuse every change
