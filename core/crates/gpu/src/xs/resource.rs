@@ -114,6 +114,12 @@ impl SectionView {
     }
 }
 
+pub fn flake_query(at: u64) -> String {
+    let mut info = MEMORY_BASIC_INFORMATION::default();
+    let n = unsafe { VirtualQuery(Some(at as *const c_void), &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) };
+    format!("q{n} base {:?} alloc {:?} size {:#x} state {:#x} type {:#x} protect {:#x} thread {:?}", info.BaseAddress, info.AllocationBase, info.RegionSize, info.State.0, info.Type.0, info.Protect.0, std::thread::current().name())
+}
+
 /// Views of sections whose unmapping failed: each would keep its section committed until the process ends.
 pub static UNMAP_FAILURES: AtomicU64 = AtomicU64::new(0);
 
@@ -123,6 +129,13 @@ impl Drop for SectionView {
         if let Err(e) = unsafe { UnmapViewOfFile(self.0) } {
             UNMAP_FAILURES.fetch_add(1, Ordering::Relaxed);
             eprintln!("xsemu-core: d3d12_xs: a section's view at {:?} wasn't unmapped: {e}", self.0.Value);
+            eprintln!("FLAKEDIAG core view {}", flake_query(self.0.Value as u64));
+            for ms in [10u64, 100, 1000] {
+                std::thread::sleep(std::time::Duration::from_millis(ms));
+                let r = unsafe { UnmapViewOfFile(self.0) };
+                eprintln!("FLAKEDIAG core view retry after {ms} ms: {r:?} {}", flake_query(self.0.Value as u64));
+                if r.is_ok() { break; }
+            }
         }
     }
 }

@@ -3996,7 +3996,17 @@ mod device_family {
         sections::remove(base, total);
         // SAFETY: our view and section, no longer used.
         unsafe {
-            UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: base as *mut c_void }).unwrap();
+            let r = UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: base as *mut c_void });
+            if r.is_err() {
+                eprintln!("FLAKEDIAG test view {r:?} {}", crate::xs::resource::flake_query(base));
+                for ms in [10u64, 100, 1000] {
+                    std::thread::sleep(std::time::Duration::from_millis(ms));
+                    let r = UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: base as *mut c_void });
+                    eprintln!("FLAKEDIAG test view retry after {ms} ms: {r:?}");
+                    if r.is_ok() { break; }
+                }
+                panic!("FLAKEDIAG the test's view wasn't unmapped");
+            }
             CloseHandle(section).unwrap();
         }
     }
