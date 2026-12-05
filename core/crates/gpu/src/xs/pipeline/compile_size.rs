@@ -57,6 +57,9 @@ fn compile_size() {
         let kinds = xsemu_shader::testing::take_kinds();
         let instances = xsemu_shader::testing::take_instances();
         let Ok(t) = t else { continue };
+        if let Ok(dir) = std::env::var("XSEMU_SIZE_DUMP") {
+            let _ = std::fs::write(format!("{dir}/p{n}.dxil"), &t.container);
+        }
         let total = |pre: bool| -> u64 {
             kinds
                 .iter()
