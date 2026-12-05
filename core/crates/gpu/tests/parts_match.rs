@@ -1,7 +1,7 @@
 //! A program in parts computes what it does whole: each compute capture (`.xsp`, `gpu.capture_shaders`) that
 //! `XSEMU_COMPILE_LIST` names, one path a line, translated whole and cut into parts (`XSEMU_PARTS_PIECES`, `6,8`), with
 //! the test dump of the first `XSEMU_PARTS_DUMP` (16) VGPRs it writes. Each runs two groups over a seeded title memory
-//! (a table of raw V#s over the rest, which holds values of one kind) and seeded user data: of `XSEMU_PARTS_SEARCH` (48)
+//! (a table of raw V#s over the rest, which holds values of one kind) and seeded user data: of `XSEMU_PARTS_SEARCH` (256)
 //! seeds, the one under which the reference interpreter runs the most of the program's instructions.
 //!
 //! The reference interpreter (`xsemu_shader::testing::reference`) drives that search, and its dump and memory are
@@ -44,7 +44,7 @@ fn env(name: &str, default: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| default.into())
 }
 
-/// How a seed fills title memory and the user data: the table's V#s (word 3 and record count), the rest's values and
+/// How a seed fills title memory and the user data: the table's V#s (word 3, record count and stride), the rest's values and
 /// what each user SGPR holds. [`Env::of`] picks each from the seed, so a search over seeds finds one that takes the
 /// program furthest (the reference's instruction count).
 #[derive(Clone, Copy, Debug)]
@@ -52,6 +52,7 @@ struct Env {
     seed: u64,
     word3: u32,
     records: u32,
+    stride: u32,
     fill: u8,
     user: u8,
 }
@@ -59,9 +60,10 @@ struct Env {
 impl Env {
     fn of(seed: u64) -> Env {
         let mut r = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
-        let word3 = [WORD3, 0x3004_DFAC, 0x2_7FAC, 0][(r.next() % 4) as usize];
+        let word3 = [WORD3, 0x3101_4FAC, 0x3004_DFAC, 0x2_7FAC][(r.next() % 4) as usize];
         let records = [RECORDS, 64, 1 << 20, u32::MAX][(r.next() % 4) as usize];
-        Env { seed, word3, records, fill: (r.next() % 6) as u8, user: (r.next() % 4) as u8 }
+        let stride = [0, 4, 8, 16][(r.next() % 4) as usize];
+        Env { seed, word3, records, stride, fill: (r.next() % 6) as u8, user: (r.next() % 4) as u8 }
     }
 
     /// The table of V#s over the rest of memory, then the rest: small integers and floats under 1, bytes, ones,
@@ -72,7 +74,7 @@ impl Env {
         let mut words = Vec::with_capacity(MEMORY_BYTES / 4);
         while words.len() < TABLE_BYTES / 4 {
             let at = BASE + TABLE_BYTES as u64 + ((r.next() % data) & !15);
-            words.extend([at as u32, (at >> 32) as u32, self.records, self.word3]);
+            words.extend([at as u32, (at >> 32) as u32 | self.stride << 16, self.records, self.word3]);
         }
         while words.len() < MEMORY_BYTES / 4 {
             let x = r.next();
@@ -99,7 +101,7 @@ impl Env {
             .map(|i| match self.user {
                 0 if i % 2 == 0 => at(i) as u32,
                 0 => (at(i) >> 32) as u32,
-                1 => [at(i & !3) as u32, (at(i & !3) >> 32) as u32, self.records, self.word3][(i % 4) as usize],
+                1 => [at(i & !3) as u32, (at(i & !3) >> 32) as u32 | self.stride << 16, self.records, self.word3][(i % 4) as usize],
                 2 => i % 8,
                 _ => BASE as u32,
             })
@@ -234,7 +236,7 @@ fn captured_programs_in_parts_compute_what_the_whole_does() {
         let name = format!("#{n} ({} dw)", native.code.len());
         let dump = written(&native, most);
         let threads = io.threads.iter().product::<u32>();
-        let search: u64 = env("XSEMU_PARTS_SEARCH", "48").parse().unwrap_or(48);
+        let search: u64 = env("XSEMU_PARTS_SEARCH", "256").parse().unwrap_or(256);
         let out_bytes = (GROUPS * threads) as usize * dump.len() * 4;
         let run_reference = |e: &Env, memory: &[(u64, Vec<u8>)], user_data: &[u32]| {
             reference::run(&reference::Dispatch {
