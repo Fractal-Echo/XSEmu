@@ -298,11 +298,8 @@ pub(super) fn src(cx: &mut Ctx<'_, '_>, v: &Valu, i: usize) -> Result<Value> {
 
 /// The fp32 value of half bits `h` (an i32 holding them in its low 16 bits), exactly: the host's conversion, which D3D
 /// makes exact for every finite half (a denormal becoming a normal float), with a NaN's bits put back as they were, as
-/// D3D leaves the payload a conversion gives open. A constant converts here.
+/// D3D leaves the payload a conversion gives open.
 pub(super) fn widen(cx: &mut Ctx<'_, '_>, h: Value) -> Value {
-    if let Some(k) = cx.b.module.int_value(h) {
-        return cx.f32(half_value(k as u16));
-    }
     let r = cx.op_call("dx.op.legacyF16ToF32", 131, cx.t.f32, &[cx.t.i32], RN, &[h]);
     let nan = cx.b.cmp(Pred::FUno, r, r);
     let (k16, k3, inf) = (cx.i32(16), cx.i32(3), cx.i32(0x7F80_0000));
@@ -311,18 +308,6 @@ pub(super) fn widen(cx: &mut Ctx<'_, '_>, h: Value) -> Value {
     let bits = cx.b.bin(BinOp::Or, bits, inf);
     let bits = cx.bitcast(bits, cx.t.f32);
     cx.b.select(nan, bits, r)
-}
-
-/// The value of half bits `h`.
-pub(super) fn half_value(h: u16) -> f32 {
-    let sign = u32::from(h & 0x8000) << 16;
-    let (e, m) = (u32::from(h >> 10 & 31), u32::from(h & 0x3FF));
-    let magnitude = match e {
-        0 => m as f32 / 16_777_216.0,
-        31 => f32::from_bits(0x7F80_0000 | m << 13),
-        _ => f32::from_bits((e + 112) << 23 | m << 13),
-    };
-    f32::from_bits(magnitude.to_bits() | sign)
 }
 
 /// fp32 `x` rounded to a half by `round`, as bits in an i32. A NaN stays a NaN, quieted, with its payload's top 9 bits.

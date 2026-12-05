@@ -201,23 +201,6 @@ fn dispatch_settings_the_host_cant_run_are_refused_by_name() {
     assert_eq!(with(0, [u32::MAX, u32::MAX, u32::MAX]).unwrap_err(), over, "no product overflows");
 }
 
-/// A constant half widens to its exact fp32 value, a NaN's or an infinity's bits kept, as the host's conversion of a
-/// register does.
-#[test]
-fn constant_halves_widen_exactly() {
-    for h in 0..=u16::MAX {
-        let (sign, e, m) = (u32::from(h >> 15), i32::from(h >> 10 & 31), f64::from(h & 0x3FF));
-        let r = super::f16::half_value(h);
-        if e == 31 {
-            assert_eq!(r.to_bits(), sign << 31 | 0x7F80_0000 | u32::from(h & 0x3FF) << 13, "{h:#06x}");
-            continue;
-        }
-        let magnitude = if e == 0 { m * 2f64.powi(-24) } else { (1024.0 + m) * 2f64.powi(e - 25) };
-        assert_eq!(f64::from(r), if sign == 1 { -magnitude } else { magnitude }, "{h:#06x}");
-        assert_eq!(r.to_bits() >> 31, sign, "{h:#06x}");
-    }
-}
-
 /// VOP3 `v_fmac_f16` with `opsel` on its destination or third source is refused: which half the implicit accumulator
 /// reads then is unknown on GFX10, and LLVM never emits it.
 #[test]

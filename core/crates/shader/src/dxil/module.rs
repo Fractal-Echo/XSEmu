@@ -372,17 +372,6 @@ impl Module {
         }
     }
 
-    /// The value of an integer constant, sign-extended; `None` for anything else.
-    pub fn int_value(&self, v: Value) -> Option<i64> {
-        match v {
-            Value::Const(c) => match self.consts[c.0 as usize] {
-                Const::Int(_, k) => Some(k),
-                _ => None,
-            },
-            _ => None,
-        }
-    }
-
     /// An integer constant of `bits` bits.
     pub fn int_const(&mut self, bits: u32, v: i64) -> Value {
         let ty = self.int(bits);
