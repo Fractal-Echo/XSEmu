@@ -5089,7 +5089,13 @@ mod compute {
             let s = unsafe { std::slice::from_raw_parts(peek.cast::<u32>(), 6 * 128) };
             eprintln!("run {i} header {header:x?}");
             for k in 0..6 {
-                eprintln!("  dword {k}: t0 {:?} t63 {} t64 {:?} t127 {}", &s[k * 128..k * 128 + 3], s[k * 128 + 63], &s[k * 128 + 64..k * 128 + 67], s[k * 128 + 127]);
+                eprintln!(
+                    "  dword {k}: t0 {:?} t63 {} t64 {:?} t127 {}",
+                    &s[k * 128..k * 128 + 3],
+                    s[k * 128 + 63],
+                    &s[k * 128 + 64..k * 128 + 67],
+                    s[k * 128 + 127]
+                );
             }
         }
         // SAFETY: a mapped readback buffer of 1024 bytes the GPU is done with.
