@@ -366,6 +366,17 @@ impl Module {
         id
     }
 
+    /// The bits of an integer constant, sign-extended from its width; none for any other value.
+    pub fn int_value(&self, v: Value) -> Option<i64> {
+        match v {
+            Value::Const(c) => match self.consts[c.0 as usize] {
+                Const::Int(_, bits) => Some(bits),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     pub fn const_type(&self, id: ConstId) -> TypeId {
         match &self.consts[id.0 as usize] {
             Const::Int(t, _) | Const::Float(t, _) | Const::Null(t) | Const::Undef(t) | Const::Aggregate(t, _) => *t,

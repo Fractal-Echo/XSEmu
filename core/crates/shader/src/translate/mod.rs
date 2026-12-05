@@ -4,8 +4,9 @@
 //! - Registers are 32-bit slots (SGPRs, VCC, M0, EXEC, trap temporaries, VGPRs) plus SCC as a bit, put into SSA form
 //!   while the blocks are walked ([`ssa`], after Braun et al., "Simple and Efficient Construction of Static Single
 //!   Assignment Form"). Every host thread holds the whole wave's scalar state; it is the same in every lane.
-//! - EXEC is data: a vector instruction writes `exec & (1 << lane) ? result : old`. Control flow only ever branches on
-//!   scalar state, so the host's lanes never diverge and wave operations always see the whole wave.
+//! - EXEC is data: a vector instruction writes `exec & (1 << lane) ? result : old`, or just `result` where [`exec`]
+//!   proves EXEC whole. Control flow only ever branches on scalar state, so the host's lanes never diverge and wave
+//!   operations always see the whole wave.
 //! - A lane mask written by a vector instruction (a compare, a carry) is the ballot of its per-lane bit and EXEC.
 //! - A 64-lane program takes one of two layouts ([`Layout`], chosen in [`layout`]). One with nothing reaching across
 //!   its halves ([`crate::ir::halves`]) runs as two host waves of 32, one per half (bit 5 of the flattened thread
@@ -23,6 +24,7 @@
 pub mod coverage;
 pub mod descriptors;
 mod dpp;
+mod exec;
 mod f16;
 mod fetch;
 mod formats;
@@ -455,6 +457,13 @@ fn translate_with(
         cx.lds_bytes = native.lds_bytes;
         cx.vgprs = native.vgprs;
         cx.refused = refused;
+        let lanes = if native.wave == Wave::W64 { 64 } else { 32 };
+        let whole = match (&native.io, &mesh) {
+            (StageIo::Cs(io), _) => group_threads(io)? % lanes == 0,
+            (_, Some(m)) => m.threads % lanes == 0,
+            _ => vertex.is_some(),
+        };
+        cx.exec_facts = exec::Facts::of(&program, whole);
         match (&native.io, &pixel) {
             (StageIo::Cs(io), _) => {
                 cx.threads = group_threads(io)?;
@@ -785,6 +794,11 @@ pub(crate) struct Ctx<'m, 'p> {
     next: u32,
     /// EXEC's bit for this lane, for the current instruction.
     active: Option<Value>,
+    /// The lanes in EXEC the current instruction writes, where it leaves some unwritten (DPP's rules).
+    narrowed: Option<Value>,
+    /// Where EXEC is whole ([`exec`]), and what is known of it before the current instruction.
+    exec_facts: exec::Facts,
+    exec_known: Option<exec::State>,
     /// Source 0 of the current instruction as its DPP read it.
     dpp: Option<Value>,
     /// The current instruction's SDWA selections: its sources' parts as it reads them and the part of `vdst` it writes.
@@ -861,6 +875,9 @@ impl<'m, 'p> Ctx<'m, 'p> {
             code_address: None,
             next: 0,
             active: None,
+            narrowed: None,
+            exec_facts: exec::Facts::default(),
+            exec_known: None,
             dpp: None,
             sdwa: None,
             layout,
@@ -1178,6 +1195,7 @@ impl<'m, 'p> Ctx<'m, 'p> {
         self.b.at(self.first[i]);
         let program = self.program;
         let block = &program.blocks[i];
+        self.exec_known = self.exec_facts.entry(i);
         let mut next = block.at;
         for (index, inst) in block.insts.iter().enumerate() {
             self.index = index;
@@ -1197,10 +1215,14 @@ impl<'m, 'p> Ctx<'m, 'p> {
                 self.deferred = None;
                 self.sub = 0;
                 self.active = None;
+                self.narrowed = None;
                 self.dpp = None;
                 self.sdwa = None;
             }
             self.follow(inst);
+            if let Some(known) = &mut self.exec_known {
+                known.step(inst, program.wave);
+            }
         }
         let pads = self.mesh_pads.get(i).copied().unwrap_or_default();
         match block.term {
@@ -1264,6 +1286,7 @@ impl<'m, 'p> Ctx<'m, 'p> {
 
     fn inst(&mut self, inst: &Inst) -> Result<()> {
         self.active = None;
+        self.narrowed = None;
         self.op = inst.op;
         match &inst.fields {
             _ if hwreg::accesses(inst.op) => hwreg::lower(self, inst),
@@ -1314,10 +1337,12 @@ impl<'m, 'p> Ctx<'m, 'p> {
         for sub in 0..2 {
             self.sub = sub;
             self.active = None;
+            self.narrowed = None;
             lower(self)?;
         }
         self.sub = 0;
         self.active = None;
+        self.narrowed = None;
         for (slot, v) in self.deferred.take().unwrap_or_default() {
             self.set(slot, v);
         }
@@ -1477,10 +1502,10 @@ impl<'m, 'p> Ctx<'m, 'p> {
 
     /// Runs `f` for the vector pass of console lane `l + 32 * sub` (pairs only).
     pub fn with_sub<T>(&mut self, sub: u8, f: impl FnOnce(&mut Self) -> T) -> T {
-        let (old, old_active) = (self.sub, self.active.take());
+        let (old, old_active, old_narrowed) = (self.sub, self.active.take(), self.narrowed.take());
         self.sub = sub;
         let r = f(self);
-        (self.sub, self.active) = (old, old_active);
+        (self.sub, self.active, self.narrowed) = (old, old_active, old_narrowed);
         r
     }
 
@@ -1500,6 +1525,16 @@ impl<'m, 'p> Ctx<'m, 'p> {
         let a = self.b.cmp(Pred::INe, bit, zero);
         self.active = Some(a);
         a
+    }
+
+    /// Leaves the lanes where `on` is false unwritten by the current instruction.
+    pub fn narrow(&mut self, on: Value) {
+        let a = self.active();
+        self.active = Some(self.b.bin(BinOp::And, a, on));
+        self.narrowed = Some(match self.narrowed {
+            Some(n) => self.b.bin(BinOp::And, n, on),
+            None => on,
+        });
     }
 
     /// `i64` and `double` are interned when first used: their presence sets shader flags.
@@ -1620,16 +1655,21 @@ impl<'m, 'p> Ctx<'m, 'p> {
         }
     }
 
-    /// Writes `v[n]` in the lanes EXEC enables, into the part SDWA selects.
+    /// Writes `v[n]` in the lanes EXEC enables, into the part SDWA selects; where EXEC is whole, in every lane the
+    /// instruction writes.
     pub fn vdst(&mut self, n: u8, v: Value) {
-        let active = self.active();
+        let whole = self.exec_known.as_ref().is_some_and(|k| k.whole(self.exec_facts.quiet));
+        let keep = if whole { self.narrowed } else { Some(self.active()) };
         let slot = self.vgpr(n);
-        let old = self.get(slot);
-        let v = match self.sdwa {
-            Some(s) => vector::sdwa_dst(self, s, v, old),
-            None => v,
+        let old = (keep.is_some() || self.sdwa.is_some()).then(|| self.get(slot));
+        let v = match (self.sdwa, old) {
+            (Some(s), Some(old)) => vector::sdwa_dst(self, s, v, old),
+            _ => v,
         };
-        let v = self.b.select(active, v, old);
+        let v = match (keep, old) {
+            (Some(keep), Some(old)) => self.b.select(keep, v, old),
+            _ => v,
+        };
         self.set(slot, v);
     }
 }
