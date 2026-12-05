@@ -1251,7 +1251,7 @@ impl<'m, 'p> Ctx<'m, 'p> {
         match block.term {
             _ if to.is_some() => {
                 self.save();
-                self.b.ret(None);
+                self.part_return();
             }
             Term::Jump(to) => {
                 self.group_barriers(pads[0]);
@@ -1285,7 +1285,7 @@ impl<'m, 'p> Ctx<'m, 'p> {
                 if let Some(v) = self.vertex.clone() {
                     self.vertex_epilogue(&v);
                 }
-                self.b.ret(None)
+                self.part_return()
             }
         }
         self.exit[i] = self.b.current();
