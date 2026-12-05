@@ -64,6 +64,9 @@ pub struct Stats {
     /// Time the faults spent waiting before they could open their pages: for another's change
     /// of their unit under way, and for the tracker where only it can open the page.
     pub fault_wait_ns: AtomicU64,
+    /// Of the pages faults opened, those in memory that records its writes, whose writes a take
+    /// could read from that record instead of faulting.
+    pub opened_logged: AtomicU64,
     /// Faults only the tracker could take, under its lock (a page armed with another protection
     /// than the rest of its unit).
     pub fault_locks: AtomicU64,
@@ -83,6 +86,7 @@ pub static STATS: Stats = Stats {
     opened: AtomicU64::new(0),
     fault_wait_ns: AtomicU64::new(0),
     fault_locks: AtomicU64::new(0),
+    opened_logged: AtomicU64::new(0),
 };
 
 /// What the OS says of a page, and what it sets.
@@ -523,7 +527,7 @@ impl Pages {
 
     /// Takes in what faults opened since the tracker last looked: each page is written, and
     /// written through to every watched address of its memory.
-    fn drain(&mut self) {
+    fn drain(&mut self, os: &impl Os) {
         let _scope = owner_scope(Owner::CoreHeap);
         let units = Arc::clone(&self.fast);
         let mut index = units.queue.swap(NONE, Ordering::AcqRel);
@@ -533,6 +537,12 @@ impl Pages {
             let w = unit.update(self.held.contains(&(index as usize)), |w| w & !(QUEUED | ARMED << OPENED));
             let base = u64::from(index) << 16;
             let mut opened = (w >> OPENED) & ARMED;
+            if opened != 0
+                && STATS.detail.load(Ordering::Relaxed)
+                && os.peek_log(base + u64::from(opened.trailing_zeros()) * P, P).is_some()
+            {
+                STATS.opened_logged.fetch_add(u64::from(opened.count_ones()), Ordering::Relaxed);
+            }
             while opened != 0 {
                 let k = opened.trailing_zeros();
                 opened &= opened - 1;
@@ -771,7 +781,7 @@ impl Pages {
     pub fn arm(&mut self, os: &impl Os, address: u64, len: u64) {
         let _scope = owner_scope(Owner::CoreHeap);
         self.settle();
-        self.drain();
+        self.drain(os);
         for at in span(address, len).step_by(PAGE) {
             let page = self.pages.entry(at).or_insert(Page { protection: 0, state: State::Unarmed, arms: 0 });
             page.arms += 1;
@@ -790,7 +800,7 @@ impl Pages {
 
     /// Stops watching `[address, address + len)` for one of the ranges that armed it.
     pub fn disarm(&mut self, os: &impl Os, address: u64, len: u64) {
-        self.drain();
+        self.drain(os);
         for at in span(address, len).step_by(PAGE) {
             let Some(page) = self.pages.get_mut(&at).filter(|p| p.arms > 0) else { continue };
             page.arms -= 1;
@@ -821,7 +831,7 @@ impl Pages {
     fn take(&mut self, os: &impl Os, range: std::ops::Range<u64>) -> Vec<u64> {
         let _scope = owner_scope(Owner::CoreHeap);
         self.settle();
-        self.drain();
+        self.drain(os);
         let shadows: Vec<u64> = self.written.range(range.clone()).copied().filter(|a| self.pages[a].arms == 0 && !self.held(*a)).collect();
         let open: Vec<u64> = shadows.iter().copied().filter(|a| self.pages[a].state == State::Written).collect();
         for at in &open {
@@ -939,7 +949,7 @@ impl Pages {
         let _scope = owner_scope(Owner::CoreHeap);
         let at = address & !(P - 1);
         self.holding(at..at + P, |s| {
-            s.drain();
+            s.drain(os);
             s.open_locked(os, at)
         })
     }
@@ -994,7 +1004,7 @@ impl Pages {
     pub fn writing(&mut self, os: &impl Os, address: u64, len: u64) -> u64 {
         let _scope = owner_scope(Owner::CoreHeap);
         self.settle();
-        self.drain();
+        self.drain(os);
         let pages = span(address, len);
         let armed: Vec<(u64, u32)> =
             self.pages.range(pages.clone()).filter(|(_, p)| p.state == State::Armed).map(|(&a, p)| (a, p.protection)).collect();
@@ -1024,7 +1034,7 @@ impl Pages {
     /// a fill meanwhile read it as zeros.
     pub fn protected(&mut self, os: &impl Os, address: u64, len: u64) {
         let _scope = owner_scope(Owner::CoreHeap);
-        self.drain();
+        self.drain(os);
         let hit: Vec<(u64, State)> = self.pages.range(span(address, len)).map(|(&a, p)| (a, p.state)).collect();
         for (at, state) in hit {
             if state == State::Written {
@@ -1071,7 +1081,7 @@ impl Pages {
     /// where it is still what the arming made it.
     pub fn replaced(&mut self, os: &impl Os, address: u64, len: u64) {
         let _scope = owner_scope(Owner::CoreHeap);
-        self.drain();
+        self.drain(os);
         let hit: Vec<(u64, State, u32)> = self.pages.range(span(address, len)).map(|(&a, p)| (a, p.state, p.protection)).collect();
         for (at, state, protection) in hit {
             if state == State::Armed && os.protection(at).is_some_and(|now| Some(now) == read_only(protection)) {
@@ -1086,7 +1096,7 @@ impl Pages {
     /// space, one per 64 KiB, the same wherever it is mapped).
     pub fn mapped(&mut self, os: &impl Os, address: u64, len: u64, memory: u64) {
         let _scope = owner_scope(Owner::CoreHeap);
-        self.drain();
+        self.drain(os);
         for offset in (0..len).step_by(UNIT as usize) {
             let unit = address + offset;
             self.memory.insert(unit, memory + offset);
@@ -1118,7 +1128,7 @@ impl Pages {
     /// holding it, and every shadow, is armed now.
     pub fn backed(&mut self, os: &impl Os, memory: u64, len: u64) {
         let _scope = owner_scope(Owner::CoreHeap);
-        self.drain();
+        self.drain(os);
         for offset in (0..len).step_by(UNIT as usize) {
             let Some(units) = self.units.get(&(memory + offset)).cloned() else { continue };
             for at in units.into_iter().flat_map(|unit| (unit..unit + UNIT).step_by(PAGE)) {
@@ -1133,7 +1143,7 @@ impl Pages {
     /// `[address, address + len)` no longer holds what [`Pages::mapped`] said.
     pub fn unmapped(&mut self, os: &impl Os, address: u64, len: u64) {
         let _scope = owner_scope(Owner::CoreHeap);
-        self.drain();
+        self.drain(os);
         for unit in (address..address.saturating_add(len)).step_by(UNIT as usize) {
             let Some(memory) = self.memory.remove(&unit) else { continue };
             self.quiet.remove(&unit);
