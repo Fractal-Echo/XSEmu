@@ -120,6 +120,10 @@ fn cost(device: &Device, file: &[u8]) -> Result<Cost, String> {
 fn split_cost(device: &Device, native: &xsemu_shader::container::NativeProgram, pieces: usize) -> Result<Cost, String> {
     let host = &device.gpu.device;
     let place = &mut |w: &[u32; 4]| device.bindless.static_sampler(w);
+    if std::env::var("XSEMU_SPLIT_WHY").is_ok() {
+        print!("{}", xsemu_shader::translate::split::census(native, &known(native)));
+        return Err("census only".into());
+    }
     let split =
         xsemu_shader::translate::split::translate_on_host(native, place, &known(native), pieces).map_err(|e| format!("split: {e}"))?;
     let root = split_root(host).map_err(|e| format!("the split root signature: {e}"))?;
