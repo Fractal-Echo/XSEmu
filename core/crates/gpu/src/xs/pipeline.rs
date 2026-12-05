@@ -666,7 +666,7 @@ unsafe fn create(
     let StageIo::Cs(io) = &native.io else { return Err((E_INVALIDARG, format!("{named}: the compute program has no dispatch settings"))) };
     let threads = io.threads;
     let program = StageRecipe::new(fitted(native, &root_signature), None, Vec::new(), named);
-    if super::entry::in_bvh_builder(cs as u64) {
+    if super::entry::from_bvh_builder(cs as u64) {
         let _ = program.rays.set(true);
     }
     let program = Arc::new(program);
@@ -1389,7 +1389,11 @@ unsafe fn deserialize_compute(
     let device = device_of(p)?;
     let StageIo::Cs(io) = &native.io else { unreachable!("a serialized compute program has dispatch settings") };
     let threads = io.threads;
-    let program = Arc::new(StageRecipe::new(fitted(&native, &root_signature), None, Vec::new(), "the serialized compute program".into()));
+    let program = StageRecipe::new(fitted(&native, &root_signature), None, Vec::new(), "the serialized compute program".into());
+    if super::entry::from_bvh_builder(code.as_ptr() as u64) {
+        let _ = program.rays.set(true);
+    }
+    let program = Arc::new(program);
     // SAFETY: the caller's contract.
     unsafe { make(device, root_signature, Recipe::Compute { program, threads }, Expanded::None, iid, out, call) }
 }

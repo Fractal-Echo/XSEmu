@@ -96,9 +96,18 @@ pub fn set_place(place: fn(u64) -> Option<String>) {
 /// executable and which creates its compute pipelines from programs in its own image.
 const BVH_BUILDER: &str = "xboxbvhbuilder";
 
-/// Whether `at`, a program's bytes, is in the acceleration-structure builder's image: ray-tracing work.
-pub(super) fn in_bvh_builder(at: u64) -> bool {
-    PLACE.get().and_then(|p| p(at)).is_some_and(|place| is_bvh_builder(&place))
+/// Whether a pipeline whose program's bytes are at `bytes` comes from the acceleration-structure builder, ray-tracing
+/// work: the bytes are in its image, or its code is among the callers of this creation call (it may hand over a copy).
+pub(super) fn from_bvh_builder(bytes: u64) -> bool {
+    let Some(place) = PLACE.get() else { return false };
+    let in_it = |at: u64| place(at).is_some_and(|p| is_bvh_builder(&p));
+    if in_it(bytes) {
+        return true;
+    }
+    let mut frames = [std::ptr::null_mut(); 8];
+    // SAFETY: fills at most `frames.len()` return addresses of this thread's stack.
+    let n = unsafe { windows::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace(1, &mut frames, None) };
+    frames[..usize::from(n)].iter().any(|&f| in_it(f as u64))
 }
 
 /// Whether a place (`file+offset`) is in the acceleration-structure builder.
