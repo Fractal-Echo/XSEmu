@@ -210,7 +210,10 @@ impl StageRecipe {
     }
 
     fn traces_rays(&self) -> bool {
-        *self.rays.get_or_init(|| translate::traces_rays(&self.native))
+        *self.rays.get_or_init(|| {
+            let _scope = owner_scope(Owner::GpuObjects);
+            translate::traces_rays(&self.native)
+        })
     }
 
     /// Where the program's V#s are read from ([`translate::buffer_places`]) and its image pairs ([`translate::image_pairs`]),
