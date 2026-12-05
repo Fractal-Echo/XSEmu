@@ -814,7 +814,7 @@ mod tests {
 
     #[test]
     fn a_compile_on_the_small_lane_whose_dxil_is_not_small_is_counted() {
-        let counted = std::thread::spawn(|| {
+        let counted = spawn("gpu.compile-small-test", Role::ShaderCompile, || {
             SMALL_LANE_THREAD.set(true);
             let before = MISJUDGED.load(Ordering::Relaxed);
             drop(admit(SMALL_DXIL - 1));
@@ -822,6 +822,7 @@ mod tests {
             drop(admit(SMALL_DXIL));
             (small, MISJUDGED.load(Ordering::Relaxed) - before)
         })
+        .expect("the thread starts")
         .join()
         .unwrap();
         assert_eq!(counted, (0, 1));
