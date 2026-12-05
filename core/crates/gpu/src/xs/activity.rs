@@ -256,6 +256,10 @@ pub fn start() {
             (faults_before, fault_ns_before, digests_before, take_ns_before) = (faults, fault_ns, digests, take_ns);
             let dg: Vec<u64> = xsemu_memory::watch::DIAG.iter().map(|a| a.load(Ordering::Relaxed)).collect();
             eprintln!("xsemu-core: take diag: {dg:?}");
+            let owners: Vec<String> = xsemu_telemetry::sampler::try_latest()
+                .map(|s| s.owners.iter().filter(|r| r.bytes > 64 << 20).map(|r| format!("{} {} {}", r.owner.label(), r.domain.label(), r.bytes >> 20)).collect())
+                .unwrap_or_default();
+            eprintln!("xsemu-core: census diag: {}; {}; owners MB: {}", super::resource::diag_line(), super::compile::describe(), owners.join(", "));
             let slots = std::array::from_fn(|k| SLOTS[k].load(Ordering::Relaxed));
             eprintln!("xsemu-core: gpu activity: {}", descriptors_line(&slots, RAW.load(Ordering::Relaxed)));
             if let Some(l) = super::call_times::take_line() {

@@ -178,6 +178,8 @@ impl Chunk {
 
 impl Drop for Chunk {
     fn drop(&mut self) {
+        DIAG_LIVE[18].fetch_sub(1, Ordering::Relaxed);
+        DIAG_LIVE[19].fetch_sub(self.size as i64, Ordering::Relaxed);
         for r in std::mem::take(&mut self.reached.lock().unwrap_or_else(|e| e.into_inner()).pages) {
             self.bindless.unmap_pages(r.start, r.end - r.start);
         }
@@ -512,6 +514,8 @@ impl Chunks {
             let views = bindless
                 .views_over(&raw, size)
                 .ok_or_else(|| windows::core::Error::new(windows::core::HRESULT(super::com::E_OUTOFMEMORY), "the bindless heap is full"))?;
+            DIAG_LIVE[18].fetch_add(1, Ordering::Relaxed);
+            DIAG_LIVE[19].fetch_add(size as i64, Ordering::Relaxed);
             return Ok(Chunk {
                 heap,
                 size,
@@ -536,6 +540,8 @@ impl Chunks {
             })?),
             None => None,
         };
+        DIAG_LIVE[18].fetch_add(1, Ordering::Relaxed);
+        DIAG_LIVE[19].fetch_add(size as i64, Ordering::Relaxed);
         Ok(Chunk {
             heap,
             size,
@@ -715,6 +721,31 @@ impl From<ID3D12Resource> for Host {
     fn from(r: ID3D12Resource) -> Host {
         Host { made: OnceLock::from(r), lazy: None }
     }
+}
+
+/// Diagnostics (a diag branch): live resources and their title bytes by backing (Mapped, Title, Address, Block,
+/// TitleRange, Small, Runs, Unplaced, Reserved), then live chunks and their heap bytes.
+pub static DIAG_LIVE: [std::sync::atomic::AtomicI64; 20] = [const { std::sync::atomic::AtomicI64::new(0) }; 20];
+
+fn diag_kind(b: &Backing) -> usize {
+    match b {
+        Backing::Mapped { .. } => 0,
+        Backing::Title { .. } => 1,
+        Backing::Address { .. } => 2,
+        Backing::Block { .. } => 3,
+        Backing::TitleRange => 4,
+        Backing::Small { .. } => 5,
+        Backing::Runs => 6,
+        Backing::Unplaced(_) => 7,
+        Backing::Reserved(_) => 8,
+    }
+}
+
+pub fn diag_line() -> String {
+    let g = |i: usize| DIAG_LIVE[i].load(Ordering::Relaxed);
+    let names = ["mapped", "title", "address", "block", "title-range", "small", "runs", "unplaced", "reserved"];
+    let kinds: Vec<String> = names.iter().enumerate().map(|(i, n)| format!("{n} {} ({} MB)", g(i), g(9 + i) >> 20)).collect();
+    format!("live resources: {}; chunks {} ({} MB)", kinds.join(", "), g(18), g(19) >> 20)
 }
 
 /// What a resource's address is backed by; held for its lifetime.
@@ -1358,6 +1389,9 @@ impl Resource {
         let host = host.into();
         let subresources = host.made.get().map_or(1, |h| subresource_count(&device, h));
         let states = States::new(subresources, state);
+        let k = diag_kind(&backing);
+        DIAG_LIVE[k].fetch_add(1, Ordering::Relaxed);
+        DIAG_LIVE[9 + k].fetch_add(desc.Width as i64, Ordering::Relaxed);
         Resource {
             host,
             desc,
@@ -1743,6 +1777,9 @@ pub fn register(r: &ComPtr<Resource>) -> bool {
 
 impl Drop for Resource {
     fn drop(&mut self) {
+        let k = diag_kind(&self.backing);
+        DIAG_LIVE[k].fetch_sub(1, Ordering::Relaxed);
+        DIAG_LIVE[9 + k].fetch_sub(self.desc.Width as i64, Ordering::Relaxed);
         if let Some(live) = LIVE.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             live.remove(&self.serial);
         }
