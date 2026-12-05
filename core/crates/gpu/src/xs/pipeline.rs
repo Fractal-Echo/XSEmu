@@ -383,6 +383,15 @@ impl PipelineState {
             if let Some(built) = self.built.get() {
                 named_when_built(built, &self.name);
             }
+            if !compile::is_lazy()
+                && let (Some(order), Some(recipe)) = (record::order(), self.recipe.clone())
+            {
+                // built at creation: recorded at its first bind all the same, off the title's thread
+                drop(Pending::make(Need::Ahead, move || {
+                    let _scope = owner_scope(Owner::GpuObjects);
+                    note(Some(order), &recipe, &[]);
+                }));
+            }
         }
         if !self.device.inner.raytracing && self.traces_rays() {
             if first {
@@ -440,9 +449,10 @@ impl PipelineState {
     fn build_later(&self, shape: Shape) -> Pending<Result<Built, Refusal>> {
         let device = self.device.clone();
         let recipe = self.recipe.clone().expect("only the tests' pipelines have no recipe, and they are built");
+        let order = record::order();
         let pending = Pending::make(Need::Bound, move || {
             let _scope = owner_scope(Owner::GpuObjects);
-            note(&recipe, &shape);
+            note(order, &recipe, &shape);
             let built = build(&device, &recipe, false, &shape);
             if let Err((compile::RAYS_OFF, _)) = &built {
                 rays_off();
@@ -462,11 +472,9 @@ impl PipelineState {
     }
 }
 
-/// Records `recipe` built for `shape` in the pipeline record, where one is open: its first bind, in the order they come.
-fn note(recipe: &Recipe, shape: &[Known]) {
-    if !record::enabled() {
-        return;
-    }
+/// Records `recipe` built for `shape` in the pipeline record at `order`, the place its first bind took.
+fn note(order: Option<u64>, recipe: &Recipe, shape: &[Known]) {
+    let Some(order) = order else { return };
     let of = match recipe {
         Recipe::Compute { program, threads } => {
             let Some(program) = program.recorded() else { return };
@@ -478,7 +486,7 @@ fn note(recipe: &Recipe, shape: &[Known]) {
             record::Of::Graphics { g: r.g, serialized: r.stages.serialized, stages }
         }
     };
-    record::pipeline(&record::Pipeline { of, shape: shape.to_vec() });
+    record::pipeline(order, &record::Pipeline { of, shape: shape.to_vec() });
 }
 
 /// What a build for `shape` reads its buffers as.
@@ -774,7 +782,7 @@ unsafe fn make(
         built,
         variants: Default::default(),
         specialize: compile::is_lazy() && compile::specializes(),
-        recipe: (compile::is_lazy() || matches!(recipe, Recipe::Graphics(_))).then_some(recipe),
+        recipe: (compile::is_lazy() || matches!(recipe, Recipe::Graphics(_)) || record::enabled()).then_some(recipe),
         expanded,
         root_signature,
         name: Arc::default(),
