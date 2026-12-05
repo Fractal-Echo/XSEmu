@@ -86,13 +86,28 @@ pub enum Count {
     /// In nanoseconds, logged as milliseconds.
     SyncTakeNs,
     SyncPagesNs,
+    /// And sweeping the shared small-texture heaps, mirroring the slots whose resource changed again, and releasing
+    /// the raw-view textures the GPU is past. In nanoseconds, logged as milliseconds.
+    SyncSweepNs,
+    SyncStaleNs,
+    SyncRetireNs,
 }
 
-const COUNTS: usize = Count::SyncPagesNs as usize + 1;
+const COUNTS: usize = Count::SyncRetireNs as usize + 1;
 /// The counters kept in microseconds and logged in milliseconds.
 const MICROS: [Count; 4] = [Count::FillTakeUs, Count::FillUntileUs, Count::FillUs, Count::SyncUs];
 /// The counters kept in nanoseconds and logged in milliseconds.
-const NANOS: [Count; 6] = [Count::SyncWaitNs, Count::LookupNs, Count::ViewNs, Count::BindingWaitNs, Count::SyncTakeNs, Count::SyncPagesNs];
+const NANOS: [Count; 9] = [
+    Count::SyncWaitNs,
+    Count::LookupNs,
+    Count::ViewNs,
+    Count::BindingWaitNs,
+    Count::SyncTakeNs,
+    Count::SyncPagesNs,
+    Count::SyncSweepNs,
+    Count::SyncStaleNs,
+    Count::SyncRetireNs,
+];
 const NAMES: [&str; COUNTS] = [
     "presents",
     "frame events",
@@ -134,6 +149,9 @@ const NAMES: [&str; COUNTS] = [
     "of them with bytes written before",
     "ms finding written descriptor pages",
     "ms on written descriptor pages",
+    "ms sweeping small-texture heaps",
+    "ms remirroring slots for their resource",
+    "ms releasing raw-view textures",
 ];
 /// How often the counters are logged.
 pub const PERIOD: Duration = Duration::from_secs(10);

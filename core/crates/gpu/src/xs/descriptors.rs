@@ -532,6 +532,7 @@ impl HeapMemory {
         let base = self.base();
         let slots = base..base + self.bytes as u64;
         let first = stale.partition_point(|&a| a < slots.start);
+        let started = super::activity::on().then(std::time::Instant::now);
         for &address in stale[first..].iter().take_while(|&&a| a < slots.end) {
             let start = (address - base) as usize;
             if start.is_multiple_of(self.stride) {
@@ -543,6 +544,9 @@ impl HeapMemory {
                 seen.mark(start / self.stride);
                 seen.bytes[start..start + self.stride].copy_from_slice(now);
             }
+        }
+        if let Some(started) = started {
+            super::activity::add(super::activity::Count::SyncStaleNs, started.elapsed().as_nanos() as u64);
         }
         pages.clear();
         if let Err(e) = super::activity::timed(super::activity::Count::SyncTakeNs, || self.take_written(pages)) {

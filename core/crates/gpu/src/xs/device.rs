@@ -206,7 +206,7 @@ impl Device {
     pub fn sync_descriptors(&self) {
         let _scope = owner_scope(Owner::GpuObjects);
         let started = std::time::Instant::now();
-        self.small.sweep();
+        super::activity::timed(super::activity::Count::SyncSweepNs, || self.small.sweep());
         let _one = super::activity::timed(super::activity::Count::SyncWaitNs, || self.syncing.lock().unwrap_or_else(|e| e.into_inner()));
         self.raw_views.lock().unwrap_or_else(|e| e.into_inner()).begin_sync();
         let heaps: Vec<_> = {
@@ -225,14 +225,16 @@ impl Device {
                 heap.sync(&self.bindless, &starved, &mut pages);
             }
         }
-        let now = self.submitted_now();
-        let released = {
-            let mut views = self.raw_views.lock().unwrap_or_else(|e| e.into_inner());
-            views.stamp(now);
-            // SAFETY: plain queries on live fences.
-            views.release(|work| work.iter().all(|(fence, n)| unsafe { fence.GetCompletedValue() } >= *n))
-        };
-        drop(released);
+        super::activity::timed(super::activity::Count::SyncRetireNs, || {
+            let now = self.submitted_now();
+            let released = {
+                let mut views = self.raw_views.lock().unwrap_or_else(|e| e.into_inner());
+                views.stamp(now);
+                // SAFETY: plain queries on live fences.
+                views.release(|work| work.iter().all(|(fence, n)| unsafe { fence.GetCompletedValue() } >= *n))
+            };
+            drop(released);
+        });
         super::activity::add(super::activity::Count::SyncUs, started.elapsed().as_micros() as u64);
     }
 
