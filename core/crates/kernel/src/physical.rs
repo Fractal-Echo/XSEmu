@@ -160,6 +160,14 @@ static PHYSICAL: Mutex<Physical> = Mutex::new(Physical {
 
 const HOST_PAGE: u64 = 0x1000;
 
+static RDIAG: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+fn rd<T>(slot: usize, f: impl FnOnce() -> T) -> T {
+    let t = std::time::Instant::now();
+    let v = f();
+    RDIAG[slot].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    v
+}
+
 /// The protection the title sees on each host page of the 64 KiB page at `at`.
 fn seen(at: u64) -> [u32; 16] {
     let mut seen = [0; 16];
@@ -375,13 +383,15 @@ impl Physical {
                 self.unviewed.insert(view.page);
             }
         }
-        sections::remove(at, view.pages * PAGE);
+        rd(5, || sections::remove(at, view.pages * PAGE));
         // SAFETY: a view this module mapped over a placeholder at `at`.
-        let unmapped = unsafe {
+        let unmapped = rd(1, || unsafe {
             UnmapViewOfFile2(GetCurrentProcess(), MEMORY_MAPPED_VIEW_ADDRESS { Value: at as *mut c_void }, MEM_PRESERVE_PLACEHOLDER)
-        };
-        watch::replaced(at, view.pages * PAGE);
-        watch::unmapped(at, view.pages * PAGE);
+        });
+        rd(4, || {
+            watch::replaced(at, view.pages * PAGE);
+            watch::unmapped(at, view.pages * PAGE);
+        });
         if let Some((first, _)) = self.pool_of(view.page) {
             self.pools.get_mut(&first).expect("found").mapped -= 1;
             self.retire(first);
@@ -417,10 +427,11 @@ impl Physical {
         let section = HANDLE(self.pools[&first].section as *mut c_void);
         self.unmap(at)?;
         let len = pages * PAGE;
-        if placeholder_at(at)? != (at, len) {
+        if rd(2, || placeholder_at(at))? != (at, len) {
             // SAFETY: splits [at, at + len) off the placeholder holding it.
-            unsafe { VirtualFree(at as *mut c_void, len as usize, VIRTUAL_FREE_TYPE(MEM_RELEASE.0 | 0x2)) }.map_err(|_| last_error())?;
+            rd(2, || unsafe { VirtualFree(at as *mut c_void, len as usize, VIRTUAL_FREE_TYPE(MEM_RELEASE.0 | 0x2)) }).map_err(|_| last_error())?;
         }
+        let t3 = std::time::Instant::now();
         // SAFETY: replaces the placeholder at `at`, exactly `len` bytes, with a view of the page.
         let view = unsafe {
             MapViewOfFile3(
@@ -434,6 +445,7 @@ impl Physical {
                 None,
             )
         };
+        RDIAG[3].fetch_add(t3.elapsed().as_nanos() as u64, Ordering::Relaxed);
         if view.Value.is_null() {
             return Err(last_error());
         }
@@ -447,9 +459,11 @@ impl Physical {
         let pool = self.pools.get_mut(&first).expect("found");
         pool.mapped += 1;
         let section = Section { id: pool.id, handle: pool.section as isize, size: pool.pages * PAGE };
-        sections::insert(at, len, section, n * PAGE);
-        watch::replaced(at, len);
-        watch::mapped(at, len, page * PAGE);
+        rd(5, || sections::insert(at, len, section, n * PAGE));
+        rd(4, || {
+            watch::replaced(at, len);
+            watch::mapped(at, len, page * PAGE);
+        });
         Ok(())
     }
 
@@ -509,7 +523,8 @@ impl Physical {
             if view.map(|v| (v.page, v.cache)) == page {
                 continue;
             }
-            changed.push((at, view.map(|v| (v, seen(at)))));
+            RDIAG[7].fetch_add(1, Ordering::Relaxed);
+            changed.push((at, view.map(|v| (v, rd(0, || seen(at))))));
             let result = match page {
                 None => self.unmap(at).inspect(|_| unmapped += 1),
                 Some((page, cache)) => self.place(at, page, 1, host, cache).inspect(|_| mapped += 1),
@@ -972,8 +987,20 @@ pub fn release(base: u64, len: u64) -> bool {
 /// remap's pages given the host protection in `protect`, under one lock.
 pub fn remap(batch: &[Remap], protect: &[u32]) -> Result<(), RemapError> {
     let mut p = physical();
+    RDIAG.iter().for_each(|c| c.store(0, Ordering::Relaxed));
+    let t = std::time::Instant::now();
     let done = p.remap(batch, protect);
-    p.sweep();
+    rd(6, || p.sweep());
+    let total = t.elapsed().as_millis();
+    if total >= 50 {
+        let ms = |i: usize| RDIAG[i].load(Ordering::Relaxed) / 1_000_000;
+        eprintln!(
+            "xsemu-core: remap diag: {total} ms, {} pages asked, {} changed; ms seen {}, unmap os {}, placeholder {}, map os {}, watch {}, sections {}, sweep {}",
+            batch.iter().map(|r| r.pages).sum::<u64>(),
+            RDIAG[7].load(Ordering::Relaxed),
+            ms(0), ms(1), ms(2), ms(3), ms(4), ms(5), ms(6)
+        );
+    }
     drop(p);
     let (mapped, unmapped) = done?;
     pages::STATS.mapped.fetch_add(mapped, Ordering::Relaxed);
