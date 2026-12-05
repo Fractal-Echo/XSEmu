@@ -426,7 +426,7 @@ impl Pages {
 
     /// As [`Pages::take_written`] for every armed range at once: what it costs follows the pages
     /// written and those watched by their bytes, not how many ranges are armed. A shadow written
-    /// is armed again on the way, its writes already counted at its armed addresses.
+    /// is armed again on the way and let go of, its writes already counted at its armed addresses.
     pub fn take_all_written(&mut self, os: &impl Os) -> Vec<u64> {
         self.take(os, 0..u64::MAX)
     }
@@ -437,6 +437,9 @@ impl Pages {
         let shadows: Vec<u64> = self.written.range(range.clone()).copied().filter(|a| self.pages[a].arms == 0 && !self.held(*a)).collect();
         for at in shadows {
             self.guard(os, at);
+            if self.pages.get(&at).is_some_and(|p| p.state != State::Written) {
+                self.written.remove(&at);
+            }
         }
         let takes = |a: &u64| !self.held(*a) && self.pages[a].arms > 0;
         let mut taken: Vec<u64> = self.written.range(range.clone()).copied().filter(takes).collect();
@@ -1467,6 +1470,21 @@ mod tests {
         p.disarm(&fake, A, 0x1000);
         assert_eq!((fake.protection(A), fake.protection(B)), (Some(RW), Some(RW)), "disarmed written, both writable again");
         assert!(p.pages.is_empty() && p.written.is_empty());
+    }
+
+    #[test]
+    fn a_shadow_once_written_for_an_address_no_longer_watched_is_let_go_by_a_take() {
+        let (fake, mut p) = aliased();
+        p.arm(&fake, A, 0x1000);
+        p.arm(&fake, B, 0x1000);
+        assert!(p.fault(&fake, A));
+        p.disarm(&fake, B, 0x1000);
+        assert_eq!(fake.protection(B), Some(RO), "a shadow while A is watched");
+        assert_eq!(p.take_all_written(&fake), [A]);
+        assert!(p.written.is_empty(), "nothing is left for later takes to look at again");
+        assert!(p.fault(&fake, B));
+        assert_eq!(p.take_all_written(&fake), [A], "the shadow still watches for A");
+        assert!(p.written.is_empty());
     }
 
     #[test]

@@ -29,7 +29,8 @@ pub struct ProcessMemory {
     pub sections: u64,
     /// Private bytes in allocations outside the Core's ranges ([`crate::ranges`]).
     pub outside: u64,
-    /// The committed bytes of the process heaps among them.
+    /// The plain ones among them: all but the write-combined and uncached. The process heaps are
+    /// plain.
     pub heaps: u64,
 }
 
@@ -447,6 +448,10 @@ fn sample(probe: &mut crate::sys::Probe, waits: &mut Waits, places: &mut Places)
         commit_total: raw.system.commit_total,
         commit_limit: raw.system.commit_limit,
         pipeline_waits,
+        compiles: {
+            let c = crate::gpu::compiles();
+            verdict::Compiles { running: c.running, held: c.held, longest_s: c.oldest.map_or(0.0, |t| t.elapsed().as_secs_f32()) }
+        },
     });
 
     Snapshot {

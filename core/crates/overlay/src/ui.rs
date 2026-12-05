@@ -123,11 +123,19 @@ fn memory_summary(s: &Snapshot) -> String {
 fn verdict(ui: &mut Ui, s: &Snapshot) {
     let colour = match s.verdict.kind {
         Verdict::Balanced | Verdict::PresentLimited => GREEN,
-        Verdict::NoFrames | Verdict::ShaderCompiles | Verdict::ThreadBound | Verdict::CpuBound | Verdict::GpuBound => AMBER,
+        Verdict::NoFrames
+        | Verdict::ShaderCompiles
+        | Verdict::ThreadBound
+        | Verdict::CpuBound
+        | Verdict::GpuBound
+        | Verdict::FrameWaits => AMBER,
         Verdict::VramOverBudget | Verdict::RamPressure => RED,
     };
     ui.label(RichText::new(&s.verdict.headline).strong().size(16.0).color(colour));
     ui.label(RichText::new(&s.verdict.evidence).weak());
+    if !s.verdict.background.is_empty() {
+        ui.label(RichText::new(&s.verdict.background).weak());
+    }
 }
 
 fn frame_graph(ui: &mut Ui, s: &Snapshot, info: &FrameInfo) {

@@ -8,7 +8,7 @@
 //! a draw or dispatch is blocked on first, then the ones a skipped draw bound, then the ones a creation call made
 //! ahead, each kind first come first served. Plain Rust.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Instant;
@@ -354,12 +354,57 @@ fn first(mine: u8, mut waiting: impl Iterator<Item = u8>) -> bool {
     waiting.all(|w| w <= mine)
 }
 
-/// A driver compile let start, its place among the large ones given back when it is dropped.
-pub struct Admitted(bool);
+/// The driver compiles running, by when each started, and how many large ones wait at the gate: told to the
+/// telemetry as they change, for the verdict's background line.
+static RUNNING: Mutex<Running> = Mutex::new(Running { next: 0, started: BTreeMap::new(), held: 0 });
+
+struct Running {
+    next: u64,
+    started: BTreeMap<u64, Instant>,
+    held: u32,
+}
+
+impl Running {
+    fn publish(&self) {
+        xsemu_telemetry::gpu::set_compiles(xsemu_telemetry::gpu::Compiles {
+            running: self.started.len() as u32,
+            held: self.held,
+            oldest: self.started.values().next().copied(),
+        });
+    }
+
+    fn start(&mut self) -> u64 {
+        let id = self.next;
+        self.next += 1;
+        self.started.insert(id, Instant::now());
+        self.publish();
+        id
+    }
+
+    fn hold(&mut self, by: i32) {
+        self.held = self.held.saturating_add_signed(by);
+        self.publish();
+    }
+}
+
+fn running() -> std::sync::MutexGuard<'static, Running> {
+    RUNNING.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A driver compile let start: counted running until it is dropped, and with `large`, its place among the large ones
+/// given back then.
+pub struct Admitted {
+    large: bool,
+    id: u64,
+}
 
 impl Drop for Admitted {
     fn drop(&mut self) {
-        if self.0 {
+        let mut running = running();
+        running.started.remove(&self.id);
+        running.publish();
+        drop(running);
+        if self.large {
             LARGE.lock().unwrap_or_else(|e| e.into_inner()).running -= 1;
             LARGE_ENDED.notify_all();
         }
@@ -371,11 +416,12 @@ impl Drop for Admitted {
 /// one waiting is needed more ([`first`]), so a draw that comes to wait on a compile held back gets it next.
 pub fn admit(dxil: usize) -> Admitted {
     if dxil < LARGE_DXIL {
-        return Admitted(false);
+        return Admitted { large: false, id: running().start() };
     }
     let me = NEED.get();
     let mut large = LARGE.lock().unwrap_or_else(|e| e.into_inner());
     large.waiting.push(me);
+    running().hold(1);
     loop {
         let go = first(need_at(me), large.waiting.iter().map(|&w| need_at(w)))
             && xsemu_telemetry::sampler::try_latest().is_none_or(|s| s.system.available == 0 || room(s.system.available, large.running));
@@ -390,7 +436,9 @@ pub fn admit(dxil: usize) -> Admitted {
     large.running += 1;
     drop(large);
     LARGE_ENDED.notify_all();
-    Admitted(true)
+    let mut running = running();
+    running.hold(-1);
+    Admitted { large: true, id: running.start() }
 }
 
 /// Whether `available` bytes, less [`MEMORY_FLOOR`], hold the peak of each of `running` large compiles and one more.
@@ -466,9 +514,38 @@ pub fn describe() -> String {
         _ => "gpu.compile_threads".to_string(),
     };
     let queued = ahead + bound + blocking;
-    let held = HELD.load(Ordering::Relaxed);
-    let held = if held > 0 { format!("; large compiles held back for memory {held} times") } else { String::new() };
-    format!("{threads} threads ({size}), {busy} busy; {queued} queued: {blocking} a draw waits on, {bound} bound, {ahead} made ahead{held}")
+    let times = HELD.load(Ordering::Relaxed);
+    let times = if times > 0 { format!("; large compiles held back for memory {times} times") } else { String::new() };
+    format!(
+        "{threads} threads ({size}), {busy} busy; {queued} queued: {blocking} a draw waits on, {bound} bound, {ahead} made ahead; {}{times}",
+        gate()
+    )
+}
+
+/// The gate's state as the overlay says it: the driver compiles running and the longest, and the large ones it holds
+/// and why.
+fn gate() -> String {
+    let (running, held, oldest) = {
+        let r = running();
+        (r.started.len(), r.held, r.started.values().next().copied())
+    };
+    let longest = oldest.map_or(String::new(), |t| format!(" (longest {:.0} s)", t.elapsed().as_secs_f32()));
+    let large = LARGE.lock().unwrap_or_else(|e| e.into_inner()).running;
+    let available = xsemu_telemetry::sampler::try_latest().map_or(0, |s| s.system.available);
+    let gb = |b: u64| b as f64 / (1u64 << 30) as f64;
+    let why = match (held, available) {
+        (0, _) => String::new(),
+        (_, 0) => ": free RAM not known yet".to_string(),
+        (_, a) if !room(a, large) => format!(
+            ": {:.1} GB free RAM, below the {:.0} GB left to the PC and {:.1} GB for each of {} large and one more",
+            gb(a),
+            gb(MEMORY_FLOOR),
+            gb(LARGE_PEAK),
+            large
+        ),
+        (_, a) => format!(": behind ones a draw needs more ({:.1} GB free RAM)", gb(a)),
+    };
+    format!("{running} compiling{longest}, {large} of them large; {held} large held by the memory gate{why}")
 }
 
 #[cfg(test)]
@@ -531,6 +608,18 @@ mod tests {
         assert_eq!(large(), 1);
         drop((small, big));
         assert_eq!(large(), 0);
+    }
+
+    #[test]
+    fn each_compile_admitted_counts_running_for_the_telemetry_until_it_ends() {
+        let small = admit(LARGE_DXIL - 1);
+        let id = small.id;
+        assert!(running().started.contains_key(&id));
+        let told = xsemu_telemetry::gpu::compiles();
+        assert!(told.running >= 1 && told.oldest.is_some(), "told to the telemetry: {told:?}");
+        assert!(gate().contains("compiling (longest"), "{}", gate());
+        drop(small);
+        assert!(!running().started.contains_key(&id), "and no longer once it ends");
     }
 
     #[test]

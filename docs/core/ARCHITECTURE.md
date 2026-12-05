@@ -161,8 +161,8 @@ Every subsystem reports into `core/crates/telemetry`. The contract has four part
 | `telemetry` | RAM | Rings, histories |
 | `core.heap` | RAM | Anything else on the Rust heap |
 | `harness` | RAM and VRAM | The synthetic workload's memory |
-| `host.heaps` | RAM | Measured, never charged: the process heaps outside the Core's ranges, less the Core's own blocks in them (the title's Win32 heap and C runtime, the host DLLs') |
-| `host.driver` | RAM | Measured, never charged: private memory outside the Core's ranges and those heaps, which the GPU driver and the D3D12 runtime allocate on their own, and the host DLLs' writable data |
+| `host.heaps` | RAM | Measured, never charged: plain private memory outside the Core's ranges, less the Core's own blocks in the process heap: the process heaps (the title's Win32 heap and C runtime, the host DLLs', the driver's and the D3D12 runtime's small allocations), thread stacks and the host DLLs' writable data |
+| `host.driver` | RAM | Measured, never charged: write-combined and uncached private memory outside the Core's ranges, which the GPU driver allocates for the GPU to read |
 
 Title memory is split further by the console's own tags. Every console allocation carries an allocator id (the title's own range, the platform's range with graphics, audio, networking and others, and a middleware range) and an object type. The memory module keeps a sub-ledger of `title.heap` and `title.graphics` by allocator id and type, so the overlay can open "title.graphics" into "graphics: render targets, textures, command buffers".
 
@@ -172,7 +172,7 @@ How charges are made:
 - Explicit allocations (virtual memory, D3D12 heaps and resources, staging rings) call `ledger.charge(owner, bytes)` and keep the returned `Charge`, which gives the bytes back on drop. A charge can't be forgotten or freed twice.
 - The Rust heap goes through `TaggedAlloc`, the global allocator. It charges the owner of the current thread's scope (`owner_scope(Owner::ShaderCache)`), and keeps the owner in a 16-byte header so a free always credits the owner that allocated it, on whatever thread it happens. Default owner `core.heap`. Counters are per-owner relaxed atomics. There is no lock.
 - Every second the sampler reads the process's private bytes and working set (and DXGI's local and non-local usage) and fills the derived rows.
-- The Core's address ranges (xmem's reservations, regions, and the D3D12 buffers it maps and charges) are held as `telemetry::ranges::Span`s. Every 2 s the sampler walks the address space with `VirtualQuery`, counts the private memory in allocations no span meets, and takes the process heaps' committed bytes (`HeapSummary`) among it. That is `host.heaps` and `host.driver`, so the unnamed row is left with the Core's own slack. On one title (December 2026), 836 MB went unnamed: 436 MB of write-combined chunks the driver made as the title created D3D12 objects, 138 MB committed in a 1 GiB reservation made during D3D12 device creation, about 120 MB of other host chunks, and the process heap.
+- The Core's address ranges (xmem's reservations, regions, and the D3D12 buffers it maps and charges) are held as `telemetry::ranges::Span`s. Every 10 s a thread of the sampler's own (`telemetry/host`) walks the address space with `VirtualQuery`, counts the private memory in allocations no span meets, and splits it by protection: write-combined and uncached is `host.driver`, the plain rest `host.heaps`. The same pass takes the Toolhelp thread snapshot. Nothing in it holds a lock another thread waits on; `HeapSummary`, the heaps' figure until December 2026, holds each heap's lock while it counts, and late in a run that stalled every allocation in the process for seconds each pass. With those two figures, so the unnamed row is left with the Core's own slack. On one title (December 2026), 836 MB went unnamed: 436 MB of write-combined chunks the driver made as the title created D3D12 objects, 138 MB committed in a 1 GiB reservation made during D3D12 device creation, about 120 MB of other host chunks, and the process heap.
 
 ### 4.2 Threads have names and roles
 
@@ -192,13 +192,14 @@ One pure function over the last second of samples, with fixed thresholds, so it'
 1. VRAM over budget (DXGI local usage over the budget): the driver is paging, and nothing else matters until that's fixed.
 2. RAM pressure (available physical memory under 5% of total, or commit near the limit).
 3. GPU-bound: GPU busy over 90% of the frame interval.
-4. CPU-bound on one thread: a thread over 90% of one core. It names the thread and its role. A title thread and a Core thread are different problems, and the verdict says which.
+4. CPU-bound on one thread: a frame-path thread over 90% of one core. It names the thread and its role. A title thread and a Core thread are different problems, and the verdict says which. The frame path is the title's threads and the Core's that record, submit and present its work; compiles, audio, storage, telemetry, the window and the host's threads run beside the frames and are never named as their bottleneck.
 5. CPU-bound overall: all cores' mean load over 90%.
 6. Shader compiles: frames waiting on pipelines (counts from the shader module).
-7. Present-limited: the frame interval matches the refresh interval and nothing above holds. That means vsync, a frame cap, or a title that paces itself.
-8. Otherwise "balanced", with the largest of CPU or GPU named.
+7. Slow frames: a frame of 50 ms or more (or twice the pacing interval, if longer) names what holds most of it, even under 90%: the GPU if it is busy for at least half of the frame and more than any frame-path thread, else a frame-path thread busy for at least half a core, else "the frame path waits", with the GPU's share and the busiest frame-path thread as evidence.
+8. Present-limited: the frame interval matches the refresh interval and nothing above holds. That means vsync, a frame cap, or a title that paces itself.
+9. Otherwise "balanced", with the largest of the GPU or a frame-path thread named.
 
-The verdict carries its evidence (the numbers it decided on), and the overlay prints both.
+The verdict carries its evidence (the numbers it decided on), and the overlay prints both. A background line follows when something runs beside the frames: the shader compiles (running, held by the memory gate, the longest's age, as the gpu crate tells the telemetry) and each background thread over 90% of a core. The GPU panel's background compiles row says the gate's state: the compiles running and the longest, the large ones held, and why (free RAM against the floor and each large compile's peak, or a compile a draw needs more).
 
 ## 5. Memory model (16 GB RAM, 8 GB VRAM)
 

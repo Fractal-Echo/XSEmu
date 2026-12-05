@@ -639,8 +639,10 @@ pub(super) fn lower(cx: &mut Ctx<'_, '_>, op: Op, m: &Mimg) -> Result<()> {
     if clamped && bound.view != View::Read {
         return Err(Refusal::Form(op, CLAMP_BESIDE_REFUSED));
     }
+    cx.part("view index");
     let position = position(cx, &bound.place, RESOURCE_STRIDE);
     let read = cx.resource_index(position);
+    cx.part("coordinates");
     let leveled = coords + usize::from(op.name() == "image_load_mip" || lod == Some(Lod::Level));
     let comps = leveled + usize::from(clamped);
     let offset = sampled.is_some_and(|s| s.offset);
@@ -676,12 +678,14 @@ pub(super) fn lower(cx: &mut Ctx<'_, '_>, op: Op, m: &Mimg) -> Result<()> {
     };
     let sample_coords = if cube { 4 } else { coords };
     let undef = cx.b.module.undef(cx.t.i32);
+    cx.part("number format");
     let class = number_class(cx, m.srsrc);
     if let Some(a) = atomic(op) {
         let write = cx.write_view(position);
         let at: Vec<Value> = (0..3).map(|c| if c < coords { address[c] } else { undef }).collect();
         return image_atomic(cx, m, a, kind, write, class, &at);
     }
+    cx.part("level");
     let quad = matches!(sampled, Some(PLAIN | PLAIN_B | COMPARED)) && matches!(bound.view, View::WriteIfStoredAt(_));
     let level = match sampled {
         _ if sampled.is_some_and(|s| !s.gather && s.lod == Lod::Level) => Some(address[sample_coords]),
@@ -703,6 +707,7 @@ pub(super) fn lower(cx: &mut Ctx<'_, '_>, op: Op, m: &Mimg) -> Result<()> {
         }
         _ => None,
     };
+    cx.part("views");
     let (class, views, write) = views(cx, &bound, position, class, m, level, quad);
     let word3 = (!store && views.contains(&true)).then(|| cx.get(Slot::from(m.srsrc) + 3));
     let sampler = bound.sampler.as_ref().map(|at| sampler_of_bound(cx, at, compared));
@@ -728,6 +733,11 @@ pub(super) fn lower(cx: &mut Ctx<'_, '_>, op: Op, m: &Mimg) -> Result<()> {
     let mut results = Vec::new();
     for (&block, &(written, ty)) in blocks.iter().zip(&kinds) {
         cx.b.at(block);
+        cx.part(match (written, ty) {
+            (false, F32) => "float view",
+            (false, _) => "integer views",
+            (true, _) => "write view",
+        });
         let float = ty == F32;
         let index = if written { write.expect("a write view's index") } else { read };
         let view_kind = if written && cube { shape::TEXTURE_2D_ARRAY } else { kind };
@@ -810,6 +820,7 @@ pub(super) fn lower(cx: &mut Ctx<'_, '_>, op: Op, m: &Mimg) -> Result<()> {
         cx.b.br(join);
     }
     cx.b.at(join);
+    cx.part("result");
     let picked: Vec<Value> = (0..4)
         .filter(|c| !store && (gather.is_some() || m.dmask & (1 << c) != 0))
         .map(|c| cx.b.phi(cx.t.i32, results.iter().map(|(r, b)| (r[c], *b)).collect()))

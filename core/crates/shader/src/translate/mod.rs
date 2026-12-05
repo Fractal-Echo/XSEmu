@@ -438,6 +438,10 @@ fn translate_with(
         cx.dump = dump.to_vec();
         cx.known_word3 = known_word3;
         cx.known_runs = known_runs;
+        #[cfg(any(test, feature = "testing"))]
+        {
+            cx.lowered = crate::testing::accesses::tallying().then(Vec::new);
+        }
         cx.modes = float.at;
         cx.images = images;
         cx.follows = follows;
@@ -493,7 +497,14 @@ fn translate_with(
         if !cx.refused.0.is_empty() {
             return Err(std::mem::take(&mut cx.refused));
         }
-        cx.b.finish()
+        #[cfg(any(test, feature = "testing"))]
+        let lowered = cx.lowered.take();
+        let main = cx.b.finish();
+        #[cfg(any(test, feature = "testing"))]
+        if let (Some(lowered), Some(body)) = (&lowered, &m.function(main).body) {
+            crate::testing::accesses::tally(body, lowered);
+        }
+        main
     };
     let mut entry = match (&pixel, &vertex) {
         _ if let Some(m) = &mesh => {
@@ -715,7 +726,18 @@ const RN: &[Attr] = &[Attr::NoUnwind, Attr::ReadNone];
 const RO: &[Attr] = &[Attr::NoUnwind, Attr::ReadOnly];
 const NU: &[Attr] = &[Attr::NoUnwind];
 
+/// What one console instruction (block and index) was lowered to, for the compile lever's tallies: the instructions
+/// made from it, by id, and where each named part of its lowering starts ([`Ctx::part`]).
+pub(crate) struct Lowered {
+    pub at: (usize, usize),
+    pub op: &'static str,
+    pub insts: std::ops::Range<u32>,
+    pub parts: Vec<(u32, &'static str)>,
+}
+
 pub(crate) struct Ctx<'m, 'p> {
+    /// Each console instruction's [`Lowered`], kept only while the compile lever tallies them.
+    pub(crate) lowered: Option<Vec<Lowered>>,
     /// The V# word 3 a bind read for each buffer access (block, instruction) whose V# is read from one place.
     known_word3: HashMap<(usize, usize), u32>,
     /// Registers that read as constants while the current instruction lowers: a known V#'s word 3.
@@ -846,6 +868,7 @@ impl<'m, 'p> Ctx<'m, 'p> {
             sub: 0,
             deferred: None,
             refused: Refusals::default(),
+            lowered: None,
             known_word3: HashMap::new(),
             known: None,
             known_runs: HashMap::new(),
@@ -863,6 +886,14 @@ impl<'m, 'p> Ctx<'m, 'p> {
             lds_bytes: 0,
             lds: None,
             vgprs: 256,
+        }
+    }
+
+    /// Names the part of the current instruction's lowering that starts here, for the compile lever's tallies.
+    pub(super) fn part(&mut self, name: &'static str) {
+        let at = self.b.made();
+        if let Some(l) = self.lowered.as_mut().and_then(|l| l.last_mut()) {
+            l.parts.push((at, name));
         }
     }
 
@@ -1152,14 +1183,14 @@ impl<'m, 'p> Ctx<'m, 'p> {
             self.index = index;
             next += u32::from(inst.words);
             self.next = next;
-            #[cfg(any(test, feature = "testing"))]
-            let before = crate::testing::OP_COSTS_ON.load(std::sync::atomic::Ordering::Relaxed).then(|| self.b.emitted());
+            let first = self.b.made();
+            if let Some(l) = &mut self.lowered {
+                l.push(Lowered { at: (i, index), op: inst.op.name(), insts: first..first, parts: Vec::new() });
+            }
             let lowered = self.inst(inst);
-            #[cfg(any(test, feature = "testing"))]
-            if let Some(before) = before {
-                let mut costs = crate::testing::OP_COSTS.lock().unwrap_or_else(|e| e.into_inner());
-                let c = costs.entry(inst.op.name()).or_default();
-                *c = (c.0 + 1, c.1 + self.b.emitted().saturating_sub(before) as u64);
+            let end = self.b.made();
+            if let Some(l) = self.lowered.as_mut().and_then(|l| l.last_mut()) {
+                l.insts.end = end;
             }
             if let Err(e) = lowered {
                 self.refused.add(e);
