@@ -365,6 +365,30 @@ fn read_process() -> ProcessMemory {
 
 /// Diagnostics (a diag branch): the write-combined and uncached private regions outside the Core's ranges, by size,
 /// and the allocations holding them.
+/// The WC/uncached private bytes outside the Core's ranges: what `host.driver` counts.
+pub fn driver_bytes() -> u64 {
+    let spans = crate::ranges::held();
+    let mut total = 0u64;
+    let mut at = 0u64;
+    loop {
+        if let Some(end) = spans.end_of(at) {
+            at = end;
+            continue;
+        }
+        let mut m = MEMORY_BASIC_INFORMATION::default();
+        // SAFETY: queries this process's own address space into `m`.
+        if unsafe { VirtualQuery(Some(at as *const c_void), &mut m, size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 {
+            break;
+        }
+        let size = m.RegionSize as u64;
+        if m.State == MEM_COMMIT && m.Type == MEM_PRIVATE && m.Protect.0 & (PAGE_WRITECOMBINE.0 | PAGE_NOCACHE.0) != 0 {
+            total += size;
+        }
+        at = m.BaseAddress as u64 + size;
+    }
+    total
+}
+
 pub fn driver_regions() -> String {
     let spans = crate::ranges::held();
     let edges: [u64; 7] = [64 << 10, 256 << 10, 1 << 20, 4 << 20, 16 << 20, 64 << 20, u64::MAX];

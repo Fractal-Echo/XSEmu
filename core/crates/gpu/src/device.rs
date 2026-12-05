@@ -84,7 +84,12 @@ impl Gpu {
         let queue: ID3D12CommandQueue = unsafe { device.CreateCommandQueue(&queue_desc)? };
         // SAFETY: a direct queue supports timestamps.
         let timestamp_hz = unsafe { queue.GetTimestampFrequency()? };
-        Ok(Arc::new(Gpu { factory, adapter: adapter.cast()?, device, queue, info: info(&desc), luid: desc.AdapterLuid, timestamp_hz }))
+        let adapter3: IDXGIAdapter3 = adapter.cast()?;
+        #[cfg(windows)]
+        if std::env::var_os("XSEMU_DIAG_DRIVER").is_some() {
+            driver_probe(&device, &queue, &adapter3);
+        }
+        Ok(Arc::new(Gpu { factory, adapter: adapter3, device, queue, info: info(&desc), luid: desc.AdapterLuid, timestamp_hz }))
     }
 
     pub fn memory(&self) -> GpuMemory {
@@ -128,4 +133,102 @@ fn info(desc: &DXGI_ADAPTER_DESC1) -> AdapterInfo {
         vendor_id: desc.VendorId,
         dedicated_vram: desc.DedicatedVideoMemory as u64,
     }
+}
+
+/// Diag: what the driver adds in WC/uncached private memory and in DXGI's local and non-local
+/// usage for each kind of GPU-only object, made, used once on the GPU, then released.
+#[cfg(windows)]
+fn driver_probe(device: &ID3D12Device, queue: &ID3D12CommandQueue, adapter: &IDXGIAdapter3) {
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+    let read = |group| {
+        let mut m = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+        // SAFETY: node 0 of a valid adapter.
+        unsafe { adapter.QueryVideoMemoryInfo(0, group, &mut m) }.map(|_| m.CurrentUsage).unwrap_or_default() as i64
+    };
+    let now = || (xsemu_telemetry::driver_bytes() as i64, read(DXGI_MEMORY_SEGMENT_GROUP_LOCAL), read(DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL));
+    let mut last = now();
+    let mut step = |what: &str| {
+        let n = now();
+        eprintln!(
+            "xsemu-core: driver probe: {what}: driver {:+} MB, local {:+} MB, nonlocal {:+} MB",
+            (n.0 - last.0) >> 20,
+            (n.1 - last.1) >> 20,
+            (n.2 - last.2) >> 20
+        );
+        last = n;
+    };
+    step("start");
+    let tex = |flags: D3D12_RESOURCE_FLAGS| D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: 2048,
+        Height: 2048,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Flags: flags,
+        ..Default::default()
+    };
+    let default = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+    let committed = |desc: &D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES| -> Option<ID3D12Resource> {
+        let mut r: Option<ID3D12Resource> = None;
+        // SAFETY: valid descriptions and out pointer.
+        unsafe { device.CreateCommittedResource(&default, D3D12_HEAP_FLAG_NONE, desc, state, None, &mut r) }.ok()?;
+        r
+    };
+    let plain: Vec<ID3D12Resource> =
+        (0..16).filter_map(|_| committed(&tex(D3D12_RESOURCE_FLAG_NONE), D3D12_RESOURCE_STATE_COMMON)).collect();
+    step(&format!("{} committed textures 2048x2048 RGBA8 (256 MB)", plain.len()));
+    let targets: Vec<ID3D12Resource> =
+        (0..16).filter_map(|_| committed(&tex(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET), D3D12_RESOURCE_STATE_COPY_DEST)).collect();
+    step(&format!("{} committed render targets 2048x2048 RGBA8 (256 MB)", targets.len()));
+    let mut heap: Option<ID3D12Heap> = None;
+    let hd =
+        D3D12_HEAP_DESC { SizeInBytes: 256 << 20, Properties: default, Alignment: 0, Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES };
+    // SAFETY: a valid description.
+    let _ = unsafe { device.CreateHeap(&hd, &mut heap) };
+    step("one 256 MB default heap");
+    let placed: Vec<ID3D12Resource> = heap
+        .as_ref()
+        .map(|h| {
+            (0..16u64)
+                .filter_map(|i| {
+                    let mut r: Option<ID3D12Resource> = None;
+                    // SAFETY: valid heap, offset inside it and description.
+                    unsafe {
+                        device.CreatePlacedResource(h, i << 24, &tex(D3D12_RESOURCE_FLAG_NONE), D3D12_RESOURCE_STATE_COMMON, None, &mut r)
+                    }
+                    .ok()?;
+                    r
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    step(&format!("{} placed textures in it", placed.len()));
+    let buffers: Vec<ID3D12Resource> =
+        (0..16).filter_map(|_| crate::d3d::buffer(device, D3D12_HEAP_TYPE_DEFAULT, 16 << 20, D3D12_RESOURCE_STATE_COMMON).ok()).collect();
+    step(&format!("{} committed default buffers (256 MB)", buffers.len()));
+    // SAFETY: a valid device; the list copies between the textures made above, then the queue is waited on.
+    unsafe {
+        if let (Ok(allocator), Ok(fence)) = (
+            device.CreateCommandAllocator::<ID3D12CommandAllocator>(D3D12_COMMAND_LIST_TYPE_DIRECT),
+            device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE),
+        ) && let Ok(list) =
+            device.CreateCommandList::<_, _, ID3D12GraphicsCommandList>(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)
+        {
+            for (a, b) in plain.iter().zip(&targets) {
+                list.CopyResource(b, a);
+            }
+            let _ = list.Close();
+            if let Ok(l) = list.cast::<ID3D12CommandList>() {
+                queue.ExecuteCommandLists(&[Some(l)]);
+            }
+            let _ = queue.Signal(&fence, 1);
+            let _ = fence.SetEventOnCompletion(1, windows::Win32::Foundation::HANDLE::default());
+        }
+    }
+    step("after copying each texture into a target on the GPU");
+    drop((plain, targets, placed, heap, buffers));
+    step("after releasing them all");
 }

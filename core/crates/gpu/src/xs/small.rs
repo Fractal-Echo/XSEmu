@@ -259,8 +259,10 @@ mod win {
                 Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES,
             };
             let mut heap: Option<ID3D12Heap> = None;
+            let drv0 = crate::xs::resource::diag_drv_before();
             // SAFETY: a valid device and heap description.
             unsafe { device.CreateHeap(&desc, &mut heap)? };
+            crate::xs::resource::diag_drv_after(2, drv0, HEAP);
             let heap = heap.ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))?;
             let mut units = Units::new();
             let first = units.take(count).expect("a fresh heap holds any small texture");

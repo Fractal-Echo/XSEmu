@@ -741,6 +741,41 @@ fn diag_kind(b: &Backing) -> usize {
     }
 }
 
+pub static DIAG_DRV: [std::sync::atomic::AtomicI64; 12] = [const { std::sync::atomic::AtomicI64::new(0) }; 12];
+
+pub(super) fn diag_drv_before() -> Option<u64> {
+    #[cfg(windows)]
+    if (0..4).map(|k| DIAG_DRV[3 * k].load(Ordering::Relaxed)).sum::<i64>() < 6000 {
+        return Some(xsemu_telemetry::driver_bytes());
+    }
+    None
+}
+
+pub(super) fn diag_drv_after(kind: usize, before: Option<u64>, size: u64) {
+    #[cfg(windows)]
+    if let Some(b) = before {
+        let now = xsemu_telemetry::driver_bytes();
+        DIAG_DRV[3 * kind].fetch_add(1, Ordering::Relaxed);
+        DIAG_DRV[3 * kind + 1].fetch_add(size as i64, Ordering::Relaxed);
+        DIAG_DRV[3 * kind + 2].fetch_add(now as i64 - b as i64, Ordering::Relaxed);
+    }
+    #[cfg(not(windows))]
+    let _ = (kind, before, size);
+}
+
+pub fn diag_drv_line() -> String {
+    let names = ["committed", "placed-committed", "small heaps", "tile heaps"];
+    let parts: Vec<String> = names
+        .iter()
+        .enumerate()
+        .map(|(k, n)| {
+            let g = |i: usize| DIAG_DRV[3 * k + i].load(Ordering::Relaxed);
+            format!("{n} {} ({:+} MB driver for {} MB)", g(0), g(2) >> 20, g(1) >> 20)
+        })
+        .collect();
+    format!("driver per create: {}", parts.join(", "))
+}
+
 pub fn diag_line() -> String {
     let g = |i: usize| DIAG_LIVE[i].load(Ordering::Relaxed);
     let names = ["mapped", "title", "address", "block", "title-range", "small", "runs", "unplaced", "reserved"];
@@ -1240,6 +1275,7 @@ impl Resource {
             ));
         }
         let mut r: Option<ID3D12Resource> = None;
+        let drv0 = diag_drv_before();
         let default = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
         // SAFETY: valid descriptions and out pointer.
         unsafe {
@@ -1280,6 +1316,7 @@ impl Resource {
             }
         };
         let vram = charge(vram_owner(&desc), Domain::Vram, size);
+        diag_drv_after(0, drv0, size);
         let r = Self::make(device, host, desc, address, false, heap, heap_flags, backing, Some(vram), state);
         Ok(r)
     }
@@ -1357,6 +1394,7 @@ impl Resource {
                 Self::make(device, host, desc, address, false, heap, D3D12_HEAP_FLAG_NONE, Backing::Reserved(reserved), None, state)
             }
             None => {
+                let drv0 = diag_drv_before();
                 let mut r: Option<ID3D12Resource> = None;
                 let clear = host_clear(clear, &desc, &host_desc);
                 // SAFETY: valid descriptions and out pointer.
@@ -1374,6 +1412,7 @@ impl Resource {
                 // SAFETY: a valid device and description.
                 let size = unsafe { gpu.GetResourceAllocationInfo(0, &[host_desc]) }.SizeInBytes;
                 let vram = charge(vram_owner(&desc), Domain::Vram, size);
+                diag_drv_after(1, drv0, size);
                 Self::make(device, host, desc, address, false, heap, D3D12_HEAP_FLAG_NONE, Backing::TitleRange, Some(vram), state)
             }
         };

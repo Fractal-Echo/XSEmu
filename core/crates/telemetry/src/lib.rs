@@ -18,7 +18,7 @@ pub mod ranges;
 pub mod sampler;
 mod sys;
 #[cfg(windows)]
-pub use sys::driver_regions;
+pub use sys::{driver_bytes, driver_regions};
 pub mod thread;
 pub mod verdict;
 

@@ -5,7 +5,7 @@ mod windows;
 #[cfg(windows)]
 pub(crate) use self::windows::{Probe, close_thread, current_thread, current_tid, duplicate_thread, module_at};
 #[cfg(windows)]
-pub use self::windows::driver_regions;
+pub use self::windows::{driver_bytes, driver_regions};
 
 #[cfg(target_os = "linux")]
 mod linux;

@@ -262,20 +262,31 @@ pub fn start() {
             let dg: Vec<u64> = xsemu_memory::watch::DIAG.iter().map(|a| a.load(Ordering::Relaxed)).collect();
             eprintln!("xsemu-core: take diag: {dg:?}");
             let owners: Vec<String> = xsemu_telemetry::sampler::try_latest()
-                .map(|s| s.owners.iter().filter(|r| r.bytes > 64 << 20).map(|r| format!("{} {} {}", r.owner.label(), r.domain.label(), r.bytes >> 20)).collect())
+                .map(|s| {
+                    s.owners
+                        .iter()
+                        .filter(|r| r.bytes > 64 << 20)
+                        .map(|r| format!("{} {} {}", r.owner.label(), r.domain.label(), r.bytes >> 20))
+                        .collect()
+                })
                 .unwrap_or_default();
             #[cfg(windows)]
             #[cfg(windows)]
             let a = |i: usize| super::allocator::DIAG_ALLOCATORS[i].load(Ordering::Relaxed);
             #[cfg(windows)]
+            let gm = xsemu_telemetry::sampler::try_latest().and_then(|s| s.gpu_memory);
+            #[cfg(windows)]
             let census = format!(
-                "{}; allocators {} direct, {} compute, {} copy, host lists made {}; {}",
+                "{}; allocators {} direct, {} compute, {} copy, host lists made {}; {}; {}; GPU memory local {} MB, nonlocal {} MB",
                 super::resource::diag_line(),
                 a(0),
                 a(1),
                 a(2),
                 a(3),
-                xsemu_telemetry::driver_regions()
+                xsemu_telemetry::driver_regions(),
+                super::resource::diag_drv_line(),
+                gm.map_or(0, |m| m.local_usage >> 20),
+                gm.map_or(0, |m| m.nonlocal_usage >> 20)
             );
             #[cfg(not(windows))]
             let census = String::new();
