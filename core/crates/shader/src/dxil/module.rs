@@ -703,7 +703,17 @@ impl Builder<'_> {
     }
 
     pub fn finish(mut self) -> FuncId {
+        #[cfg(any(test, feature = "testing"))]
+        let on = crate::testing::OP_COSTS_ON.load(std::sync::atomic::Ordering::Relaxed);
+        #[cfg(any(test, feature = "testing"))]
+        if on {
+            crate::testing::tally_kinds(self.module, &self.body, "pre ");
+        }
         super::simplify::simplify(self.module, &mut self.body);
+        #[cfg(any(test, feature = "testing"))]
+        if on {
+            crate::testing::tally_kinds(self.module, &self.body, "");
+        }
         let name = self.module.functions[self.func.0 as usize].name.clone();
         self.module.functions[self.func.0 as usize].body = Some(self.body);
         super::simplify::drop_unused_declarations(self.module);
