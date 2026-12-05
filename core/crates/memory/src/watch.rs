@@ -428,10 +428,13 @@ impl Pages {
     fn take(&mut self, os: &impl Os, range: std::ops::Range<u64>) -> Vec<u64> {
         let _scope = owner_scope(Owner::CoreHeap);
         self.settle();
+        let d0 = std::time::Instant::now();
         let shadows: Vec<u64> = self.written.range(range.clone()).copied().filter(|a| self.pages[a].arms == 0 && !self.held(*a)).collect();
+        WDIAG[6].fetch_add(shadows.len() as u64, Ordering::Relaxed);
         for at in shadows {
             self.guard(os, at);
         }
+        wd(0, d0);
         let takes = |a: &u64| !self.held(*a) && self.pages[a].arms > 0;
         let mut taken: Vec<u64> = self.written.range(range.clone()).copied().filter(takes).collect();
         let compared: Vec<u64> = self.compared.range(range.clone()).copied().filter(takes).collect();
@@ -444,6 +447,8 @@ impl Pages {
             self.logged_runs = runs(&self.logged);
             self.runs_stale = false;
         }
+        let d1 = std::time::Instant::now();
+        WDIAG[4].fetch_add(self.logged_runs.len() as u64, Ordering::Relaxed);
         let (mut reported, mut lost) = (Vec::new(), BTreeSet::new());
         let mut kept = Vec::with_capacity(self.logged_runs.len());
         for run in std::mem::take(&mut self.logged_runs) {
@@ -455,6 +460,7 @@ impl Pages {
             let whole = part == run;
             let (mut pending, mut pieces) = (vec![part], Vec::new());
             while let Some(r) = pending.pop() {
+                WDIAG[5].fetch_add(1, Ordering::Relaxed);
                 match os.peek_log(r.start, r.end - r.start) {
                     Some(w) => {
                         reported.extend(w);
@@ -476,6 +482,8 @@ impl Pages {
                 kept.push(run);
             }
         }
+        wd(1, d1);
+        let d2 = std::time::Instant::now();
         kept.sort_unstable_by_key(|r| r.start);
         self.logged_runs = kept;
         // A lost page left out of the runs that this take doesn't arm again (one the Core is
@@ -514,6 +522,8 @@ impl Pages {
             }
             self.guard(os, at);
         }
+        wd(2, d2);
+        WDIAG[7].fetch_add(taken.len() as u64, Ordering::Relaxed);
         self.publish();
         taken
     }
@@ -743,7 +753,40 @@ fn titles_own(start: u64, len: u64) -> bool {
 /// [`Pages::take_all_written`] for the process's tracker.
 #[cfg(windows)]
 pub fn take_all_written() -> Vec<u64> {
-    timed(|| with(|p| p.take_all_written(&windows_os::Host)))
+    let d = std::time::Instant::now();
+    let r = timed(|| {
+        let mut pages = PAGES.lock().unwrap_or_else(|e| e.into_inner());
+        wd(3, d);
+        pages.get_or_insert_with(|| Pages { global: true, ..Pages::default() }).take_all_written(&windows_os::Host)
+    });
+    wdiag_print();
+    r
+}
+
+pub static WDIAG: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+fn wd(i: usize, since: std::time::Instant) {
+    WDIAG[i].fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
+}
+static WDIAG_AT: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+fn wdiag_print() {
+    let mut at = WDIAG_AT.lock().unwrap_or_else(|e| e.into_inner());
+    let now = std::time::Instant::now();
+    if at.is_some_and(|t| now.duration_since(t).as_secs() < 10) {
+        return;
+    }
+    *at = Some(now);
+    let v: Vec<u64> = WDIAG.iter().map(|a| a.swap(0, Ordering::Relaxed)).collect();
+    eprintln!(
+        "xsemu-core: watch diag: ms shadows {} ({} pages), peeks {} ({} runs seen, {} calls), rest {} ({} taken), waiting for the lock {}",
+        v[0] / 1000,
+        v[6],
+        v[1] / 1000,
+        v[4],
+        v[5],
+        v[2] / 1000,
+        v[7],
+        v[3] / 1000
+    );
 }
 
 /// A write of the Core's own that won't fault (the kernel's, for a `ReadFile` into title
