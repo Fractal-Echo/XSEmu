@@ -576,3 +576,13 @@ fn single_sample_color_has_no_msaa_tile() {
     assert_eq!(p.color_samples(), 1);
     assert!(p.multisample_tile().is_none());
 }
+
+#[test]
+fn a_formats_element_bytes_say_which_views_of_it_are_recasts() {
+    assert_eq!(format_element_bytes(42), Some(4), "R32_UINT");
+    assert_eq!(format_element_bytes(67), Some(4), "R9G9B9E5_SHAREDEXP");
+    assert_eq!(format_element_bytes(10), Some(8), "R16G16B16A16_FLOAT");
+    assert_eq!(format_element_bytes(71), Some(8), "BC1_UNORM");
+    assert_eq!(format_element_bytes(61), Some(1), "R8_UNORM");
+    assert_eq!(format_element_bytes(0), None);
+}

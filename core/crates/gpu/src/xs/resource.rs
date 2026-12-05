@@ -1837,6 +1837,11 @@ unsafe extern "system" fn map(p: This, subresource: u32, _read: *const c_void, o
             // SAFETY: the title's out pointer.
             unsafe { *out = r.address as *mut c_void };
         }
+        // SAFETY: the title's read range (begin and end), null for all of it.
+        let reads = _read.is_null() || matches!(unsafe { _read.cast::<[usize; 2]>().read_unaligned() }, [begin, end] if end > begin);
+        if reads && r.desc.Flags.0 & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0 | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0) != 0 {
+            super::activity::add(super::activity::Count::GpuWrittenMaps, 1);
+        }
         S_OK
     })();
     // SAFETY: the title's inputs, read only to describe a failure.

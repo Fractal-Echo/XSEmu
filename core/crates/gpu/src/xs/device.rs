@@ -112,6 +112,18 @@ pub struct Device {
 
 const _: () = assert!(size_of::<DeviceFields>() == 0x58 - 0x10);
 
+/// How a placed raw view's `view` description differs from the texture `there` at its address: a recast when only the
+/// format differs, to one of the same element size.
+fn view_census(there: &D3D12_RESOURCE_DESC, view: &D3D12_RESOURCE_DESC) -> super::activity::Count {
+    let bytes = |d: &D3D12_RESOURCE_DESC| crate::formats::xg_layout::format_element_bytes(d.Format.0 as u32);
+    let same_but_format = desc_key(&D3D12_RESOURCE_DESC { Format: view.Format, ..*there }) == desc_key(view);
+    if same_but_format && bytes(there).is_some() && bytes(there) == bytes(view) {
+        super::activity::Count::RecastViews
+    } else {
+        super::activity::Count::OtherViews
+    }
+}
+
 /// A resource description's fields, packed without its padding, which holds whatever the title's memory had there.
 fn desc_key(d: &D3D12_RESOURCE_DESC) -> Desc {
     [
@@ -167,9 +179,13 @@ impl Device {
         let mut views = self.raw_views.lock().unwrap_or_else(|e| e.into_inner());
         // A view of a texture made there as it describes, the title's own or one made for a view before, sees that
         // texture, whose writes it must see: it's used again, after any placed over it since.
-        if !buffer && let Some(r) = super::resource::texture_at(address).filter(|r| desc_key(&r.inner.desc) == key) {
-            self.fills.touch(&r.inner);
-            return;
+        if !buffer && let Some(r) = super::resource::texture_at(address) {
+            let there = &r.inner.desc;
+            if desc_key(there) == key {
+                self.fills.touch(&r.inner);
+                return;
+            }
+            super::activity::add(view_census(there, desc), 1);
         }
         if views.holds(address, &key, buffer) {
             return;

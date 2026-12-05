@@ -76,9 +76,17 @@ pub enum Count {
     KeptFromGpu,
     /// Host commands refused because they would write title memory the title gave no GPU access.
     WritesRefused,
+    /// Direct dispatches with more than 65,535 groups along an axis, past what the host takes.
+    OversizedDispatch,
+    /// `Map`s of render-target or unordered-access textures that read: the GPU's writes to them stay in VRAM.
+    GpuWrittenMaps,
+    /// Placed raw views of a texture's address that read it as another format of the same element size, and those
+    /// that describe it another way: each sees a texture of the Core's own over title memory, not the one there.
+    RecastViews,
+    OtherViews,
 }
 
-const COUNTS: usize = Count::WritesRefused as usize + 1;
+const COUNTS: usize = Count::OtherViews as usize + 1;
 /// The counters kept in microseconds and logged in milliseconds.
 const MICROS: [Count; 4] = [Count::FillTakeUs, Count::FillUntileUs, Count::FillUs, Count::SyncUs];
 /// The counters kept in nanoseconds and logged in milliseconds.
@@ -120,6 +128,10 @@ const NAMES: [&str; COUNTS] = [
     "KiB copied for depth shadows",
     "title pages kept from the GPU",
     "host writes refused outside GPU memory",
+    "dispatches over 65535 groups",
+    "maps of GPU-written textures",
+    "raw views recasting a texture's format",
+    "raw views describing a texture another way",
 ];
 /// How often the counters are logged.
 pub const PERIOD: Duration = Duration::from_secs(10);

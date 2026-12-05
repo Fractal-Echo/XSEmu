@@ -90,6 +90,11 @@ fn tail_offset_64k(index: u32, tile_width: u32, tile_height: u32) -> u32 {
     tail_offset_bits(x, y, 0)
 }
 
+/// Bytes per storage element of a format: a texel, or a 4×4 block for BC formats.
+pub fn format_element_bytes(format: u32) -> Option<u32> {
+    format_class(format).map(|(_, bytes, _, _)| bytes)
+}
+
 /// Block edge, storage element bytes and 4 KiB tile shape of a format. A
 /// block-compressed element is one 4×4 block of eight or sixteen bytes.
 fn format_class(format: u32) -> Option<(u32, u32, u32, u32)> {

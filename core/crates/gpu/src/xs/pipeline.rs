@@ -1555,6 +1555,9 @@ unsafe extern "system" fn set_pipeline_state(p: List, pipeline: *mut c_void) {
 fn dispatch_with(p: List, site: &'static str, groups: impl FnOnce([u32; 3]) -> [u32; 3]) {
     let issue = |l: &ID3D12GraphicsCommandList, threads| {
         let [x, y, z] = groups(threads);
+        if x.max(y).max(z) > 65_535 {
+            super::activity::add(super::activity::Count::OversizedDispatch, 1);
+        }
         // SAFETY: a recording host list.
         unsafe { l.Dispatch(x, y, z) };
         super::call_times::Shape::Groups([x, y, z])
