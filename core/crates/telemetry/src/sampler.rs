@@ -378,9 +378,12 @@ fn thread_name(t: &crate::sys::RawThread, named: Option<&thread::Named>, places:
     }
 }
 
+pub static DIAG_THREADS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 fn sample(probe: &mut crate::sys::Probe, waits: &mut Waits, places: &mut Places) -> Snapshot {
     let started = Instant::now();
     let raw = probe.sample();
+    let probe_us = started.elapsed().as_micros();
     let names = thread::registered();
     let mut threads: Vec<ThreadLoad> = raw
         .threads
@@ -449,6 +452,16 @@ fn sample(probe: &mut crate::sys::Probe, waits: &mut Waits, places: &mut Places)
         pipeline_waits,
     });
 
+    let total_us = started.elapsed().as_micros();
+    if total_us > 50_000 {
+        let t = DIAG_THREADS.load(Ordering::Relaxed);
+        eprintln!(
+            "xsemu-core: sampler diag: sample {total_us} us, probe {probe_us} us (threads {} us for {}), threads {}",
+            t / 1000,
+            t % 1000,
+            threads.len()
+        );
+    }
     Snapshot {
         cores: raw.cores,
         threads,

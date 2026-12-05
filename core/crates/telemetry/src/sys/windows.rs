@@ -91,7 +91,10 @@ impl Probe {
         let cores_now = read_cores();
         let cores = cores_now.iter().enumerate().map(|(i, c)| core_load(self.cores.get(i).copied().unwrap_or(*c), *c)).collect();
         let before: HashMap<u32, u64> = self.threads.iter().map(|(t, x)| (*t, x.cycles)).collect();
+        let tr = Instant::now();
         self.refresh_threads();
+        crate::sampler::DIAG_THREADS
+            .store(tr.elapsed().as_micros() as u64 * 1000 + self.threads.len() as u64 % 1000, std::sync::atomic::Ordering::Relaxed);
         let threads = self
             .threads
             .iter()
@@ -337,7 +340,13 @@ fn private_image(protect: u32) -> bool {
 /// The private bytes of the allocations that meet none of the Core's ranges (host DLLs' writable
 /// data among them), and the committed bytes of the process heaps outside them.
 fn read_host() -> (u64, u64) {
+    let t0 = Instant::now();
     let spans = crate::ranges::held();
+    let held_us = t0.elapsed().as_micros();
+    let held_n = spans.count();
+    let t1 = Instant::now();
+    let mut regions = 0u64;
+    let mut by_alloc: HashMap<u64, (u64, u64, u32)> = HashMap::new();
     let mut outside = 0;
     let mut close = |(base, end, private): (u64, u64, u64)| {
         if private > 0 && !spans.meet(base, end) {
@@ -357,6 +366,12 @@ fn read_host() -> (u64, u64) {
             break;
         }
         let end = m.BaseAddress as u64 + m.RegionSize as u64;
+        regions += 1;
+        if m.State != MEM_FREE {
+            let e = by_alloc.entry(m.AllocationBase as u64).or_insert((0, 0, m.Type.0));
+            e.0 += 1;
+            e.1 += m.RegionSize as u64;
+        }
         if m.State != MEM_FREE {
             if m.AllocationBase as u64 != allocation.0 {
                 close(allocation);
@@ -370,6 +385,8 @@ fn read_host() -> (u64, u64) {
         at = end;
     }
     close(allocation);
+    let walk_us = t1.elapsed().as_micros();
+    let t2 = Instant::now();
     let mut handles = vec![HANDLE::default(); 64];
     let count = loop {
         // SAFETY: fills at most `handles.len()` handles and returns how many heaps there are.
@@ -389,6 +406,27 @@ fn read_host() -> (u64, u64) {
             if unsafe { HeapSummary(h, 0, &mut s) }.as_bool() { s.cbCommitted as u64 } else { 0 }
         })
         .sum();
+    let heaps_us = t2.elapsed().as_micros();
+    let mut top: Vec<(u64, (u64, u64, u32))> = by_alloc.iter().map(|(&b, &v)| (b, v)).collect();
+    top.sort_by_key(|(_, v)| std::cmp::Reverse(v.0));
+    let types = by_alloc.values().fold([0u64; 3], |mut a, v| {
+        let k = match v.2 {
+            0x20000 => 0,
+            0x40000 => 1,
+            _ => 2,
+        };
+        a[k] += v.0;
+        a
+    });
+    let tops: Vec<String> = top.iter().take(6).map(|(b, v)| format!("{:#x}:{}r/{}MB/t{:x}", b, v.0, v.1 >> 20, v.2)).collect();
+    eprintln!(
+        "xsemu-core: sampler diag: held {held_n} spans in {held_us} us; walk {regions} regions ({} allocs; private {} mapped {} image/other {}) in {walk_us} us; heaps {count} in {heaps_us} us; top {}",
+        by_alloc.len(),
+        types[0],
+        types[1],
+        types[2],
+        tops.join(" ")
+    );
     (outside, heaps)
 }
 

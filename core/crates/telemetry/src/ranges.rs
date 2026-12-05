@@ -38,6 +38,10 @@ pub fn held() -> Spans {
 pub struct Spans(BTreeMap<u64, u64>);
 
 impl Spans {
+    pub fn count(&self) -> usize {
+        self.0.len()
+    }
+
     /// Whether [start, end) meets a held range. Held ranges don't overlap.
     pub fn meet(&self, start: u64, end: u64) -> bool {
         self.0.range(..end).next_back().is_some_and(|(&base, &len)| base + len > start)
