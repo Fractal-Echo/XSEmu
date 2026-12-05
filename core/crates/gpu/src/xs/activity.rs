@@ -260,7 +260,18 @@ pub fn start() {
                 .map(|s| s.owners.iter().filter(|r| r.bytes > 64 << 20).map(|r| format!("{} {} {}", r.owner.label(), r.domain.label(), r.bytes >> 20)).collect())
                 .unwrap_or_default();
             #[cfg(windows)]
-            let census = format!("{}; {}", super::resource::diag_line(), xsemu_telemetry::driver_regions());
+            #[cfg(windows)]
+            let a = |i: usize| super::allocator::DIAG_ALLOCATORS[i].load(Ordering::Relaxed);
+            #[cfg(windows)]
+            let census = format!(
+                "{}; allocators {} direct, {} compute, {} copy, host lists made {}; {}",
+                super::resource::diag_line(),
+                a(0),
+                a(1),
+                a(2),
+                a(3),
+                xsemu_telemetry::driver_regions()
+            );
             #[cfg(not(windows))]
             let census = String::new();
             eprintln!("xsemu-core: census diag: {census}; {}; owners MB: {}", super::compile::describe(), owners.join(", "));

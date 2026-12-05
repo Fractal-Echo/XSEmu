@@ -136,7 +136,11 @@ impl Segment {
                 l
             }
             // SAFETY: a valid device and an allocator of this type; the list starts recording.
-            None => unsafe { device.inner.gpu.device.CreateCommandList(0, kind.host(), allocator, None)? },
+            None => {
+                DIAG_ALLOCATORS[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                // SAFETY: a valid device and an allocator of this type; the list starts recording.
+                unsafe { device.inner.gpu.device.CreateCommandList(0, kind.host(), allocator, None)? }
+            }
         };
         Ok(Segment { list: Some(list), wait: None, signal: None, recording: true, kind, device: device.clone() })
     }
@@ -410,8 +414,12 @@ pub struct Allocator {
     clears: Mutex<Vec<(u32, ID3D12Resource)>>,
 }
 
+/// Diagnostics (a diag branch): live command allocators by kind (direct, compute, copy), and host lists made.
+pub static DIAG_ALLOCATORS: [std::sync::atomic::AtomicI64; 4] = [const { std::sync::atomic::AtomicI64::new(0) }; 4];
+
 impl Drop for Allocator {
     fn drop(&mut self) {
+        DIAG_ALLOCATORS[(self.kind as usize).min(2)].fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
         self.free_loose();
         self.free_clears();
     }
@@ -488,6 +496,7 @@ impl Allocator {
     pub fn new(device: ComPtr<Device>, kind: Kind) -> windows::core::Result<Allocator> {
         // SAFETY: a valid device and type.
         let host = unsafe { device.inner.gpu.device.CreateCommandAllocator(kind.host())? };
+        DIAG_ALLOCATORS[(kind as usize).min(2)].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(Allocator {
             host,
             kind,
