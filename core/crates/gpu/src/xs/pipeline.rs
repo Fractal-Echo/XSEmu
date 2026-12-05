@@ -23,7 +23,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use xsemu_shader::binding::{BINDINGS, ConstantTable, SPACE, USER_DATA};
 use xsemu_shader::container::native::RootParam;
 use xsemu_shader::container::{HwStage, NativeProgram, Shader, StageIo};
-use xsemu_shader::translate::{self, BufferPlace, Known};
+use xsemu_shader::translate::{self, BufferPlace, ImagePair, Known};
 use xsemu_telemetry::Owner;
 use xsemu_telemetry::alloc::owner_scope;
 
@@ -211,22 +211,30 @@ impl StageRecipe {
         *self.rays.get_or_init(|| translate::traces_rays(&self.native))
     }
 
-    /// Where the program's V#s are read from ([`translate::buffer_places`]), none where it can't be built, and whether it
-    /// traces rays.
+    /// Where the program's V#s are read from ([`translate::buffer_places`]) and its image pairs ([`translate::image_pairs`]),
+    /// none where it can't be built, and whether it traces rays.
     fn places(&self) -> &Pending<Found> {
         self.places.get_or_init(|| {
             let native = self.native.clone();
             Pending::make(Need::Bound, move || {
                 let _scope = owner_scope(Owner::GpuObjects);
-                Found { places: translate::buffer_places(&native).unwrap_or_default(), rays: translate::traces_rays(&native) }
+                Found {
+                    places: translate::buffer_places(&native).unwrap_or_default(),
+                    pairs: translate::image_pairs(&native),
+                    rays: translate::traces_rays(&native),
+                }
             })
         })
     }
 }
 
+/// What a bind reads for a program of a root layout with V#s at those places and those image pairs.
+pub type Reads<'a> = dyn Fn(&[RootParam], &[BufferPlace], &[ImagePair]) -> Known + 'a;
+
 /// What a program's first bind finds on the compile pool under `gpu.specialize_buffers`.
 struct Found {
     places: Vec<BufferPlace>,
+    pairs: Vec<ImagePair>,
     rays: bool,
 }
 
@@ -320,9 +328,10 @@ impl PipelineState {
     /// [`compile::COMPILING`], counted, under [`compile::skips`], else it waits.
     ///
     /// Under `gpu.specialize_buffers`, `read` gives what the bind reads for a program of its root layout whose V#s are
-    /// read at those places, and the pipeline is built for those words; a bind of a shape past [`VARIANTS`], or of no V#
-    /// words at all, takes the build that reads each V# as it runs.
-    pub fn bind(&self, read: &dyn Fn(&[RootParam], &[BufferPlace]) -> Known) -> Result<(&Programs, &ID3D12PipelineState), Refusal> {
+    /// read at those places and whose images make those pairs, and the pipeline is built for those words and whether the
+    /// pairs are apart; a bind of a shape past [`VARIANTS`], or that reads nothing, takes the build that reads each V#
+    /// and checks each pair as it runs.
+    pub fn bind(&self, read: &Reads) -> Result<(&Programs, &ID3D12PipelineState), Refusal> {
         let first = !self.bound_once.swap(true, Ordering::Relaxed);
         if first {
             STATS.bound.fetch_add(1, Ordering::Relaxed);
@@ -340,9 +349,9 @@ impl PipelineState {
     }
 
     /// What a bind reads for each of the pipeline's programs, under `gpu.specialize_buffers`; `None` where it reads no
-    /// V# word or traces rays while `gpu.raytracing` is off. `Err` with [`compile::COMPILING`] while the places are found,
+    /// V# word and finds no images apart, or traces rays while `gpu.raytracing` is off. `Err` with [`compile::COMPILING`] while the places are found,
     /// as [`ready`] says.
-    fn shape(&self, read: &dyn Fn(&[RootParam], &[BufferPlace]) -> Known) -> Result<Option<Shape>, Refusal> {
+    fn shape(&self, read: &Reads) -> Result<Option<Shape>, Refusal> {
         let Some(recipe) = self.recipe.as_ref().filter(|_| self.specialize) else { return Ok(None) };
         let mut shape = Vec::new();
         for s in recipe.programs() {
@@ -350,9 +359,9 @@ impl PipelineState {
             if found.rays && !self.device.inner.raytracing {
                 return Ok(None);
             }
-            shape.push(read(&s.native.layout, &found.places));
+            shape.push(read(&s.native.layout, &found.places, &found.pairs));
         }
-        Ok(shape.iter().any(|k| !k.buffer_word3.is_empty()).then_some(shape))
+        Ok(shape.iter().any(|k| !k.buffer_word3.is_empty() || k.images_apart).then_some(shape))
     }
 
     /// The build for `shape`, made the first time a bind reads it; past [`VARIANTS`] shapes, the generic build.

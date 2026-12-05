@@ -12,7 +12,8 @@
 //! over every program translated, before the driver's optimisation, most first.
 //! `XSEMU_COMPILE_WORD3` (hex) translates each program for that V# word 3 at every place its V#s are read from, as
 //! though each bind read it there (`gpu.specialize_buffers`); unset, for any. With it, `XSEMU_COMPILE_RUNS` also takes
-//! each of the first `KNOWN_RUNS` places as in a known run. Run it on a PC with the GPU in question:
+//! each of the first `KNOWN_RUNS` places as in a known run. `XSEMU_COMPILE_APART` translates each as though its binds
+//! found every image pair apart (`Known::images_apart`). Run it on a PC with the GPU in question:
 //! `XSEMU_TEST_HARDWARE=1 XSEMU_COMPILE_LIST=list.txt cargo test --release -p xsemu-gpu compile_cost -- --ignored --nocapture`.
 
 use std::sync::Arc;
@@ -38,15 +39,17 @@ fn recipe(stage: Stage, native: xsemu_shader::container::NativeProgram, params: 
     (stage, StageRecipe::new(Arc::new(native), params, Vec::new(), named))
 }
 
-/// What the lever's binds read for `native`: `XSEMU_COMPILE_WORD3` at each place its V#s are read from, else nothing.
+/// What the lever's binds read for `native`: `XSEMU_COMPILE_WORD3` at each place its V#s are read from, else nothing;
+/// with `XSEMU_COMPILE_APART`, every image pair apart.
 fn known(native: &xsemu_shader::container::NativeProgram) -> Known {
     let word3 = std::env::var("XSEMU_COMPILE_WORD3").ok().and_then(|w| u32::from_str_radix(w.trim_start_matches("0x"), 16).ok());
-    let Some(word3) = word3 else { return Known::default() };
+    let images_apart = std::env::var_os("XSEMU_COMPILE_APART").is_some();
+    let Some(word3) = word3 else { return Known { images_apart, ..Known::default() } };
     let places = translate::buffer_places(native).unwrap_or_default();
     let runs = std::env::var_os("XSEMU_COMPILE_RUNS").is_some();
     let buffer_runs =
         if runs { places.iter().take(KNOWN_RUNS as usize).enumerate().map(|(k, &p)| (p, k as u8)).collect() } else { Vec::new() };
-    Known { buffer_word3: places.into_iter().map(|p| (p, word3)).collect(), buffer_runs }
+    Known { buffer_word3: places.into_iter().map(|p| (p, word3)).collect(), buffer_runs, images_apart }
 }
 
 /// A compile's milliseconds, and each stage's name and DXIL bytes.
