@@ -6,7 +6,9 @@
 //!
 //! The pool has `gpu.compile_threads` threads, live: 0 is the PC's hardware threads less [`RESERVE`]. It runs the job
 //! a draw or dispatch is blocked on first, then the ones a skipped draw bound, then the ones a creation call made
-//! ahead, each kind first come first served. Plain Rust.
+//! ahead, each kind first come first served. Beside them, [`SMALL_LANE`] threads take only jobs judged small
+//! ([`small_code`], [`small_dxil`]) and are never held by the large compiles' memory gate, so a short compile a draw
+//! needs never waits behind minutes-long ones. Plain Rust.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
@@ -111,20 +113,23 @@ impl<T: Send + Sync + 'static> Pending<T> {
     }
 
     /// `make`'s value, made on the pool as `need`s it, or now when compiles don't run there or the pool can't start.
-    pub fn make(need: Need, make: impl FnOnce() -> T + Send + 'static) -> Self {
-        Self::make_with(is_async(), need, make)
+    /// A job judged `small` may also run on the small lane.
+    pub fn make(need: Need, small: bool, make: impl FnOnce() -> T + Send + 'static) -> Self {
+        Self::make_with(is_async(), need, small, make)
     }
 
-    pub(super) fn make_with(on_pool: bool, need: Need, make: impl FnOnce() -> T + Send + 'static) -> Self {
+    pub(super) fn make_with(on_pool: bool, need: Need, small: bool, make: impl FnOnce() -> T + Send + 'static) -> Self {
         if !on_pool {
             return Pending::ready(make());
         }
         let slot = Arc::new(Slot::new(OnceLock::new(), need));
+        let queued = Instant::now();
         let job: Job = {
             let slot = slot.clone();
             Box::new(move || {
                 let _need = Needed::enter(&slot.need);
                 let _ = slot.value.set(make());
+                if small { &STATS.small_made } else { &STATS.other_made }.add(queued.elapsed());
                 let value = slot.value.get().expect("just set");
                 for then in std::mem::take(&mut *slot.then.lock().unwrap_or_else(|e| e.into_inner())) {
                     then(value);
@@ -132,7 +137,7 @@ impl<T: Send + Sync + 'static> Pending<T> {
             })
         };
         match pool() {
-            Some(pool) => pool.submit(slot.id(), need, job),
+            Some(pool) => pool.submit(slot.id(), need, small, job),
             None => job(),
         }
         Pending(slot)
@@ -184,7 +189,7 @@ impl<T: Send + Sync + 'static> Pending<T> {
 
 type Job = Box<dyn FnOnce() + Send>;
 
-/// The compile threads and the jobs waiting for one.
+/// The compile threads and the jobs waiting for one: `gpu.compile_threads` that take any job, and the small lane's.
 struct Pool {
     queue: Mutex<Queue>,
     ready: Condvar,
@@ -196,19 +201,30 @@ struct Pool {
 
 #[derive(Default)]
 struct Queue {
-    /// The jobs waiting, each with its slot's id, by [`Need`], each first come first served.
-    jobs: [VecDeque<(usize, Job)>; 3],
+    /// The jobs waiting, each with its slot's id and whether it is judged small, by [`Need`], each first come first
+    /// served.
+    jobs: [VecDeque<(usize, bool, Job)>; 3],
     /// Threads running the pool, and how many should: one past it stops after its job.
     threads: usize,
     target: usize,
     /// Threads started so far, the next one's number.
     started: usize,
+    /// The small lane's threads running.
+    small_threads: usize,
 }
 
 impl Queue {
-    /// The most needed job.
-    fn next(&mut self) -> Option<Job> {
-        self.jobs.iter_mut().rev().find_map(|jobs| jobs.pop_front()).map(|(_, job)| job)
+    /// The most needed job, or with `small_only`, the most needed of those judged small.
+    fn next(&mut self, small_only: bool) -> Option<Job> {
+        self.jobs.iter_mut().rev().find_map(|jobs| {
+            let at = jobs.iter().position(|&(_, small, _)| small || !small_only)?;
+            jobs.remove(at).map(|(_, _, job)| job)
+        })
+    }
+
+    /// The jobs waiting judged small.
+    fn small(&self) -> usize {
+        self.jobs.iter().map(|jobs| jobs.iter().filter(|&&(_, small, _)| small).count()).sum()
     }
 }
 
@@ -221,9 +237,10 @@ impl Pool {
         self.queue.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn submit(&self, id: usize, need: Need, job: Job) {
-        self.lock().jobs[need as usize].push_back((id, job));
-        self.ready.notify_one();
+    /// Queues `job`; every thread is woken, since only some may take it.
+    fn submit(&self, id: usize, need: Need, small: bool, job: Job) {
+        self.lock().jobs[need as usize].push_back((id, small, job));
+        self.ready.notify_all();
     }
 
     /// Moves the job of slot `id` behind the jobs needed as much as `need`, if it is still waiting as one needed
@@ -232,7 +249,7 @@ impl Pool {
         let mut q = self.lock();
         let (lower, higher) = q.jobs.split_at_mut(need as usize);
         for jobs in lower {
-            if let Some(i) = jobs.iter().position(|(j, _)| *j == id)
+            if let Some(i) = jobs.iter().position(|(j, ..)| *j == id)
                 && let Some(job) = jobs.remove(i)
             {
                 higher[0].push_back(job);
@@ -241,18 +258,20 @@ impl Pool {
         }
     }
 
-    fn run(&self) {
+    /// Runs jobs as one of `gpu.compile_threads`, or with `small_lane`, only those judged small.
+    fn run(&self, small_lane: bool) {
         #[cfg(windows)]
         below_normal();
+        SMALL_LANE_THREAD.set(small_lane);
         loop {
             let job = {
                 let mut q = self.lock();
                 loop {
-                    if q.threads > q.target {
+                    if !small_lane && q.threads > q.target {
                         q.threads -= 1;
                         return;
                     }
-                    match q.next() {
+                    match q.next(small_lane) {
                         Some(job) => {
                             self.busy.fetch_add(1, Ordering::Relaxed);
                             break job;
@@ -275,7 +294,7 @@ impl Pool {
         while q.threads < q.target {
             let k = q.started;
             q.started += 1;
-            match spawn(&format!("gpu.compile-{k}"), Role::ShaderCompile, || self.run()) {
+            match spawn(&format!("gpu.compile-{k}"), Role::ShaderCompile, || self.run(false)) {
                 Ok(_) => q.threads += 1,
                 Err(e) => {
                     eprintln!("xsemu-core: gpu.compile_threads: a compile thread didn't start: {e}");
@@ -288,7 +307,52 @@ impl Pool {
         self.ready.notify_all();
         threads
     }
+
+    /// Starts the small lane's [`SMALL_LANE`] threads; how many run.
+    fn start_small_lane(&'static self) -> usize {
+        let mut q = self.lock();
+        while q.small_threads < SMALL_LANE {
+            let k = q.small_threads;
+            match spawn(&format!("gpu.compile-small-{k}"), Role::ShaderCompile, || self.run(true)) {
+                Ok(_) => q.small_threads += 1,
+                Err(e) => {
+                    eprintln!("xsemu-core: gpu.compile_threads: a small-lane compile thread didn't start: {e}");
+                    break;
+                }
+            }
+        }
+        q.small_threads
+    }
 }
+
+/// Threads beside `gpu.compile_threads` that take only jobs judged small, so a short compile a draw needs runs while
+/// every other thread is in a long one or held for memory. Run 499 (CAPA-127, 600 s): 1,469 jobs queued at the end
+/// behind driver compiles of 10–131 s, and a dispatch on a 464-byte compute program skipped all run.
+pub const SMALL_LANE: usize = 2;
+
+/// GFX10 code, in bytes over a pipeline's programs, up to which its job is judged small before its DXIL is known.
+pub const SMALL_CODE: usize = 4 << 10;
+
+/// DXIL below which a driver compile is judged small: most compiles under 40 KiB held less than 150 MB at their peak.
+const SMALL_DXIL: usize = 40 << 10;
+
+/// Whether a job building programs of `code` bytes of GFX10 code in all is judged small.
+pub fn small_code(code: usize) -> bool {
+    code <= SMALL_CODE
+}
+
+/// Whether a driver compile of `dxil` bytes is judged small.
+pub fn small_dxil(dxil: usize) -> bool {
+    dxil < SMALL_DXIL
+}
+
+thread_local! {
+    /// Whether this thread is one of the small lane's.
+    static SMALL_LANE_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Driver compiles on the small lane whose DXIL turned out not small ([`small_dxil`]): judged small by their code.
+static MISJUDGED: AtomicUsize = AtomicUsize::new(0);
 
 /// Hardware threads `gpu.compile_threads` 0 leaves to the title and the Core's other threads. Measured in a title run on
 /// a 24-thread PC (`telemetry.busy_cores`): everything but the compiles kept 0.9 cores busy on average and 2.75 at the
@@ -413,13 +477,23 @@ impl Drop for Admitted {
 
 /// Waits until a driver compile of `dxil` bytes may start: a small one at once, a large one ([`LARGE_DXIL`]) while the
 /// PC's available memory, as the sampler last saw it, holds its peak beside the running ones' ([`room`]) and no large
-/// one waiting is needed more ([`first`]), so a draw that comes to wait on a compile held back gets it next.
+/// one waiting is needed more ([`first`]), so a draw that comes to wait on a compile held back gets it next. On the
+/// small lane nothing waits: one judged small by its code that turns out large is counted, and takes its place among
+/// the large ones at once.
 pub fn admit(dxil: usize) -> Admitted {
+    let small_lane = SMALL_LANE_THREAD.get();
+    if small_lane && !small_dxil(dxil) {
+        MISJUDGED.fetch_add(1, Ordering::Relaxed);
+    }
     if dxil < LARGE_DXIL {
         return Admitted { large: false, id: running().start() };
     }
-    let me = NEED.get();
     let mut large = LARGE.lock().unwrap_or_else(|e| e.into_inner());
+    if small_lane {
+        large.running += 1;
+        return Admitted { large: true, id: running().start() };
+    }
+    let me = NEED.get();
     large.waiting.push(me);
     running().hold(1);
     loop {
@@ -489,6 +563,7 @@ pub fn set_threads(n: usize) {
 fn pool() -> Option<&'static Pool> {
     *POOL.get_or_init(|| {
         let pool: &'static Pool = Box::leak(Box::new(Pool::new()));
+        pool.start_small_lane();
         (pool.resize(threads()) > 0).then_some(pool)
     })
 }
@@ -505,6 +580,34 @@ pub fn load() -> (usize, usize, [usize; 3]) {
     }
 }
 
+/// The small lane as the overlay and the stop notes say it: its threads, the jobs judged small waiting, how long
+/// those took from queued to made beside the rest, and the ones it misjudged.
+fn small_lane() -> String {
+    let (threads, queued) = match POOL.get() {
+        Some(Some(pool)) => {
+            let q = pool.lock();
+            (q.small_threads, q.small())
+        }
+        _ => (SMALL_LANE, 0),
+    };
+    let mean_s = |t: &super::pipeline_stats::Timed| {
+        let n = t.count.load(Ordering::Relaxed);
+        if n == 0 { 0.0 } else { t.ns.load(Ordering::Relaxed) as f64 / n as f64 / 1e9 }
+    };
+    let longest_s = |t: &super::pipeline_stats::Timed| t.max_ns.load(Ordering::Relaxed) as f64 / 1e9;
+    let (small, other) = (&STATS.small_made, &STATS.other_made);
+    format!(
+        "small lane {threads} threads, {queued} judged small queued; queued to made: small {} at {:.1} s mean (longest {:.1} s), others {} at {:.1} s (longest {:.1} s); {} on the small lane came out not small",
+        small.count.load(Ordering::Relaxed),
+        mean_s(small),
+        longest_s(small),
+        other.count.load(Ordering::Relaxed),
+        mean_s(other),
+        longest_s(other),
+        MISJUDGED.load(Ordering::Relaxed)
+    )
+}
+
 /// The pool as the overlay and the stop notes say it: its size and where that comes from, its threads busy and the
 /// jobs waiting.
 pub fn describe() -> String {
@@ -517,8 +620,9 @@ pub fn describe() -> String {
     let times = HELD.load(Ordering::Relaxed);
     let times = if times > 0 { format!("; large compiles held back for memory {times} times") } else { String::new() };
     format!(
-        "{threads} threads ({size}), {busy} busy; {queued} queued: {blocking} a draw waits on, {bound} bound, {ahead} made ahead; {}{times}",
-        gate()
+        "{threads} threads ({size}), {busy} busy; {queued} queued: {blocking} a draw waits on, {bound} bound, {ahead} made ahead; {}{times}; {}",
+        gate(),
+        small_lane()
     )
 }
 
@@ -558,7 +662,7 @@ mod tests {
     fn a_value_is_made_on_the_pool_waited_for_and_handed_to_what_waits_on_it() {
         let (go, gate) = mpsc::channel::<()>();
         let gate = Mutex::new(gate);
-        let made = Pending::make_with(true, Need::Ahead, move || {
+        let made = Pending::make_with(true, Need::Ahead, false, move || {
             gate.lock().unwrap().recv().unwrap();
             41 + 1
         });
@@ -582,7 +686,7 @@ mod tests {
 
     fn drain(pool: &Pool) {
         loop {
-            let job = pool.lock().next();
+            let job = pool.lock().next(false);
             match job {
                 Some(job) => job(),
                 None => break,
@@ -634,7 +738,7 @@ mod tests {
     fn a_job_says_its_need_as_it_is_raised_and_a_compile_outside_one_counts_as_blocking() {
         assert_eq!(need_at(NEED.get()), Need::Blocking as u8);
         let (tell, told) = mpsc::channel();
-        let _pending = Pending::make_with(true, Need::Ahead, move || tell.send(need_at(NEED.get())).unwrap());
+        let _pending = Pending::make_with(true, Need::Ahead, false, move || tell.send(need_at(NEED.get())).unwrap());
         assert_eq!(told.recv().unwrap(), Need::Ahead as u8, "nothing waits on it, so it's still needed ahead");
         let need = AtomicU8::new(Need::Ahead as u8);
         let entered = Needed::enter(&need);
@@ -651,7 +755,7 @@ mod tests {
         let ran = Arc::new(Mutex::new(Vec::new()));
         for id in 1..=3 {
             let ran = ran.clone();
-            pool.submit(id, Need::Ahead, Box::new(move || ran.lock().unwrap().push(id)));
+            pool.submit(id, Need::Ahead, false, Box::new(move || ran.lock().unwrap().push(id)));
         }
         pool.promote(3, Need::Bound);
         pool.promote(9, Need::Bound);
@@ -666,13 +770,62 @@ mod tests {
         let needs = [(1, Need::Ahead), (2, Need::Bound), (3, Need::Ahead), (4, Need::Bound), (5, Need::Ahead), (6, Need::Blocking)];
         for (id, need) in needs {
             let ran = ran.clone();
-            pool.submit(id, need, Box::new(move || ran.lock().unwrap().push(id)));
+            pool.submit(id, need, false, Box::new(move || ran.lock().unwrap().push(id)));
         }
         pool.promote(5, Need::Bound);
         pool.promote(4, Need::Blocking);
         pool.promote(6, Need::Bound);
         drain(&pool);
         assert_eq!(*ran.lock().unwrap(), [6, 4, 2, 5, 1, 3], "a job is never moved down, and each moves behind its peers");
+    }
+
+    #[test]
+    fn the_small_lane_takes_only_jobs_judged_small_and_the_others_take_the_most_needed() {
+        let pool = Pool::new();
+        let ran = Arc::new(Mutex::new(Vec::new()));
+        for (id, need, small) in [(1, Need::Blocking, false), (2, Need::Ahead, true), (3, Need::Bound, true), (4, Need::Bound, false)] {
+            let ran = ran.clone();
+            pool.submit(id, need, small, Box::new(move || ran.lock().unwrap().push(id)));
+        }
+        let take = |small_only: bool| pool.lock().next(small_only).map(|job| job()).is_some();
+        assert!(take(true) && take(true));
+        assert!(!take(true), "none judged small left");
+        assert_eq!(pool.lock().small(), 0);
+        assert!(take(false) && take(false));
+        assert_eq!(*ran.lock().unwrap(), [3, 2, 1, 4]);
+    }
+
+    #[test]
+    fn a_small_job_runs_while_every_other_thread_is_in_a_long_one() {
+        let pool: &'static Pool = Box::leak(Box::new(Pool::new()));
+        assert_eq!(pool.start_small_lane(), SMALL_LANE);
+        assert_eq!(pool.resize(1), 1);
+        let (go, gate) = mpsc::channel::<()>();
+        let gate = Mutex::new(gate);
+        pool.submit(1, Need::Blocking, false, Box::new(move || gate.lock().unwrap().recv().unwrap()));
+        while pool.busy.load(Ordering::SeqCst) < 1 {
+            std::thread::yield_now();
+        }
+        let (done, finished) = mpsc::channel::<()>();
+        pool.submit(2, Need::Ahead, true, Box::new(move || done.send(()).unwrap()));
+        assert!(finished.recv_timeout(std::time::Duration::from_secs(10)).is_ok(), "the small lane ran it");
+        go.send(()).unwrap();
+    }
+
+    #[test]
+    fn a_compile_on_the_small_lane_whose_dxil_is_not_small_is_counted() {
+        let counted = std::thread::spawn(|| {
+            SMALL_LANE_THREAD.set(true);
+            let before = MISJUDGED.load(Ordering::Relaxed);
+            drop(admit(SMALL_DXIL - 1));
+            let small = MISJUDGED.load(Ordering::Relaxed) - before;
+            drop(admit(SMALL_DXIL));
+            (small, MISJUDGED.load(Ordering::Relaxed) - before)
+        })
+        .join()
+        .unwrap();
+        assert_eq!(counted, (0, 1));
+        assert!(small_code(SMALL_CODE) && !small_code(SMALL_CODE + 1));
     }
 
     #[test]
@@ -687,6 +840,7 @@ mod tests {
             pool.submit(
                 id,
                 Need::Ahead,
+                false,
                 Box::new(move || {
                     gate.lock().unwrap().recv().unwrap();
                     done.send(()).unwrap();
@@ -718,7 +872,7 @@ mod tests {
     fn try_get_never_waits() {
         let (go, gate) = mpsc::channel::<()>();
         let gate = Mutex::new(gate);
-        let made = Pending::make_with(true, Need::Ahead, move || {
+        let made = Pending::make_with(true, Need::Ahead, false, move || {
             gate.lock().unwrap().recv().unwrap();
             5
         });

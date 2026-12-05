@@ -581,7 +581,7 @@ mod resources {
         let device = unsafe { ComPtr::<Device>::from_title(d.as_raw()) }.unwrap();
         let (go, gate) = std::sync::mpsc::channel::<()>();
         let gate = std::sync::Mutex::new(gate);
-        let host = Pending::make_with(true, Need::Ahead, move || {
+        let host = Pending::make_with(true, Need::Ahead, false, move || {
             gate.lock().unwrap().recv().unwrap();
             Err((E_FAIL, "refused".to_string()))
         });

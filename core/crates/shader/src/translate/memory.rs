@@ -827,9 +827,11 @@ pub(super) fn buffer(cx: &mut Ctx<'_, '_>, op: Op, b: &Buf) -> Result<()> {
     }
     vgprs(op, b.vaddr, u32::from(b.idxen) + u32::from(b.offen))?;
     vgprs(op, b.vdata, access.data().max(access.results(b.glc)))?;
+    cx.part("address");
     let at = BufferAt::new(cx, b)?;
     let active = cx.active();
     if let Access::Format(n, place) | Access::StoreFormat(n, place) = access {
+        cx.part("format decode");
         let format = match b.format {
             Some(f) => cx.i32(f.into()),
             None => {
@@ -891,11 +893,14 @@ pub(super) fn fetch_element(cx: &mut Ctx<'_, '_>, a: &super::fetch::Attribute, i
 /// range, every channel is 0 but a selected one. A D16 channel is a float format's value narrowed to the nearest even
 /// half, or an integer format's low 16 bits.
 fn format_load(cx: &mut Ctx<'_, '_>, at: &BufferAt, format: Value, active: Value, n: u32, place: Place, vdata: u8) {
+    cx.part("format decode");
     let element = super::formats::element(cx, format);
+    cx.part("bounds");
     let i64_ty = cx.i64_ty();
     let bytes = cx.zext(element.bytes, i64_ty);
     let inside = at.holds(cx, bytes);
     let inside = cx.b.bin(BinOp::And, inside, active);
+    cx.part("directory");
     let low = cx.b.cast(CastOp::Trunc, at.address, cx.t.i32);
     let k = cx.i32(3);
     let shift = cx.b.bin(BinOp::And, low, k);
@@ -905,6 +910,7 @@ fn format_load(cx: &mut Ctx<'_, '_>, at: &BufferAt, format: Value, active: Value
         let needed = cx.b.cmp(Pred::IUlt, k, end);
         cx.b.bin(BinOp::And, inside, needed)
     });
+    cx.part("unaligned element");
     let k = cx.i32(3);
     let bits = cx.b.bin(BinOp::Shl, shift, k);
     let k = cx.i32(32);
@@ -922,11 +928,13 @@ fn format_load(cx: &mut Ctx<'_, '_>, at: &BufferAt, format: Value, active: Value
         let high = cx.b.select(aligned, zero, high);
         cx.b.bin(BinOp::Or, low, high)
     });
+    cx.part("format decode");
     let channels = element.unpack(cx, &element_dwords);
     let zero = cx.i32(0);
     let channels = channels.map(|c| cx.b.select(inside, c, zero));
     let one = element.one(cx);
     let integer = (place != Place::Whole).then(|| element.integer(cx));
+    cx.part("swizzle");
     let mut picked = Vec::new();
     for k in 0..n {
         let shift = cx.i32(i64::from(3 * k));
@@ -948,6 +956,7 @@ fn format_load(cx: &mut Ctx<'_, '_>, at: &BufferAt, format: Value, active: Value
         }
         picked.push(v);
     }
+    cx.part("result");
     let (keep, k16) = (cx.i32(0xFFFF), cx.i32(16));
     match place {
         Place::Whole => {
@@ -990,6 +999,7 @@ fn format_load(cx: &mut Ctx<'_, '_>, at: &BufferAt, format: Value, active: Value
 #[allow(clippy::too_many_arguments)]
 fn format_store(cx: &mut Ctx<'_, '_>, at: &BufferAt, format: Value, fixed: Option<u8>, active: Value, n: u32, place: Place, vdata: u8) {
     use super::formats::{self, SINT, UINT};
+    cx.part("format decode");
     let element = formats::element(cx, format);
     let (k16, k_half) = (cx.i32(16), cx.i32(0xFFFF));
     let (uint, sint) = (cx.i32(UINT.into()), cx.i32(SINT.into()));
@@ -1015,6 +1025,7 @@ fn format_store(cx: &mut Ctx<'_, '_>, at: &BufferAt, format: Value, fixed: Optio
             cx.b.select(is_sint, sext, v)
         })
         .collect();
+    cx.part("swizzle");
     let zero = cx.i32(0);
     let channels: [Value; 4] = std::array::from_fn(|c| {
         let mut v = zero;
@@ -1029,11 +1040,14 @@ fn format_store(cx: &mut Ctx<'_, '_>, at: &BufferAt, format: Value, fixed: Optio
         }
         v
     });
+    cx.part("format encode");
     let packed = element.pack(cx, &channels);
+    cx.part("bounds");
     let i64_ty = cx.i64_ty();
     let bytes = cx.zext(element.bytes, i64_ty);
     let inside = at.holds(cx, bytes);
     let inside = cx.b.bin(BinOp::And, inside, active);
+    cx.part("unaligned element");
     let (ones, k4, k8) = (cx.i32(-1), cx.i32(4), cx.i32(8));
     let masks: [Value; 4] = std::array::from_fn(|i| {
         let start = cx.i32(4 * i as i64);
@@ -1079,7 +1093,9 @@ fn format_store(cx: &mut Ctx<'_, '_>, at: &BufferAt, format: Value, fixed: Optio
         }
         None => (4, true, true),
     };
+    cx.part("directory");
     let pages = cx.dword_pages(at.address, dwords);
+    cx.part("write");
     for (i, (page, a)) in pages.into_iter().enumerate() {
         let value = shifted(cx, &packed, i);
         let mask = shifted(cx, &masks, i);
