@@ -10,7 +10,7 @@
 
 use super::scalar::{bfe, compare};
 use super::{Ctx, EXEC, Layout, RN, Refusal, Result};
-use crate::dxil::{BinOp, CastOp, Pred, Value};
+use crate::dxil::{Attr, BinOp, CastOp, Pred, Value};
 use crate::isa::{Op, Operand, Valu, ValuEnc};
 
 pub(super) fn lower(cx: &mut Ctx<'_, '_>, op: Op, v: &Valu) -> Result<()> {
@@ -27,8 +27,7 @@ pub(super) fn lower(cx: &mut Ctx<'_, '_>, op: Op, v: &Valu) -> Result<()> {
         }
         let (x, write) = super::dpp::source(cx, source(cx, v, 0)?, dpp)?;
         if let Some(w) = write {
-            let a = cx.active();
-            cx.active = Some(cx.b.bin(BinOp::And, a, w));
+            cx.narrow(w);
         }
         cx.dpp = Some(x);
         let r = plain(cx, op, v);
@@ -218,7 +217,12 @@ pub(super) fn source(cx: &Ctx<'_, '_>, v: &Valu, i: usize) -> Result<Operand> {
 
 /// Source `i` as raw bits; float modifiers are applied to the sign bit.
 fn raw(cx: &mut Ctx<'_, '_>, v: &Valu, i: usize) -> Result<Value> {
-    let mut x = read(cx, v, i)?;
+    let x = read(cx, v, i)?;
+    Ok(modified(cx, v, i, x))
+}
+
+/// `x` with source `i`'s float modifiers applied to its sign bit.
+fn modified(cx: &mut Ctx<'_, '_>, v: &Valu, i: usize, mut x: Value) -> Value {
     if (v.abs >> i) & 1 != 0 {
         let m = cx.i32(0x7fff_ffff);
         x = cx.b.bin(BinOp::And, x, m);
@@ -227,7 +231,18 @@ fn raw(cx: &mut Ctx<'_, '_>, v: &Valu, i: usize) -> Result<Value> {
         let m = cx.i32(i64::from(0x8000_0000u32));
         x = cx.b.bin(BinOp::Xor, x, m);
     }
-    Ok(x)
+    x
+}
+
+/// An fp32 operand's bits as an operation reads them: where the float mode flushes fp32 denormals, a subnormal
+/// constant is the zero of its sign, as the host's compiler may fold an operation of constants without the mode.
+pub(super) fn flushed(cx: &mut Ctx<'_, '_>, x: Value) -> Value {
+    match cx.b.module.int_value(x) {
+        Some(bits) if cx.mode.denorm() == Some(Attr::Fp32DenormFtz) && f32::from_bits(bits as u32).is_subnormal() => {
+            cx.i32(i64::from(bits as u32 & 0x8000_0000))
+        }
+        _ => x,
+    }
 }
 
 /// Source `i` as an integer: float modifiers are refused.
@@ -261,22 +276,37 @@ fn mask(cx: &mut Ctx<'_, '_>, v: &Valu, i: usize) -> Result<Value> {
     cx.mask_src(o)
 }
 
+/// Source `i` as an fp32 operand. Read unflushed: `v_div_fmas_f32`'s, whose inputs the ISA says aren't flushed, and the
+/// class compare's value and `v_div_scale_f32`'s and `v_div_fixup_f32`'s, which are worked out from their bits, as a
+/// value known only when the shader runs is too.
 pub(super) fn f(cx: &mut Ctx<'_, '_>, v: &Valu, i: usize) -> Result<Value> {
     if cx.sdwa.is_some_and(|s| [s.src0_sext, s.src1_sext].get(i) == Some(&true)) {
         return Err(Refusal::Form(cx.op, "SDWA sign extension of a float source"));
     }
-    let x = raw(cx, v, i)?;
+    let unflushed = matches!(cx.op, Op::VDivScaleF32 | Op::VDivFmasF32 | Op::VDivFixupF32)
+        || (i == 0 && matches!(cx.op, Op::VCmpClassF32 | Op::VCmpxClassF32));
+    let x = if unflushed { raw(cx, v, i)? } else { float_bits(cx, v, i)? };
     Ok(cx.bitcast(x, cx.t.f32))
+}
+
+/// Source `i`'s bits as an fp32 operand: flushed where the mode says, then its float modifiers.
+fn float_bits(cx: &mut Ctx<'_, '_>, v: &Valu, i: usize) -> Result<Value> {
+    let x = read(cx, v, i)?;
+    let x = flushed(cx, x);
+    Ok(modified(cx, v, i, x))
 }
 
 fn fk(cx: &mut Ctx<'_, '_>, v: &Valu) -> Result<Value> {
     let k = v.k.ok_or(Refusal::Form(cx.op, "a missing constant"))?;
-    Ok(cx.f32(f32::from_bits(k)))
+    let k = cx.i32(k.into());
+    let k = flushed(cx, k);
+    Ok(cx.bitcast(k, cx.t.f32))
 }
 
 /// The old value of the destination VGPR, for accumulating operations.
 fn acc(cx: &mut Ctx<'_, '_>, v: &Valu) -> Value {
     let x = acc_bits(cx, v);
+    let x = flushed(cx, x);
     cx.bitcast(x, cx.t.f32)
 }
 
@@ -643,7 +673,7 @@ fn float(cx: &mut Ctx<'_, '_>, v: &Valu, name: &str) -> Result<bool> {
 /// `v_cubeid_f32` is the face, 0-5 for +x, -x, +y, -y, +z, -z; `v_cubesc_f32` and `v_cubetc_f32` the face's s and t
 /// before division (s: -z, z, x, x, x, -x; t: -y, -y, z, -z, -y, -y); `v_cubema_f32` twice the major coordinate.
 fn cube(cx: &mut Ctx<'_, '_>, v: &Valu, name: &str) -> Result<Value> {
-    let bits = [raw(cx, v, 0)?, raw(cx, v, 1)?, raw(cx, v, 2)?];
+    let bits = [float_bits(cx, v, 0)?, float_bits(cx, v, 1)?, float_bits(cx, v, 2)?];
     let (magnitude, sign, zero) = (cx.i32(0x7fff_ffff), cx.i32(i64::from(0x8000_0000u32)), cx.i32(0));
     let mut abs = [zero; 3];
     let mut neg = [zero; 3];

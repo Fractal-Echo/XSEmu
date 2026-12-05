@@ -208,6 +208,31 @@ pub fn known(
     known
 }
 
+/// Why [`known`] reads no word 3 at `place`, `None` where it reads it.
+pub fn unread(
+    layout: &[RootParam],
+    args: &RootArgs,
+    static_tables: &[bool],
+    place: BufferPlace,
+    read: impl Fn(u64) -> Option<u32>,
+) -> Option<String> {
+    let Some(p) = layout.get(place.param as usize) else { return Some("its root parameter isn't in the program's layout".into()) };
+    if p.root != RootType::Table {
+        return Some(format!("its root parameter is {:?}, not a descriptor table", p.root));
+    }
+    let &Arg::Table(table) = args.get(usize::from(p.slot)) else { return Some("no table is set at its root slot".into()) };
+    match static_tables.get(usize::from(p.slot)) {
+        None if static_tables.is_empty() => return Some("the pipeline has no root signature".into()),
+        None => return Some("its root slot is past the root signature's".into()),
+        Some(false) => return Some("the root signature's table is volatile (version 1.0, or a range DESCRIPTORS_VOLATILE)".into()),
+        Some(true) => {}
+    }
+    match table.checked_add(u64::from(place.offset) + 12).and_then(read) {
+        None => Some("its word 3 isn't in a shader-visible heap".into()),
+        Some(_) => None,
+    }
+}
+
 /// Whether each of a program's image pairs (an image read and a store whose T#s are at fixed places of two root slots)
 /// is two different descriptors where the root arguments set put their tables: at least a descriptor's stride apart.
 /// A slot that holds neither a table nor the resource heap of `layout` (or holds the heap while none is set) says no.
@@ -352,6 +377,23 @@ mod tests {
         assert_eq!(known.buffer_word3.len(), 3);
         assert_eq!(known.buffer_runs, [(places[0], 0)], "the raw V# in one run; the unchecked one asks for none");
         assert_eq!(ranges, [(0x1_0010_0000, 256), (0x1_0030_0000, 512)]);
+    }
+
+    #[test]
+    fn a_word_3_left_unread_says_why() {
+        let mut args = RootArgs::default();
+        args.set_signature(1);
+        args.set_table(0, 0x2000_0000);
+        let layout = [param(RootType::Table, 1, 0, 0), param(RootType::Descriptor, 2, 2, 1), param(RootType::Table, 1, 4, 2)];
+        let read = |at: u64| (at == 0x2000_000C).then_some(3 << 28);
+        let place = |param| BufferPlace { param, offset: 0 };
+        let why = |statics: &[bool], param| unread(&layout, &args, statics, place(param), read);
+        assert_eq!(why(&[true, false, true], 0), None);
+        assert!(why(&[false, false, true], 0).is_some_and(|w| w.contains("volatile")));
+        assert!(why(&[], 0).is_some_and(|w| w.contains("no root signature")));
+        assert!(why(&[true, false, true], 1).is_some_and(|w| w.contains("Descriptor")));
+        assert!(why(&[true, false, true], 2).is_some_and(|w| w.contains("no table is set")));
+        assert!(why(&[true, false, true], 3).is_some_and(|w| w.contains("isn't in the program's layout")));
     }
 
     #[test]

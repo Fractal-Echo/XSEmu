@@ -404,11 +404,11 @@ fn sop1(e: &mut Effects, op: Op, sdst: Operand, src0: Operand, wave: Wave) {
             e.operand(sdst, w(0), true);
         }
         _ if name.contains("saveexec") || name.contains("wrexec") => {
-            let m = mask(wave);
+            let (m, exec) = (w(0), w(0).max(mask(wave)));
             e.operand(src0, m, false);
-            e.exec(wave, false);
+            e.sgprs(EXEC, exec, false);
             e.operand(sdst, m, true);
-            e.exec(wave, true);
+            e.sgprs(EXEC, exec, true);
             e.write(Reg::Scc);
         }
         _ => {

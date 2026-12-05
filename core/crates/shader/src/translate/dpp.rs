@@ -183,8 +183,7 @@ pub(super) fn permlane(cx: &mut Ctx<'_, '_>, v: &crate::isa::Valu, cross: bool) 
         if bound_ctrl {
             x = cx.b.select(on, x, zero);
         } else {
-            let a = cx.active();
-            cx.active = Some(cx.b.bin(BinOp::And, a, on));
+            cx.narrow(on);
         }
     }
     cx.vdst(v.vdst, x);

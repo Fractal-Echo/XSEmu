@@ -3361,6 +3361,35 @@ pub fn cases() -> Vec<Case> {
             images: Vec::new(),
         });
     }
+    // A whole-wave section in a partial last wave, as a wave reduction starts one: what the section writes reaches the
+    // lanes past the group's end, where a DPP read finds it, and writes outside it don't.
+    for (wave, threads) in [(Wave::W32, 40), (Wave::W64, 96), (Wave::W64, 40)] {
+        let b = if wave == Wave::W64 { "b64" } else { "b32" };
+        let shl = crate::isa::Dpp::Row { ctrl: 0x101, fetch_inactive: false, bound_ctrl: true, bank_mask: 0xF, row_mask: 0xF };
+        let mut a = Asm::new();
+        a.v("v_add_nc_u32", 1, &[Int(1), v(0)]);
+        a.sop1(&format!("s_or_saveexec_{b}"), s(10), Int(-1));
+        a.v("v_mov_b32", 2, &[Literal(0xDEAD)]);
+        a.sop1(&format!("s_mov_{b}"), ExecLo, s(10));
+        a.v("v_mov_b32", 2, &[v(1)]);
+        a.sop1(&format!("s_or_saveexec_{b}"), s(12), Int(-1));
+        a.dpp("v_mov_b32", 3, &[v(2)], shl);
+        a.sop1(&format!("s_mov_{b}"), ExecLo, s(12));
+        a.v("v_add_nc_u32", 4, &[v(3), v(1)]);
+        out.push(Case {
+            pixel: None,
+            name: format!("section-partial{}-{threads}", if wave == Wave::W64 { 64 } else { 32 }),
+            code: a.finish(),
+            wave,
+            threads,
+            groups: 2,
+            user_data: vec![0; 4],
+            dump: vec![v(2), v(3), v(4)],
+            floats: vec![false; 3],
+            memory: Vec::new(),
+            images: Vec::new(),
+        });
+    }
     out.extend(memory_cases());
     out.extend(image_cases());
     out.extend(pc_relative());
