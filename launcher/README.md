@@ -140,8 +140,9 @@ The runners the launcher offers are listed in [`runners/catalog.json`](../runner
 (`repo`, `forge`, and `mirrors`, below), how it installs (`install`: `release` or `source`), the pin (`releaseTag`,
 `assetName`, `assetSha256`, `assetUrl`, `fileSha256`, or `commit` and `tree`), the build, the launch
 arguments and environment (`"NAME=value"`, in order), the card's switches and per-game settings, the
-pre-cache steps, and how a run stops and embeds. `comments` holds notes for maintainers; the launcher
-ignores it.
+pre-cache steps, and how a run stops and embeds. A run's arguments are `launchArgs`, then each switch's,
+then each setting's; what a switch passes after `--` is for the game and goes last, behind one `--`.
+`comments` holds notes for maintainers; the launcher ignores it.
 
 How the launcher gets it (`src/core/RunnerCatalog.cpp`):
 

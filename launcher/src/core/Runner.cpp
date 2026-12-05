@@ -13,6 +13,7 @@
 #include <QThread>
 #include <QUrl>
 #include <QRegularExpression>
+#include <optional>
 
 QString RunnerSpec::pinnedVersion() const
 {
@@ -233,9 +234,19 @@ QList<QPair<QString, QString>> RunnerSpec::settingEnvironment(const QVariantMap&
 
 QStringList RunnerSpec::runArguments(const QList<QPair<QString, QString>>& tokens, const QHash<QString, bool>& choices, const QVariantMap& overrides) const
 {
+    const QString separator = QStringLiteral("--");
     QStringList out = expand(launchArgs, tokens);
-    for (const Option& o : options)
-        out << expand(optionOn(o, choices) ? o.arguments : o.offArguments, tokens);
+    std::optional<QStringList> forTitle;
+    for (const Option& o : options) {
+        const QStringList args = expand(optionOn(o, choices) ? o.arguments : o.offArguments, tokens);
+        const qsizetype end = args.indexOf(separator);
+        if (end < 0) {
+            out << args;
+            continue;
+        }
+        out << args.first(end);
+        forTitle = forTitle.value_or(QStringList()) + args.sliced(end + 1);
+    }
     for (const Setting& s : settings) {
         const QString value = settingValue(s, overrides);
         if (s.arguments.isEmpty() || value.isEmpty())
@@ -244,6 +255,8 @@ QStringList RunnerSpec::runArguments(const QList<QPair<QString, QString>>& token
         values << qMakePair(QStringLiteral("value"), value);
         out << expand(s.arguments, values);
     }
+    if (forTitle)
+        out << separator << *forTitle;
     return out;
 }
 

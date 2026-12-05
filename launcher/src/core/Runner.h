@@ -262,7 +262,8 @@ struct RunnerSpec {
     // environment but keeps its own arguments.
     QList<QPair<QString, QString>> settingEnvironment(const QVariantMap& overrides) const;
     // A run's arguments: launchArgs, then each option's (arguments while on, offArguments while off;
-    // choices from AppSettings::runnerOptions), then the game's settings', tokens filled in.
+    // choices from AppSettings::runnerOptions), then the game's settings', tokens filled in. What an
+    // option passes after "--" is for the title: it goes last, behind one "--", after the settings'.
     QStringList runArguments(const QList<QPair<QString, QString>>& tokens, const QHash<QString, bool>& choices, const QVariantMap& overrides) const;
     // The system environment less clearEnvironment and less every variable an option or a setting sets,
     // plus the spec's and that of each option on (choices
