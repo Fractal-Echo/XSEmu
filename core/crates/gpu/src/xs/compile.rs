@@ -123,6 +123,7 @@ impl<T: Send + Sync + 'static> Pending<T> {
         let job: Job = {
             let slot = slot.clone();
             Box::new(move || {
+                let _need = Needed::enter(&slot.need);
                 let _ = slot.value.set(make());
                 let value = slot.value.get().expect("just set");
                 for then in std::mem::take(&mut *slot.then.lock().unwrap_or_else(|e| e.into_inner())) {
@@ -306,10 +307,52 @@ const LARGE_PEAK: u64 = 800 << 20;
 /// Available physical memory the large compiles leave to the title and the rest of the PC.
 const MEMORY_FLOOR: u64 = 3 << 30;
 
-/// The large driver compiles running, and times one waited for memory to start.
-static LARGE: Mutex<usize> = Mutex::new(0);
+/// The large driver compiles running and the ones waiting for memory to start, and times one waited.
+static LARGE: Mutex<Large> = Mutex::new(Large { running: 0, waiting: Vec::new() });
 static LARGE_ENDED: Condvar = Condvar::new();
 static HELD: AtomicUsize = AtomicUsize::new(0);
+
+struct Large {
+    running: usize,
+    /// Each waiting compile's [`Needed`]: the address of its job's need, 0 for one compiled where it's asked for.
+    waiting: Vec<usize>,
+}
+
+thread_local! {
+    /// The need of the job this thread runs ([`Needed`]), by address; 0 outside a job.
+    static NEED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The job a thread runs, for [`admit`]: its need, as [`Pending::try_get`] and [`Pending::get`] raise it while it
+/// waits.
+struct Needed(usize);
+
+impl Needed {
+    /// The thread runs the job whose need is `need` until this is dropped.
+    fn enter(need: &AtomicU8) -> Needed {
+        Needed(NEED.replace(need as *const AtomicU8 as usize))
+    }
+}
+
+impl Drop for Needed {
+    fn drop(&mut self) {
+        NEED.set(self.0);
+    }
+}
+
+/// The need at `at`, a [`Needed`] address: as much as a blocked draw's where a compile isn't a job's.
+fn need_at(at: usize) -> u8 {
+    if at == 0 {
+        return Need::Blocking as u8;
+    }
+    // SAFETY: the need of a job still running: a waiter's job runs until it leaves `Large::waiting`.
+    unsafe { &*(at as *const AtomicU8) }.load(Ordering::Relaxed)
+}
+
+/// Whether a compile needed as much as `mine` goes before the `waiting` ones: none of them is needed more.
+fn first(mine: u8, mut waiting: impl Iterator<Item = u8>) -> bool {
+    waiting.all(|w| w <= mine)
+}
 
 /// A driver compile let start, its place among the large ones given back when it is dropped.
 pub struct Admitted(bool);
@@ -317,24 +360,36 @@ pub struct Admitted(bool);
 impl Drop for Admitted {
     fn drop(&mut self) {
         if self.0 {
-            *LARGE.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
-            LARGE_ENDED.notify_one();
+            LARGE.lock().unwrap_or_else(|e| e.into_inner()).running -= 1;
+            LARGE_ENDED.notify_all();
         }
     }
 }
 
 /// Waits until a driver compile of `dxil` bytes may start: a small one at once, a large one ([`LARGE_DXIL`]) while the
-/// PC's available memory, as the sampler last saw it, holds its peak beside the running ones' ([`room`]).
+/// PC's available memory, as the sampler last saw it, holds its peak beside the running ones' ([`room`]) and no large
+/// one waiting is needed more ([`first`]), so a draw that comes to wait on a compile held back gets it next.
 pub fn admit(dxil: usize) -> Admitted {
     if dxil < LARGE_DXIL {
         return Admitted(false);
     }
-    let mut running = LARGE.lock().unwrap_or_else(|e| e.into_inner());
-    while !xsemu_telemetry::sampler::try_latest().is_none_or(|s| s.system.available == 0 || room(s.system.available, *running)) {
+    let me = NEED.get();
+    let mut large = LARGE.lock().unwrap_or_else(|e| e.into_inner());
+    large.waiting.push(me);
+    loop {
+        let go = first(need_at(me), large.waiting.iter().map(|&w| need_at(w)))
+            && xsemu_telemetry::sampler::try_latest().is_none_or(|s| s.system.available == 0 || room(s.system.available, large.running));
+        if go {
+            break;
+        }
         HELD.fetch_add(1, Ordering::Relaxed);
-        running = LARGE_ENDED.wait_timeout(running, std::time::Duration::from_millis(100)).unwrap_or_else(|e| e.into_inner()).0;
+        large = LARGE_ENDED.wait_timeout(large, std::time::Duration::from_millis(100)).unwrap_or_else(|e| e.into_inner()).0;
     }
-    *running += 1;
+    let at = large.waiting.iter().position(|&w| w == me).expect("waiting");
+    large.waiting.swap_remove(at);
+    large.running += 1;
+    drop(large);
+    LARGE_ENDED.notify_all();
     Admitted(true)
 }
 
@@ -469,13 +524,40 @@ mod tests {
 
     #[test]
     fn only_a_large_compile_takes_a_place_among_the_large_ones() {
-        let large = || *LARGE.lock().unwrap();
+        let large = || LARGE.lock().unwrap().running;
         let small = admit(LARGE_DXIL - 1);
         assert_eq!(large(), 0);
         let big = admit(LARGE_DXIL);
         assert_eq!(large(), 1);
         drop((small, big));
         assert_eq!(large(), 0);
+    }
+
+    #[test]
+    fn a_large_compile_waits_for_the_waiting_ones_needed_more() {
+        let (ahead, bound, blocking) = (Need::Ahead as u8, Need::Bound as u8, Need::Blocking as u8);
+        assert!(first(ahead, [ahead, ahead].into_iter()), "as needed as the rest: any of them");
+        assert!(!first(ahead, [ahead, bound].into_iter()), "one a skipped draw bound goes first");
+        assert!(first(blocking, [ahead, bound, blocking].into_iter()));
+    }
+
+    #[test]
+    fn a_job_says_its_need_as_it_is_raised_and_a_compile_outside_one_counts_as_blocking() {
+        assert_eq!(need_at(NEED.get()), Need::Blocking as u8);
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let pending = {
+            let seen = seen.clone();
+            Pending::make_with(true, Need::Ahead, move || seen.lock().unwrap().push(need_at(NEED.get())))
+        };
+        pending.get();
+        assert!(matches!(seen.lock().unwrap()[..], [n] if n == Need::Ahead as u8 || n == Need::Blocking as u8));
+        let need = AtomicU8::new(Need::Ahead as u8);
+        let entered = Needed::enter(&need);
+        assert_eq!(need_at(NEED.get()), Need::Ahead as u8);
+        need.fetch_max(Need::Bound as u8, Ordering::Relaxed);
+        assert_eq!(need_at(NEED.get()), Need::Bound as u8, "raised while it waits");
+        drop(entered);
+        assert_eq!(NEED.get(), 0, "and none once the job is done");
     }
 
     #[test]
