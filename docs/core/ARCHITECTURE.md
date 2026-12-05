@@ -233,6 +233,7 @@ On the console there's one physical pool, one CPU+GPU address space, and the tit
 - Textures are detiled into host textures in VRAM when the title's bytes for them are written. The title's pages stay the title's.
 - Buffers the GPU reads are classified by use (5.4).
 - Command buffers and fence writeback memory (GPU-uncached) are read by the Core's sender thread, never by the GPU.
+- The GPU reaches only title memory the title gave a GPU access value. The console's GPU faults on any other page; here a stray store would land in the title's CPU memory in place. The kernel records the ranges with GPU access as the title commits, maps, protects and frees memory, and a graphics memory type's whole pool (`memory::gpu_visible`, turned on when a title starts). Only those 64 KiB pages of the title's go in the address directory translated programs reach memory through, a page going in when any of it has GPU access: an allocation the GPU opens is brought up to date each time it is opened again after a change, and a section's pages as resources are placed on them. A store anywhere else is dropped and a read gives 0. A host command that would write elsewhere is refused by name. Both are counted in `gpu.activity` ("title pages kept from the GPU", "host writes refused outside GPU memory").
 
 ### 5.3 Pages and classes
 
