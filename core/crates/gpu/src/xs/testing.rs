@@ -5079,6 +5079,19 @@ mod compute {
                 copy(raw, back.as_raw(), 0, memory.as_raw(), 0, 1024);
             }
         });
+        let held = crate::xs::split::HELD.lock().unwrap().clone();
+        for (i, (peek, header)) in held.iter().enumerate() {
+            let mut p = std::ptr::null_mut();
+            // SAFETY: test only: a readback buffer the GPU is done with.
+            unsafe { peek.Map(0, None, Some(&mut p)).unwrap() };
+            let peek = p.cast::<u8>();
+            // SAFETY: a mapped readback buffer the GPU is done with.
+            let s = unsafe { std::slice::from_raw_parts(peek.cast::<u32>(), 6 * 128) };
+            eprintln!("run {i} header {header:x?}");
+            for k in 0..6 {
+                eprintln!("  dword {k}: t0 {:?} t63 {} t64 {:?} t127 {}", &s[k * 128..k * 128 + 3], s[k * 128 + 63], &s[k * 128 + 64..k * 128 + 67], s[k * 128 + 127]);
+            }
+        }
         // SAFETY: a mapped readback buffer of 1024 bytes the GPU is done with.
         let got = unsafe { std::slice::from_raw_parts(map(&back).cast::<u32>(), 256) };
         let want: Vec<u32> = [100, 1124, 300, 1324].into_iter().flat_map(|base| base..base + 64).collect();

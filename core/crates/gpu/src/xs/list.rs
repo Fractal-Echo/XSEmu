@@ -593,11 +593,15 @@ impl Recorder {
         let (b1, cpu) = allocator.inner.bindings(&bindings.dwords()).map_err(no_room)?;
         known.extend(checks(cpu, runs));
         let mut held = Vec::new();
+        #[cfg(test)]
+        let mut peeks = Vec::new();
         for header in chunks.iter().flatten() {
             let (scratch, _) = allocator.inner.gather_chunk(parts.map_or(4, |p| p.scratch_bytes(header))).map_err(no_room)?;
             let [at] = allocator.inner.constants([&header[..]]).map_err(no_room)?;
             // SAFETY: a live buffer.
             held.push((unsafe { scratch.GetGPUVirtualAddress() }, at));
+            #[cfg(test)]
+            peeks.push((scratch.clone(), *header));
         }
         let bindless = &self.device.inner.bindless;
         let l = segment.list();
@@ -633,6 +637,31 @@ impl Recorder {
                         l.SetComputeRootShaderResourceView(super::split::ARGUMENTS_PARAM, arguments);
                     }
                     shape = issue(l, *threads);
+                }
+            }
+            #[cfg(test)]
+            for (scratch, header) in &peeks {
+                let cap = u64::from(header[2]);
+                let mut out: Option<ID3D12Resource> = None;
+                // SAFETY: test only: a readback buffer, the scratch moved to a copy source and copied.
+                unsafe {
+                    gpu.CreateCommittedResource(
+                        &crate::d3d::heap(windows::Win32::Graphics::Direct3D12::D3D12_HEAP_TYPE_READBACK),
+                        windows::Win32::Graphics::Direct3D12::D3D12_HEAP_FLAG_NONE,
+                        &crate::d3d::buffer_desc(6 * 512),
+                        windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COPY_DEST,
+                        None,
+                        &mut out,
+                    )
+                    .unwrap();
+                    let out = out.unwrap();
+                    l.ResourceBarrier(std::slice::from_ref(&all));
+                    let to = super::commands::Barrier::transition(scratch.as_raw(), 0xffff_ffff, 0x8, 0x800);
+                    l.ResourceBarrier(std::slice::from_ref(&*(std::ptr::from_ref(&to).cast::<D3D12_RESOURCE_BARRIER>())));
+                    for k in 0..6u64 {
+                        l.CopyBufferRegion(&out, k * 512, scratch, k * cap * 256, 512);
+                    }
+                    super::split::HELD.lock().unwrap().push((out, *header));
                 }
             }
             shape
