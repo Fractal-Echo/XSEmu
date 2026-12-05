@@ -309,14 +309,26 @@ fn run(host: &ID3D12CommandQueue, timer: &mut Option<Timer>, idle: &mut Idle, op
             let Some(done) = &r.done else {
                 let _applied = Applied(&r.device);
                 let mut said = false;
-                while !idle.wait(host) {
-                    if crate::removed::check(&idle.device) {
-                        return;
-                    }
-                    if !std::mem::replace(&mut said, true) {
-                        failures::failed(E_FAIL, r.site, || {
-                            format!("the queue's work before the remap didn't finish in {:?}; the remap waits for it", labels::LIMIT)
-                        });
+                loop {
+                    match idle.drain(host) {
+                        Drain::Done => break,
+                        Drain::Refused(hr) => {
+                            failures::failed(hr, r.site, || {
+                                "the host refused the signal after the queue's work before the remap; nothing remapped".into()
+                            });
+                            return;
+                        }
+                        Drain::Late if crate::removed::check(&idle.device) => return,
+                        Drain::Late => {
+                            if !std::mem::replace(&mut said, true) {
+                                failures::failed(E_FAIL, r.site, || {
+                                    format!(
+                                        "the queue's work before the remap didn't finish in {:?}; the remap waits for it",
+                                        labels::LIMIT
+                                    )
+                                });
+                            }
+                        }
                     }
                 }
                 match apply(&r) {
@@ -387,28 +399,42 @@ impl Idle {
     }
 
     /// Blocks until the GPU has finished everything submitted to `host` so far, or for at most
-    /// `labels::LIMIT`; false on the latter. The fence's value decides: a drain that timed out
-    /// leaves its registration behind, which may set the event early for a later one.
+    /// `labels::LIMIT`; false on the latter, or when the host refused the drain's signal.
     fn wait(&mut self, host: &ID3D12CommandQueue) -> bool {
+        matches!(self.drain(host), Drain::Done)
+    }
+
+    /// [`Idle::wait`], saying why it ended. The fence's value decides: a drain that timed out
+    /// leaves its registration behind, which may set the event early for a later one.
+    fn drain(&mut self, host: &ID3D12CommandQueue) -> Drain {
         self.value += 1;
         let end = std::time::Instant::now() + labels::LIMIT;
         // SAFETY: a valid queue, fence and event.
         unsafe {
-            if host.Signal(&self.fence, self.value).and_then(|()| self.fence.SetEventOnCompletion(self.value, self.event)).is_err() {
-                return false;
+            if let Err(e) = host.Signal(&self.fence, self.value).and_then(|()| self.fence.SetEventOnCompletion(self.value, self.event)) {
+                return Drain::Refused(e.code().0);
             }
             loop {
                 if self.fence.GetCompletedValue() >= self.value {
-                    return true;
+                    return Drain::Done;
                 }
                 let left = end.saturating_duration_since(std::time::Instant::now());
                 if left.is_zero() {
-                    return false;
+                    return Drain::Late;
                 }
                 WaitForSingleObject(self.event, left.as_millis().max(1) as u32);
             }
         }
     }
+}
+
+/// How a drain ended.
+enum Drain {
+    Done,
+    /// Not done in `labels::LIMIT`.
+    Late,
+    /// The host refused its signal, with this result.
+    Refused(Hresult),
 }
 
 // SAFETY: a fence is free-threaded and the event is a kernel handle; the submit thread alone uses them.
