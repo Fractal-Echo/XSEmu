@@ -754,7 +754,6 @@ fn stream_pipeline(
     shaders: &[(Stage, &[u8])],
 ) -> Result<ID3D12PipelineState, Refusal> {
     let at: Vec<_> = shaders.iter().map(|&(s, dxil)| (s, dxil.as_ptr() as u64, dxil.len() as u64)).collect();
-    diag::DXIL.with(|d| d.set(shaders.iter().map(|(_, x)| x.len()).sum()));
     let vertex = || {
         let vertex = shaders.iter().find(|(s, _)| *s == Stage::Vertex).map(|&(_, dxil)| dxil);
         vertex.ok_or((E_INVALIDARG, "rectangles or quads without a vertex program".to_string()))
@@ -791,7 +790,6 @@ fn stream_pipeline(
 
 /// The host compute pipeline of `dxil` against `root`, given its kept compiled form where the pipeline cache has one.
 fn compute_pipeline(device: &ID3D12Device, root: &ID3D12RootSignature, dxil: &[u8]) -> windows::core::Result<ID3D12PipelineState> {
-    diag::DXIL.with(|d| d.set(dxil.len()));
     let key = pipeline_cache::key(&[b"compute", dxil]);
     with_kept(&key, |kept| {
         let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
@@ -837,25 +835,7 @@ fn with_kept(
             }
         }
     }
-    let before = diag::sample();
-    diag::PEAK.store(before.0, Relaxed);
-    diag::PEAK_PRIVATE.store(before.1, Relaxed);
-    diag::start();
-    let started = std::time::Instant::now();
-    let result = create(None);
-    let after = diag::sample();
-    const MB: f64 = 1048576.0;
-    eprintln!(
-        "xsemu-core: compile diag: {} KiB of DXIL, {:.0} ms, {}: heap +{:.0} MB at most, +{:.0} MB after; private +{:.0} MB at most, +{:.0} MB after",
-        diag::DXIL.with(|d| d.get()) >> 10,
-        started.elapsed().as_secs_f64() * 1e3,
-        result.as_ref().map_or_else(|e| format!("{:#x}", e.code().0), |_| "made".to_string()),
-        (diag::PEAK.load(Relaxed) as f64 - before.0 as f64) / MB,
-        (after.0 as f64 - before.0 as f64) / MB,
-        (diag::PEAK_PRIVATE.load(Relaxed) as f64 - before.1 as f64) / MB,
-        (after.1 as f64 - before.1 as f64) / MB,
-    );
-    let made = result?;
+    let made = create(None)?;
     xsemu_telemetry::DIAG[0].fetch_add(1, Relaxed);
     if pipeline_cache::enabled() {
         // SAFETY: a plain query on a live pipeline.
@@ -1513,38 +1493,4 @@ pub fn graphics() -> Vec<(&'static str, usize)> {
         ("Dispatch", dispatch as *const () as usize),
         ("DispatchX", dispatch_x as *const () as usize),
     ]
-}
-
-mod diag {
-    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-    pub static PEAK: AtomicU64 = AtomicU64::new(0);
-    pub static PEAK_PRIVATE: AtomicU64 = AtomicU64::new(0);
-    thread_local! { pub static DXIL: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
-
-    pub fn sample() -> (u64, u64) {
-        use windows::Win32::System::Memory::{GetProcessHeap, HEAP_SUMMARY, HeapSummary};
-        use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX};
-        use windows::Win32::System::Threading::GetCurrentProcess;
-        let mut s = HEAP_SUMMARY { cb: size_of::<HEAP_SUMMARY>() as u32, ..Default::default() };
-        // SAFETY: the process heap, summarised into `s`.
-        let heap = unsafe { GetProcessHeap().ok().filter(|h| HeapSummary(*h, 0, &mut s).as_bool()) }.map_or(0, |_| s.cbAllocated as u64);
-        let mut c = PROCESS_MEMORY_COUNTERS_EX { cb: size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32, ..Default::default() };
-        // SAFETY: this process's counters into `c`.
-        let ok = unsafe { GetProcessMemoryInfo(GetCurrentProcess(), (&raw mut c).cast::<PROCESS_MEMORY_COUNTERS>(), c.cb) }.is_ok();
-        (heap, if ok { c.PrivateUsage as u64 } else { 0 })
-    }
-
-    pub fn start() {
-        static ONCE: std::sync::Once = std::sync::Once::new();
-        ONCE.call_once(|| {
-            std::thread::spawn(|| {
-                loop {
-                    std::thread::sleep(std::time::Duration::from_millis(20));
-                    let (h, p) = sample();
-                    PEAK.fetch_max(h, Relaxed);
-                    PEAK_PRIVATE.fetch_max(p, Relaxed);
-                }
-            });
-        });
-    }
 }
