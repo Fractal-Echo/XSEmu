@@ -56,6 +56,8 @@ pub enum Count {
     SlotsForResource,
     SlotsRetried,
     SlotsWritten,
+    /// Known runs in recorded `b1`s a submit rewrote because the directory's run over their range had changed.
+    KnownRunsRewritten,
     /// Of the sync's time: waiting for another queue's sync, finding the host resource a slot names (and how many
     /// times), and making its host views. Then waiting for the binding state's lock, by anyone. In nanoseconds, logged as
     /// milliseconds.
@@ -102,6 +104,7 @@ const NAMES: [&str; COUNTS] = [
     "slots remirrored for their resource",
     "slots retried for the pool",
     "slots mirrored as written",
+    "known runs rewritten at submit",
     "ms waiting for another sync",
     "ms finding resources",
     "resource lookups",
