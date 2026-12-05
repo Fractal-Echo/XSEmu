@@ -89,23 +89,43 @@ pub fn pack(surface: &Surface) -> Option<Packed> {
     Some(Packed { words, mips })
 }
 
+/// The bytes of the resource mip `mip` of `slice` sits in: its own, or for a mip in the packed tail
+/// the whole tail's, which its elements can sit anywhere in.
+pub fn span(surface: &Surface, slice: u32, mip: u32) -> Option<std::ops::Range<u64>> {
+    let plane = surface.plane();
+    let tail = plane.unpacked_mip_count()..plane.mip_count();
+    if !tail.contains(&mip) {
+        return plane.mip_range_in_slice(slice, mip);
+    }
+    let ranges: Vec<_> = tail.filter_map(|m| plane.mip_range_in_slice(slice, m)).collect();
+    Some(ranges.iter().map(|r| r.start).min()?..ranges.iter().map(|r| r.end).max()?)
+}
+
 /// XG's dimension of a volume.
 const VOLUME: u32 = 4;
 
 /// The program's constants, in `PROGRAM`'s `cbuffer` order.
-pub const CONSTANTS: usize = 11;
+pub const CONSTANTS: usize = 12;
 
 /// The program's threads in a group along a row, as `PROGRAM` declares; each writes one dword.
 pub const GROUP: u32 = 64;
 
 /// One subresource's dispatch: `mip`'s terms, untiled into rows from byte `out` of the linear buffer, `pitch` bytes
-/// apart, the first `row_bytes` of `rows` rows; `bytes` is the texture's size, past which nothing is read. Its
-/// constants and its groups, or none when a value doesn't fit or there is nothing to write.
-pub fn dispatch(mip: &Mip, bytes: u64, out: u64, pitch: u64, row_bytes: u64, rows: u32) -> Option<([u32; CONSTANTS], [u32; 2])> {
+/// apart, the first `row_bytes` of `rows` rows; `read` is the bytes of the texture the program is given, from its
+/// first, outside which nothing is read. Its constants and its groups, or none when a value doesn't fit or there is
+/// nothing to write.
+pub fn dispatch(
+    mip: &Mip,
+    read: std::ops::Range<u64>,
+    out: u64,
+    pitch: u64,
+    row_bytes: u64,
+    rows: u32,
+) -> Option<([u32; CONSTANTS], [u32; 2])> {
     let width = mip.width.min(u32::try_from(row_bytes / u64::from(mip.element)).ok()?);
     let height = mip.height.min(rows);
     let row_bytes = width.checked_mul(mip.element)?;
-    if width == 0 || height == 0 || pitch < u64::from(row_bytes) {
+    if width == 0 || height == 0 || pitch < u64::from(row_bytes) || read.end < read.start.checked_add(4)? || !read.start.is_multiple_of(4) {
         return None;
     }
     let end = out.checked_add(pitch.checked_mul(u64::from(height - 1))?)?.checked_add(u64::from(row_bytes.next_multiple_of(4)))?;
@@ -121,22 +141,23 @@ pub fn dispatch(mip: &Mip, bytes: u64, out: u64, pitch: u64, row_bytes: u64, row
         height,
         u32::try_from(out).ok()?,
         u32::try_from(pitch).ok()?,
-        u32::try_from(bytes).ok()?,
+        u32::try_from(read.start).ok()?,
+        u32::try_from(read.end).ok()?,
     ];
     Some((constants, [row_bytes.div_ceil(4).div_ceil(GROUP), height]))
 }
 
 /// The untile program: thread `(x, y)` writes dword `x` of row `y`. The tiled bytes at `t0`, the packed terms at
-/// `t1`, the linear rows at `u0`, the constants of [`dispatch`] at `b0`. A read past the texture's bytes reads
-/// zero, and every load is clamped inside them (both sides of HLSL's `?:` run), so a bad term can't reach memory outside
-/// the texture.
+/// `t1`, the linear rows at `u0`, the constants of [`dispatch`] at `b0`. `t0` starts at byte `from` of the texture
+/// and holds its bytes up to `end`: a read outside them reads zero, and every load is clamped inside them (both sides of
+/// HLSL's `?:` run), so a bad term can't reach memory outside them.
 pub const PROGRAM: &str = r"
 ByteAddressBuffer tiled : register(t0);
 ByteAddressBuffer terms : register(t1);
 RWByteAddressBuffer untiled : register(u0);
 cbuffer Mip : register(b0) {
     uint base; uint low; uint element; uint run; uint columns_at; uint rows_at;
-    uint row_bytes; uint height; uint out_at; uint pitch; uint bytes;
+    uint row_bytes; uint height; uint out_at; uint pitch; uint from; uint end;
 };
 uint place(uint x, uint row) {
     uint q = x / run;
@@ -144,8 +165,8 @@ uint place(uint x, uint row) {
     return base + ((column & ~low) + (row & ~low)) + ((column ^ row) & low) + (x - q * run) * element;
 }
 uint word_at(uint a) {
-    uint word = tiled.Load(min(a, bytes - 4));
-    return a + 4 <= bytes ? word : 0;
+    uint word = tiled.Load(clamp(a, from, end - 4) - from);
+    return a >= from && a + 4 <= end ? word : 0;
 }
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
@@ -304,7 +325,7 @@ mod tests {
 
     /// What `PROGRAM` writes for one dispatch, thread by thread, as its HLSL reads.
     fn run(constants: &[u32; CONSTANTS], [gx, gy]: [u32; 2], terms: &[u32], tiled: &[u8], linear: &mut [u8]) {
-        let [base, low, element, run, columns_at, rows_at, row_bytes, height, out_at, pitch, bytes] = *constants;
+        let [base, low, element, run, columns_at, rows_at, row_bytes, height, out_at, pitch, from, end] = *constants;
         let load = |words: &[u8], a: u32| u32::from_le_bytes(words[a as usize..a as usize + 4].try_into().unwrap());
         let term = |a: u32| terms[a as usize / 4];
         let place = |x: u32, row: u32| {
@@ -314,7 +335,10 @@ mod tests {
                 .wrapping_add((column ^ row) & low)
                 .wrapping_add((x - q * run) * element)
         };
-        let word_at = |a: u32| if a.checked_add(4).is_some_and(|e| e <= bytes) { load(tiled, a) } else { 0 };
+        let word_at = |a: u32| {
+            let word = load(tiled, a.clamp(from, end - 4) - from);
+            if a >= from && a.checked_add(4).is_some_and(|e| e <= end) { word } else { 0 }
+        };
         for y in 0..gy {
             for tx in 0..gx * GROUP {
                 let at = tx * 4;
@@ -365,11 +389,17 @@ mod tests {
         for (i, &(mip, slice, out, pitch, row_bytes, rows)) in subresources.iter().enumerate() {
             let r = Rows { mip, slice, offset: out as usize, pitch: pitch as usize, rows, row_bytes: row_bytes as usize, depth: 1 };
             assert!(untile::untile(s, &tiled, &r, &mut cpu), "{r:?}");
-            let d = dispatch(&packed.mips[i], s.size(), out, pitch, row_bytes, rows).expect("a dispatch");
+            let d = dispatch(&packed.mips[i], 0..s.size(), out, pitch, row_bytes, rows).expect("a dispatch");
             run(&d.0, d.1, &packed.words, &tiled, &mut gpu);
+            let own = span(s, slice, mip).unwrap();
+            let mut alone = vec![0u8; offset as usize];
+            let d = dispatch(&packed.mips[i], own.clone(), out, pitch, row_bytes, rows).expect("a dispatch of its own bytes");
+            run(&d.0, d.1, &packed.words, &tiled[own.start as usize..own.end as usize], &mut alone);
             for y in 0..rows as usize {
                 let at = out as usize + y * pitch as usize;
-                assert_eq!(gpu[at..at + row_bytes as usize], cpu[at..at + row_bytes as usize], "mip {mip}, slice {slice}, row {y}");
+                let row = at..at + row_bytes as usize;
+                assert_eq!(gpu[row.clone()], cpu[row.clone()], "mip {mip}, slice {slice}, row {y}");
+                assert_eq!(alone[row.clone()], cpu[row], "mip {mip}, slice {slice}, row {y}, given only its own bytes");
             }
         }
     }
@@ -408,13 +438,16 @@ mod tests {
     #[test]
     fn a_dispatch_reads_and_writes_only_inside_its_bounds() {
         let mip = Mip { base: 0, low: 0xff, element: 4, run: 4, columns_at: 0, rows_at: 64, width: 16, height: 8 };
-        let (c, groups) = dispatch(&mip, 4096, 512, 256, 64, 8).unwrap();
+        let (c, groups) = dispatch(&mip, 0..4096, 512, 256, 64, 8).unwrap();
         assert_eq!(groups, [1, 8]);
         assert_eq!(c[6], 64, "row bytes");
-        assert_eq!(dispatch(&mip, 4096, 512, 256, 1024, 100).unwrap().0[6..8], [64, 8], "clamped to the terms");
-        assert!(dispatch(&mip, 4096, 0, 32, 64, 8).is_none(), "a pitch shorter than a row");
-        assert!(dispatch(&mip, 4096, u64::from(u32::MAX), 256, 64, 8).is_none(), "rows past 32-bit offsets");
-        assert!(dispatch(&mip, 1 << 32, 0, 256, 64, 8).is_none(), "a texture past 32-bit offsets");
-        assert!(dispatch(&mip, 4096, 0, 256, 2, 8).is_none(), "less than an element");
+        assert_eq!(c[10..], [0, 4096], "the bytes it reads");
+        assert_eq!(dispatch(&mip, 0..4096, 512, 256, 1024, 100).unwrap().0[6..8], [64, 8], "clamped to the terms");
+        assert!(dispatch(&mip, 0..4096, 0, 32, 64, 8).is_none(), "a pitch shorter than a row");
+        assert!(dispatch(&mip, 0..4096, u64::from(u32::MAX), 256, 64, 8).is_none(), "rows past 32-bit offsets");
+        assert!(dispatch(&mip, 0..1 << 32, 0, 256, 64, 8).is_none(), "a texture past 32-bit offsets");
+        assert!(dispatch(&mip, 0..4096, 0, 256, 2, 8).is_none(), "less than an element");
+        assert!(dispatch(&mip, 256..258, 0, 256, 64, 8).is_none(), "less than a dword to read");
+        assert!(dispatch(&mip, 258..4096, 0, 256, 64, 8).is_none(), "bytes from off a dword");
     }
 }

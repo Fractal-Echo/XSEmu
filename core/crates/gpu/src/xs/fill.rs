@@ -32,7 +32,7 @@ use super::resource::{Chunk, Resource, console_desc};
 use super::states;
 use super::tiles::{Cover, Tiles};
 use super::untile::{self, Rows};
-use super::untile_gpu::{self, Program, Tables};
+use super::untile_gpu::{self, Program, Tables, span};
 use crate::d3d;
 use crate::formats::xg_layout::Surface;
 
@@ -188,10 +188,13 @@ struct Scratch {
     _charge: Charge,
 }
 
-/// Where the GPU untile reads a texture: the heap over its title memory, where its bytes start in it, and its terms.
+/// Where the GPU untile reads a texture: the heap over its title memory, where the bytes it reads start in it, and
+/// its terms.
 struct Source {
     chunk: Arc<Chunk>,
     into: u64,
+    /// The bytes of the texture the heap holds from `into`, those its subresources to fill sit in.
+    read: Range<u64>,
     tables: Arc<Tables>,
 }
 
@@ -576,10 +579,16 @@ impl Host {
             if footprints.is_empty() {
                 continue;
             }
-            let source = program
-                .as_ref()
-                .filter(|_| gpu_total + end <= u64::from(u32::MAX))
-                .and_then(|_| gpu_source(d, res, tracked, &surface, &fills.tables));
+            let source = match &program {
+                None => None,
+                Some(_) if gpu_total + end > u64::from(u32::MAX) => {
+                    add(Count::FillCpuOther, footprints.len() as u64);
+                    None
+                }
+                Some(_) => gpu_source(d, res, tracked, &surface, &footprints, &fills.tables)
+                    .inspect_err(|why| add(why.count(), footprints.len() as u64))
+                    .ok(),
+            };
             let total = if source.is_some() { &mut gpu_total } else { &mut cpu_total };
             for (_, f, rows) in &mut footprints {
                 f.Offset += *total;
@@ -724,7 +733,7 @@ unsafe fn untile_on_gpu(list: &ID3D12GraphicsCommandList, program: &Program, scr
             for (_, f, rows) in footprints {
                 let i = (rows.mip + rows.slice * mips) as usize;
                 let made = s.tables.mips.get(i).and_then(|m| {
-                    untile_gpu::dispatch(m, surface.size(), f.Offset, u64::from(f.Footprint.RowPitch), rows.row_bytes as u64, rows.rows)
+                    untile_gpu::dispatch(m, s.read.clone(), f.Offset, u64::from(f.Footprint.RowPitch), rows.row_bytes as u64, rows.rows)
                 });
                 match made {
                     Some(d) => {
@@ -742,18 +751,50 @@ unsafe fn untile_on_gpu(list: &ID3D12GraphicsCommandList, program: &Program, scr
     }
 }
 
-/// Where the GPU untile reads `r`, a texture laid out as `surface`: the host heap over its title memory, when one run of
-/// one heap with a buffer over it holds all its bytes (a section's in order, or an allocation's), and the terms of its
-/// description, made once and shared. None when it stays on the CPU.
+/// Why a texture a fill copies stays on the CPU untile, counted by subresource.
+#[derive(Clone, Copy, Debug)]
+enum Fallback {
+    /// A volume, which the program doesn't untile.
+    Volume,
+    /// A texture with a subresource the console layout's address terms don't describe, or past 32-bit offsets.
+    NoTerms,
+    /// The bytes it fills aren't all mapped from sections, or mapped from more than one.
+    Unmapped,
+    Sections,
+    /// Mapped from one section, its pages not in the section's order.
+    OutOfOrder,
+    /// Its memory is no section's, and the host couldn't open it as a heap with a buffer over it.
+    NoHeap,
+}
+
+impl Fallback {
+    fn count(self) -> super::activity::Count {
+        use super::activity::Count;
+        match self {
+            Fallback::Volume => Count::FillCpuVolume,
+            Fallback::NoTerms => Count::FillCpuNoTerms,
+            Fallback::Unmapped => Count::FillCpuUnmapped,
+            Fallback::Sections => Count::FillCpuSections,
+            Fallback::OutOfOrder => Count::FillCpuOutOfOrder,
+            Fallback::NoHeap => Count::FillCpuNoHeap,
+        }
+    }
+}
+
+/// Where the GPU untile reads `r`, a texture laid out as `surface`, to fill `footprints`: the host heap over the bytes
+/// of the texture those subresources sit in, when one run of one heap with a buffer over it holds them all (a section's
+/// in order, or an allocation's), and the terms of its description, made once and shared. Why not, when it stays on the
+/// CPU.
 fn gpu_source(
     d: &Device,
     r: &Resource,
     tracked: &Tracked,
     surface: &Surface,
+    footprints: &[(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, Rows)],
     shared: &Mutex<HashMap<[u64; 11], Weak<Tables>>>,
-) -> Option<Source> {
+) -> Result<Source, Fallback> {
     if r.desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
-        return None;
+        return Err(Fallback::Volume);
     }
     let tables = tracked
         .tables
@@ -770,25 +811,34 @@ fn gpu_source(
             shared.insert(key, Arc::downgrade(&t));
             Some(t)
         })
-        .clone()?;
-    let bytes = surface.size();
-    let in_sections = !xsemu_memory::sections::within(r.address, bytes).is_empty();
-    if in_sections && xsemu_memory::sections::backing(r.address, bytes).is_none() {
-        return None;
+        .clone()
+        .ok_or(Fallback::NoTerms)?;
+    let spans: Vec<Range<u64>> = footprints.iter().filter_map(|(_, _, rows)| span(surface, rows.slice, rows.mip)).collect();
+    let (Some(from), Some(end)) = (spans.iter().map(|s| s.start).min(), spans.iter().map(|s| s.end).max()) else {
+        return Err(Fallback::NoTerms);
+    };
+    let (address, bytes) = (r.address + from, end - from);
+    let in_sections = !xsemu_memory::sections::within(address, bytes).is_empty();
+    if in_sections && xsemu_memory::sections::backing(address, bytes).is_none() {
+        return Err(match xsemu_memory::sections::views(address, bytes) {
+            None => Fallback::Unmapped,
+            Some(v) if v.iter().all(|w| w.section.id == v[0].section.id) => Fallback::OutOfOrder,
+            Some(_) => Fallback::Sections,
+        });
     }
     if !in_sections && tracked.no_heap.load(Ordering::Relaxed) {
-        return None;
+        return Err(Fallback::NoHeap);
     }
-    match d.chunks.open(&d.gpu.device, &d.bindless, r.address, bytes) {
+    match d.chunks.open(&d.gpu.device, &d.bindless, address, bytes) {
         Ok((chunk, into)) if chunk.raw().is_some() => {
             *tracked.chunk.lock().unwrap_or_else(|e| e.into_inner()) = Some(chunk.clone());
-            Some(Source { chunk, into, tables })
+            Ok(Source { chunk, into, read: from..end, tables })
         }
         _ => {
             if !in_sections {
                 tracked.no_heap.store(true, Ordering::Relaxed);
             }
-            None
+            Err(Fallback::NoHeap)
         }
     }
 }
@@ -958,18 +1008,6 @@ fn read_into(address: u64, into: &mut [u8]) {
         let _ = unsafe { ReadProcessMemory(GetCurrentProcess(), at as *const c_void, part.as_mut_ptr().cast(), part.len(), None) };
         at = next;
     }
-}
-
-/// The bytes of the resource mip `mip` of `slice` sits in: its own, or for a mip in the packed tail
-/// the whole tail's, which its elements can sit anywhere in.
-fn span(surface: &Surface, slice: u32, mip: u32) -> Option<Range<u64>> {
-    let plane = surface.plane();
-    let tail = plane.unpacked_mip_count()..plane.mip_count();
-    if !tail.contains(&mip) {
-        return plane.mip_range_in_slice(slice, mip);
-    }
-    let ranges: Vec<_> = tail.filter_map(|m| plane.mip_range_in_slice(slice, m)).collect();
-    Some(ranges.iter().map(|r| r.start).min()?..ranges.iter().map(|r| r.end).max()?)
 }
 
 /// The barriers that take `subresources` of a texture whose subresources are in `states` to

@@ -60,6 +60,16 @@ pub enum Count {
     FillFindUs,
     FillAheadUs,
     FillAheadPages,
+    /// Subresources a fill untiled on the CPU while `gpu.untile_on_gpu` is on, by why: a volume, no address terms for
+    /// its layout, bytes not all mapped from sections, mapped from more than one, from one out of its order, memory the
+    /// host can't open as a heap, and the rest (past the scratch buffer's 32-bit offsets).
+    FillCpuVolume,
+    FillCpuNoTerms,
+    FillCpuUnmapped,
+    FillCpuSections,
+    FillCpuOutOfOrder,
+    FillCpuNoHeap,
+    FillCpuOther,
     /// Presses and releases a `--input-script` gave the title.
     ScriptedInput,
     /// The microseconds submits spent bringing the mirrors of shader-visible heaps up to date (logged as
@@ -134,6 +144,13 @@ const NAMES: [&str; COUNTS] = [
     "ms finding written textures",
     "ms taking pages ahead",
     "pages taken ahead",
+    "CPU-untiled volumes",
+    "CPU-untiled without address terms",
+    "CPU-untiled not all in section views",
+    "CPU-untiled across sections",
+    "CPU-untiled out of section order",
+    "CPU-untiled with no heap",
+    "CPU-untiled for other reasons",
     "scripted inputs",
     "ms syncing descriptors",
     "slots remirrored for their resource",
