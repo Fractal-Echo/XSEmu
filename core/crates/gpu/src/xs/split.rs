@@ -65,9 +65,22 @@ pub static CUT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new
 /// The most scratch one run of a dispatch's groups takes.
 pub const SCRATCH_BYTES: u64 = 256 << 20;
 
-/// How many parts a program is cut into, in turn, until the host takes every part.
-#[cfg(windows)]
-const PIECES: [usize; 3] = [2, 3, 4];
+/// How many parts a program is cut into, in turn, until the host takes every part: from the first that leaves each
+/// part about [`PART_BYTES`] of the whole program's DXIL.
+#[cfg(any(windows, test))]
+const PIECES: [usize; 6] = [2, 3, 4, 6, 8, 12];
+
+/// The DXIL a part is aimed at. The RTX 3080 took parts of 64-200 KiB of the 7,536-dword compute program and refused
+/// ones of 175-300 KiB, so a part's size alone doesn't decide it; past the first count tried, more parts are tried.
+#[cfg(any(windows, test))]
+const PART_BYTES: usize = 128 << 10;
+
+/// The part counts [`build`] tries for a program whose whole DXIL is `whole` bytes.
+#[cfg(any(windows, test))]
+fn pieces(whole: usize) -> &'static [usize] {
+    let first = PIECES.iter().position(|&p| whole.div_ceil(p) <= PART_BYTES).unwrap_or(PIECES.len() - 1);
+    &PIECES[first..]
+}
 
 /// The parts of a compute program, each a host pipeline against `root`.
 #[cfg(windows)]
@@ -115,19 +128,20 @@ fn runs(group_bytes: u64, launch: Launch) -> Result<Vec<[u32; 8]>, String> {
     }
 }
 
-/// `native` cut into parts and each compiled on `device` by `compile`, in [`PIECES`] parts in turn until every part
-/// compiles; `place` places its static samplers.
+/// `native`, whose whole DXIL is `whole` bytes, cut into parts and each compiled on `device` by `compile`, in each
+/// count of [`pieces`] in turn until every part compiles; `place` places its static samplers.
 #[cfg(windows)]
 pub fn build(
     device: &ID3D12Device,
     native: &NativeProgram,
     known: &Known,
     place: &mut xsemu_shader::translate::PlaceSampler<'_>,
+    whole: usize,
     compile: impl Fn(&ID3D12RootSignature, &[u8]) -> windows::core::Result<ID3D12PipelineState>,
 ) -> Result<Parts, String> {
     let root = split_root(device).map_err(|e| format!("the split root signature: {e}"))?;
     let mut why = String::new();
-    for pieces in PIECES {
+    for &pieces in pieces(whole) {
         let s = split::translate_on_host(native, place, known, pieces).map_err(|e| format!("the translator can't cut it: {e}"))?;
         let mut pipelines = Vec::with_capacity(s.parts.len());
         for (i, part) in s.parts.iter().enumerate() {
@@ -201,6 +215,14 @@ pub const ARGUMENTS_PARAM: u32 = 4;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_program_is_cut_into_parts_of_about_the_aimed_size_first() {
+        assert_eq!(pieces(100 << 10), &PIECES[..]);
+        assert_eq!(pieces(332 << 10), &[3, 4, 6, 8, 12]);
+        assert_eq!(pieces(529 << 10), &[6, 8, 12]);
+        assert_eq!(pieces(4 << 20), &[12]);
+    }
 
     #[test]
     fn a_dispatch_past_the_scratch_runs_again_for_each_run_of_groups() {
