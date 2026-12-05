@@ -2132,3 +2132,32 @@ fn mesh_programs_translate_to_valid_dxil() {
         check(&format!("{name}-pairs"), &t);
     }
 }
+
+#[test]
+fn programs_that_trace_rays_are_told_apart() {
+    let mut plain = crate::testing::Asm::new();
+    plain.sop1("s_mov_b32", Operand::Sgpr(3), Operand::Int(0));
+    let mut rays = plain.clone();
+    let m = crate::isa::Mimg {
+        dmask: 0xf,
+        dim: 0,
+        unorm: false,
+        glc: false,
+        dlc: false,
+        slc: false,
+        r128: true,
+        tfe: false,
+        lwe: false,
+        a16: false,
+        d16: false,
+        vaddr: vec![0],
+        nsa: false,
+        vdata: 20,
+        srsrc: 8,
+        ssamp: 0,
+    };
+    rays.inst(crate::isa::Op::ImageBvhIntersectRay, crate::isa::Fields::Mimg(m));
+    assert!(!traces_rays(&cs(plain.finish(), 8)));
+    assert!(traces_rays(&cs(rays.finish(), 8)));
+    assert!(!traces_rays(&cs(vec![0xffff_ffff; 3], 8)), "code that doesn't decode traces nothing");
+}
