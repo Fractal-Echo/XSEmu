@@ -208,27 +208,32 @@ impl Device {
         let started = std::time::Instant::now();
         super::activity::timed(super::activity::Count::SyncSweepNs, || self.small.sweep());
         let _one = super::activity::timed(super::activity::Count::SyncWaitNs, || self.syncing.lock().unwrap_or_else(|e| e.into_inner()));
-        self.raw_views.lock().unwrap_or_else(|e| e.into_inner()).begin_sync();
+        super::activity::timed(super::activity::Count::SyncRawLockNs, || self.raw_views.lock().unwrap_or_else(|e| e.into_inner()))
+            .begin_sync();
         let heaps: Vec<_> = {
             let mut list = self.mirrored_heaps.lock().unwrap_or_else(|e| e.into_inner());
             list.retain(|h| h.strong_count() > 0);
             list.iter().filter_map(Weak::upgrade).collect()
         };
-        let stale = self.bindless.take_stale();
-        let mut pages = Vec::new();
-        for heap in &heaps {
-            heap.sync(&self.bindless, &stale, &mut pages);
-        }
-        let starved = self.bindless.take_starved();
-        if !starved.is_empty() {
+        super::activity::timed(super::activity::Count::SyncHeapsNs, || {
+            let stale = self.bindless.take_stale();
+            let mut pages = Vec::new();
             for heap in &heaps {
-                heap.sync(&self.bindless, &starved, &mut pages);
+                heap.sync(&self.bindless, &stale, &mut pages);
             }
-        }
+            let starved = self.bindless.take_starved();
+            if !starved.is_empty() {
+                for heap in &heaps {
+                    heap.sync(&self.bindless, &starved, &mut pages);
+                }
+            }
+        });
         super::activity::timed(super::activity::Count::SyncRetireNs, || {
             let now = self.submitted_now();
             let released = {
-                let mut views = self.raw_views.lock().unwrap_or_else(|e| e.into_inner());
+                let mut views = super::activity::timed(super::activity::Count::SyncRawLockNs, || {
+                    self.raw_views.lock().unwrap_or_else(|e| e.into_inner())
+                });
                 views.stamp(now);
                 // SAFETY: plain queries on live fences.
                 views.release(|work| work.iter().all(|(fence, n)| unsafe { fence.GetCompletedValue() } >= *n))

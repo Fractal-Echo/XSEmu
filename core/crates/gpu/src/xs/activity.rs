@@ -91,13 +91,19 @@ pub enum Count {
     SyncSweepNs,
     SyncStaleNs,
     SyncRetireNs,
+    /// And waiting for the raw views' lock at the sync's start and at the release, and going through the heaps in
+    /// all. In nanoseconds, logged as milliseconds.
+    SyncRawLockNs,
+    SyncHeapsNs,
 }
 
-const COUNTS: usize = Count::SyncRetireNs as usize + 1;
+const COUNTS: usize = Count::SyncHeapsNs as usize + 1;
 /// The counters kept in microseconds and logged in milliseconds.
 const MICROS: [Count; 4] = [Count::FillTakeUs, Count::FillUntileUs, Count::FillUs, Count::SyncUs];
 /// The counters kept in nanoseconds and logged in milliseconds.
-const NANOS: [Count; 9] = [
+const NANOS: [Count; 11] = [
+    Count::SyncRawLockNs,
+    Count::SyncHeapsNs,
     Count::SyncWaitNs,
     Count::LookupNs,
     Count::ViewNs,
@@ -152,6 +158,8 @@ const NAMES: [&str; COUNTS] = [
     "ms sweeping small-texture heaps",
     "ms remirroring slots for their resource",
     "ms releasing raw-view textures",
+    "ms waiting for the raw views",
+    "ms on descriptor heaps",
 ];
 /// How often the counters are logged.
 pub const PERIOD: Duration = Duration::from_secs(10);
