@@ -1859,9 +1859,10 @@ mod tests {
         assert_eq!(xmem_free_physical_pages(1, page.as_ptr()), 1);
     }
 
-    /// DirectStorage writes a destination in physical pages through a view of the Core's own: the
-    /// bytes land in the title's pages, in the order given, and write tracking counts the write
-    /// at the title's watched address of them, mapped with no CPU access as titles map them.
+    /// DirectStorage writes a destination in physical pages through the Core's view of their section: the
+    /// bytes land in the title's pages, in the order given, each page at the same address of the Core's every time, and
+    /// write tracking counts the write at the title's watched address of them, mapped with no CPU
+    /// access as titles map them. Finding the pages commits them.
     #[test]
     fn physical_pages_written_through_a_core_view_are_written_at_the_titles_addresses() {
         let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -1872,16 +1873,23 @@ mod tests {
         assert_eq!(xmem_map_physical_pages(at as *mut c_void, 2, pages.as_ptr()) as u64, at);
         watch::arm(at + PAGE, 0x1000);
         let _ = watch::take_written(at, 2 * PAGE);
+        use xsemu_memory::core_view::CoreView;
+        let one = CoreView::map(&pages[..1], 0x10, PAGE - 0x10).unwrap();
+        let [(start, len)] = *one.pieces() else { panic!("one run: {:?}", one.pieces()) };
+        assert_eq!(len, PAGE - 0x10);
         {
-            let view = xsemu_memory::core_view::CoreView::map(&[pages[1], pages[0]]).unwrap();
-            let held = watch::writing(view.base(), 0x1000);
+            let view = CoreView::map(&[pages[1], pages[0]], 0, 2 * PAGE).unwrap();
+            let [(second, _), (first, _)] = *view.pieces() else { panic!("two runs: {:?}", view.pieces()) };
+            assert_eq!((first + 0x10, second), (start, first + PAGE), "the same addresses every time, by arithmetic");
+            let held = watch::writing(second, 0x1000);
             // SAFETY: the view's first page, the title's second, committed and writable.
-            unsafe { (view.base() as *mut u64).write(77) };
+            unsafe { (second as *mut u64).write(77) };
             drop(held);
         }
         assert_eq!(read(at + PAGE), 77, "the view's first page is the title's second");
         assert_eq!(watch::take_written(at + PAGE, 0x1000), [at + PAGE], "seen at the watched address");
-        assert!(xsemu_memory::core_view::CoreView::map(&[pages[0] + 1]).is_err(), "not a page's first frame");
+        assert!(CoreView::map(&[pages[0] + 1], 0, 8).is_err(), "not a page's first frame");
+        assert!(CoreView::map(&[pages[0]], 0, PAGE + 1).is_err(), "too few pages for the bytes");
         watch::disarm(at + PAGE, 0x1000);
         assert_eq!(virtual_free(at as *mut c_void, 0, MEM_RELEASE.0), 1);
         assert_eq!(xmem_free_physical_pages(2, pages.as_ptr()), 1);

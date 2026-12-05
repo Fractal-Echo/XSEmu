@@ -44,10 +44,9 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use windows::Win32::Foundation::{CloseHandle, GetLastError, HANDLE, INVALID_HANDLE_VALUE};
 use windows::Win32::System::Memory::{
-    CreateFileMappingW, MEM_COMMIT, MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE, MEM_RESERVE_PLACEHOLDER,
-    MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile3, MemoryRegionInfo, PAGE_EXECUTE_READWRITE, PAGE_NOACCESS,
-    PAGE_READWRITE, QueryVirtualMemoryInformation, SEC_COMMIT, SEC_RESERVE, UnmapViewOfFile2, VIRTUAL_FREE_TYPE, VirtualAlloc,
-    VirtualAlloc2, VirtualFree, VirtualQuery, WIN32_MEMORY_REGION_INFORMATION,
+    CreateFileMappingW, MEM_COMMIT, MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEMORY_BASIC_INFORMATION,
+    MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile3, MemoryRegionInfo, PAGE_EXECUTE_READWRITE, PAGE_READWRITE, QueryVirtualMemoryInformation,
+    SEC_COMMIT, SEC_RESERVE, UnmapViewOfFile2, VIRTUAL_FREE_TYPE, VirtualAlloc, VirtualFree, VirtualQuery, WIN32_MEMORY_REGION_INFORMATION,
 };
 use windows::Win32::System::Threading::GetCurrentProcess;
 use windows::core::PCWSTR;
@@ -75,8 +74,6 @@ struct Pool {
     section: usize,
     /// How many views of it are mapped: its handle stays open while any is.
     mapped: u64,
-    /// Which of its pages are allocated, a bit each.
-    used: Vec<u64>,
     /// Whose pages it holds: the title's (`title.heap`), or its graphics commits'
     /// (`title.graphics`); the two never share a section.
     owner: Owner,
@@ -85,17 +82,37 @@ struct Pool {
 }
 
 /// Which of a section's pages are committed, a bit each: all of a section committed whole, the ones used so far of one
-/// committed on use. The fault handler reads and sets them without [`PHYSICAL`].
+/// committed on use. The fault handler reads and sets them without [`PHYSICAL`]. It also holds the section mapped whole
+/// at an address of the Core's own until the section is closed and no write through it is left.
 struct Bits {
     /// The section's first page number.
     first: u64,
+    pages: u64,
+    /// Where the whole section is mapped for the Core: page `n` of it is at `core + n * PAGE`.
+    core: u64,
+    /// Which of its pages are allocated: changed under [`PHYSICAL`], read without it too.
+    used: Box<[AtomicU64]>,
     backed: Box<[AtomicU64]>,
     /// How many of its pages are committed, charged to the section's owner.
     count: AtomicU64,
     charge: Mutex<Charge>,
 }
 
+impl Drop for Bits {
+    fn drop(&mut self) {
+        watch::unmapped(self.core, self.pages * PAGE);
+        // SAFETY: the section's view of the Core's, mapped when it was made; nothing writes through it any more.
+        let _ = unsafe {
+            UnmapViewOfFile2(GetCurrentProcess(), MEMORY_MAPPED_VIEW_ADDRESS { Value: self.core as *mut c_void }, Default::default())
+        };
+    }
+}
+
 impl Bits {
+    fn is_used(&self, n: u64) -> bool {
+        self.used[(n / 64) as usize].load(Ordering::Acquire) & (1 << (n % 64)) != 0
+    }
+
     fn is_backed(&self, n: u64) -> bool {
         self.backed[(n / 64) as usize].load(Ordering::Acquire) & (1 << (n % 64)) != 0
     }
@@ -117,21 +134,28 @@ impl Bits {
 /// [`PHYSICAL`].
 static BITS: RwLock<BTreeMap<u64, Arc<Bits>>> = RwLock::new(BTreeMap::new());
 
+/// The same, by the section's first page number: what DirectStorage finds a page's address of the Core's in.
+static CORE: RwLock<BTreeMap<u64, Arc<Bits>>> = RwLock::new(BTreeMap::new());
+
 /// The addresses whose views are being changed: the fault handler reads a view only outside them.
 static CHANGING: Spans = Spans::new();
 
 impl Pool {
     fn is_used(&self, n: u64) -> bool {
-        self.used[(n / 64) as usize] & (1 << (n % 64)) != 0
+        self.bits.is_used(n)
     }
 
     fn set(&mut self, n: u64, on: bool) {
         let (word, bit) = ((n / 64) as usize, 1u64 << (n % 64));
-        if on { self.used[word] |= bit } else { self.used[word] &= !bit }
+        if on {
+            self.bits.used[word].fetch_or(bit, Ordering::AcqRel)
+        } else {
+            self.bits.used[word].fetch_and(!bit, Ordering::AcqRel)
+        };
     }
 
     fn free_pages(&self) -> u64 {
-        self.pages - self.used.iter().map(|w| u64::from(w.count_ones())).sum::<u64>()
+        self.pages - self.bits.used.iter().map(|w| u64::from(w.load(Ordering::Acquire).count_ones())).sum::<u64>()
     }
 
     fn is_backed(&self, n: u64) -> bool {
@@ -287,23 +311,32 @@ impl Physical {
             )
         }
         .map_err(|_| ERROR_NOT_ENOUGH_MEMORY)?;
+        // SAFETY: the whole section, read-write, at an address the OS picks; reserved only where the section is.
+        let core = unsafe {
+            MapViewOfFile3(section, Some(GetCurrentProcess()), None, 0, bytes as usize, Default::default(), PAGE_READWRITE.0, None)
+        }
+        .Value as u64;
+        if core == 0 {
+            let code = last_error();
+            // SAFETY: the section just made, with no view.
+            let _ = unsafe { CloseHandle(section) };
+            return Err(code);
+        }
+        watch::core_mapped(core, bytes, first * PAGE);
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let bits = Arc::new(Bits {
             first,
+            pages,
+            core,
+            used: (0..pages.div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
             backed: (0..pages.div_ceil(64)).map(|_| AtomicU64::new(if on_use { 0 } else { u64::MAX })).collect(),
             count: AtomicU64::new(if on_use { 0 } else { pages }),
             charge: Mutex::new(charge_section(owner, if on_use { 0 } else { bytes })),
         });
-        let pool = Pool {
-            id: NEXT.fetch_add(1, Ordering::Relaxed),
-            pages,
-            section: section.0 as usize,
-            mapped: 0,
-            used: vec![0; pages.div_ceil(64) as usize],
-            owner,
-            bits: bits.clone(),
-        };
-        BITS.write().unwrap_or_else(|e| e.into_inner()).insert(pool.id, bits);
+        let pool =
+            Pool { id: NEXT.fetch_add(1, Ordering::Relaxed), pages, section: section.0 as usize, mapped: 0, owner, bits: bits.clone() };
+        BITS.write().unwrap_or_else(|e| e.into_inner()).insert(pool.id, bits.clone());
+        CORE.write().unwrap_or_else(|e| e.into_inner()).insert(first, bits);
         self.pools.insert(first, pool);
         Ok(first)
     }
@@ -379,9 +412,10 @@ impl Physical {
         if self.pools.get(&first).is_some_and(|p| p.mapped == 0 && p.free_pages() == p.pages) {
             let pool = self.pools.remove(&first).expect("present");
             BITS.write().unwrap_or_else(|e| e.into_inner()).remove(&pool.id);
+            CORE.write().unwrap_or_else(|e| e.into_inner()).remove(&first);
             let gone: Vec<u64> = self.dirty.range(first..first + pool.pages).copied().collect();
             gone.iter().for_each(|page| _ = self.dirty.remove(page));
-            // SAFETY: the section's handle, closed once, with no view of it left.
+            // SAFETY: the section's handle, closed once, with no view of the title's left; the Core's goes with its `Bits`.
             let _ = unsafe { CloseHandle(HANDLE(pool.section as *mut c_void)) };
         }
     }
@@ -624,70 +658,6 @@ impl Physical {
         again.into_iter().try_for_each(|va| title_protect(va, protect))
     }
 
-    /// Maps the title's `pages` (64 KiB page numbers), in order, at a placeholder of the Core's own,
-    /// each page committed: the address, or the host's error. Write tracking learns each page as
-    /// an address of its memory.
-    fn core_view(&mut self, pages: &[u64]) -> Result<u64, u32> {
-        let len = pages.len() as u64 * PAGE;
-        // SAFETY: reserves a placeholder of the Core's own, as long as the pages.
-        let base = unsafe { VirtualAlloc2(None, None, len as usize, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS.0, None) } as u64;
-        if base == 0 {
-            return Err(last_error());
-        }
-        for (i, &page) in pages.iter().enumerate() {
-            let at = base + i as u64 * PAGE;
-            if let Err((code, reached)) = self.core_view_page(at, page, i + 1 < pages.len()) {
-                let total = pages.len() as u64;
-                match reached {
-                    Reached::Nothing => release_core_view(base, i as u64, total),
-                    Reached::Split => {
-                        release_core_view(base, i as u64, i as u64 + 1);
-                        release_core_view(at + PAGE, 0, total - i as u64 - 1);
-                    }
-                    Reached::Mapped => release_core_view(base, i as u64 + 1, total),
-                }
-                return Err(code);
-            }
-        }
-        Ok(base)
-    }
-
-    /// Maps `page` at `at`, the start of the placeholder left of a core view, splitting the rest
-    /// off first when `more` follow, and commits it. On failure, the host's error and how far it got.
-    fn core_view_page(&mut self, at: u64, page: u64, more: bool) -> Result<(), (u32, Reached)> {
-        let (first, n) = self.pool_of(page).ok_or((ERROR_INVALID_PARAMETER, Reached::Nothing))?;
-        if !self.pools[&first].is_used(n) {
-            return Err((ERROR_INVALID_PARAMETER, Reached::Nothing));
-        }
-        if more {
-            // SAFETY: splits the page at `at` off the placeholder the view is being mapped into.
-            unsafe { VirtualFree(at as *mut c_void, PAGE as usize, VIRTUAL_FREE_TYPE(MEM_RELEASE.0 | MEM_PRESERVE_PLACEHOLDER.0)) }
-                .map_err(|_| (last_error(), Reached::Nothing))?;
-        }
-        let split = if more { Reached::Split } else { Reached::Nothing };
-        let pool = &self.pools[&first];
-        // SAFETY: replaces the placeholder at `at`, one page, with a view of the pool's page.
-        let view = unsafe {
-            MapViewOfFile3(
-                HANDLE(pool.section as *mut c_void),
-                Some(GetCurrentProcess()),
-                Some(at as *const c_void),
-                n * PAGE,
-                PAGE as usize,
-                MEM_REPLACE_PLACEHOLDER,
-                PAGE_READWRITE.0,
-                None,
-            )
-        };
-        if view.Value.is_null() {
-            return Err((last_error(), split));
-        }
-        let id = pool.id;
-        let backed = self.back_section(id, n * PAGE, PAGE, at);
-        watch::mapped(at, PAGE, page * PAGE);
-        backed.map_err(|code| (code, Reached::Mapped))
-    }
-
     /// Commits bytes `[offset, offset + len)` of the section `id`, mapped at `via`, that aren't yet.
     fn back_section(&mut self, id: u64, offset: u64, len: u64, via: u64) -> Result<(), u32> {
         let Some((&base, pool)) = self.pools.iter().find(|(_, p)| p.id == id) else { return Ok(()) };
@@ -732,7 +702,12 @@ pub fn unbacked() -> u64 {
     p.pools
         .values()
         .map(|pool| {
-            pool.used.iter().zip(&pool.bits.backed).map(|(u, b)| u64::from((u & !b.load(Ordering::Acquire)).count_ones())).sum::<u64>()
+            let bits = &pool.bits;
+            bits.used
+                .iter()
+                .zip(&bits.backed)
+                .map(|(u, b)| u64::from((u.load(Ordering::Acquire) & !b.load(Ordering::Acquire)).count_ones()))
+                .sum::<u64>()
         })
         .sum::<u64>()
         * PAGE
@@ -757,32 +732,6 @@ pub fn view_at(address: u64) -> Option<(u64, u32)> {
     let p = physical();
     let (&at, view) = p.views.range(..=address).next_back()?;
     (address < at + view.pages * PAGE).then_some((at + view.pages * PAGE, view.protect))
-}
-
-/// How far [`Physical::core_view_page`] got before it failed: nothing to undo but the placeholder
-/// it was given, that placeholder split into the page and the rest, or the page mapped (and
-/// known to write tracking) in its own.
-#[derive(Clone, Copy)]
-enum Reached {
-    Nothing,
-    Split,
-    Mapped,
-}
-
-/// Unmaps the first `mapped` pages of the core view at `base`, `pages` long, and frees the rest of
-/// its placeholder.
-fn release_core_view(base: u64, mapped: u64, pages: u64) {
-    for i in 0..mapped {
-        let at = base + i * PAGE;
-        watch::unmapped(at, PAGE);
-        // SAFETY: a view `core_view` mapped at `at`.
-        let _ =
-            unsafe { UnmapViewOfFile2(GetCurrentProcess(), MEMORY_MAPPED_VIEW_ADDRESS { Value: at as *mut c_void }, Default::default()) };
-    }
-    if mapped < pages {
-        // SAFETY: the rest of the placeholder `core_view` reserved, never mapped.
-        let _ = unsafe { VirtualFree((base + mapped * PAGE) as *mut c_void, 0, MEM_RELEASE) };
-    }
 }
 
 /// Commits the page of a section reserved for commit on use that a view at `va` shows, if it isn't yet, without
@@ -814,18 +763,42 @@ fn commit_at(va: u64) -> Option<Result<Option<u64>, u32>> {
     Some(Ok(bits.back(n).then_some(bits.first + n)))
 }
 
-/// Sets the hooks [`xsemu_memory::core_view`] calls, once.
+/// Sets the hook [`xsemu_memory::core_view`] calls, once.
 fn install_core_views() {
     static SET: std::sync::Once = std::sync::Once::new();
-    SET.call_once(|| {
-        xsemu_memory::core_view::set(xsemu_memory::core_view::Hooks {
-            map: |frames| {
-                let pages: Option<Vec<u64>> = frames.iter().map(|&f| f.is_multiple_of(FRAMES).then_some(f / FRAMES)).collect();
-                physical().core_view(&pages.ok_or(ERROR_INVALID_PARAMETER)?)
-            },
-            unmap: |base, pages| release_core_view(base, pages, pages),
-        });
-    });
+    SET.call_once(|| xsemu_memory::core_view::set(xsemu_memory::core_view::Hooks { page: core_page }));
+}
+
+/// The page the title numbers `frame` at the Core's view of its section, committed: found by arithmetic, without
+/// [`PHYSICAL`]. Refused where the page isn't allocated.
+fn core_page(frame: u64) -> Result<(u64, xsemu_memory::core_view::Hold), u32> {
+    if !frame.is_multiple_of(FRAMES) {
+        return Err(ERROR_INVALID_PARAMETER);
+    }
+    let page = frame / FRAMES;
+    let bits = CORE
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .range(..=page)
+        .next_back()
+        .filter(|(first, bits)| page < *first + bits.pages)
+        .map(|(_, bits)| bits.clone())
+        .ok_or(ERROR_INVALID_PARAMETER)?;
+    let n = page - bits.first;
+    if !bits.is_used(n) {
+        return Err(ERROR_INVALID_PARAMETER);
+    }
+    let at = bits.core + n * PAGE;
+    if !bits.is_backed(n) {
+        // SAFETY: commits one page of the section through the Core's view of it, mapped read-write for the section's life.
+        if unsafe { VirtualAlloc(Some(at as *const c_void), PAGE as usize, MEM_COMMIT, PAGE_READWRITE) }.is_null() {
+            return Err(last_error());
+        }
+        if bits.back(n) {
+            watch::backed(page * PAGE, PAGE);
+        }
+    }
+    Ok((at, bits))
 }
 
 /// The console's 4 KiB frames in one of these pages.
@@ -1058,11 +1031,11 @@ pub(crate) mod tests {
         let owed = |page: u64| {
             let p = physical();
             let (first, _) = p.pool_of(page).expect("allocated");
-            p.pools[&first]
-                .used
+            let bits = &p.pools[&first].bits;
+            bits.used
                 .iter()
-                .zip(&p.pools[&first].bits.backed)
-                .map(|(u, b)| u64::from((u & !b.load(Ordering::Acquire)).count_ones()))
+                .zip(&bits.backed)
+                .map(|(u, b)| u64::from((u.load(Ordering::Acquire) & !b.load(Ordering::Acquire)).count_ones()))
                 .sum::<u64>()
         };
         assert_eq!(owed(page), CLUSTER, "all of them the title's, against its budget");
