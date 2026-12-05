@@ -1233,6 +1233,7 @@ impl Resource {
         state: u32,
     ) -> Resource {
         xsemu_telemetry::DIAG[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        diag_buffer(&desc, 1);
         let states = States::new(subresource_count(&device, &host), state);
         Resource {
             host,
@@ -1572,6 +1573,7 @@ pub fn register(r: &ComPtr<Resource>) -> bool {
 impl Drop for Resource {
     fn drop(&mut self) {
         xsemu_telemetry::DIAG[2].fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        diag_buffer(&self.desc, -1);
         if let Some(live) = LIVE.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             live.remove(&self.serial);
         }
@@ -1716,4 +1718,20 @@ unsafe extern "system" fn heap_properties(p: This, props: *mut D3D12_HEAP_PROPER
             (!flags.is_null()).then(|| unsafe { flags.read_unaligned() })
         )
     })
+}
+
+fn diag_buffer(desc: &D3D12_RESOURCE_DESC, n: i64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !is_buffer(desc) {
+        return;
+    }
+    let d = &xsemu_telemetry::DIAG;
+    d[5].fetch_add(n, Relaxed);
+    let k = match desc.Width {
+        0..=0x1_0000 => 6,
+        0x1_0001..=0x10_0000 => 7,
+        _ => 8,
+    };
+    d[k].fetch_add(n, Relaxed);
+    d[9].fetch_add(n * desc.Width as i64, Relaxed);
 }

@@ -568,10 +568,15 @@ fn diag_heaps(summaries: &[(usize, HANDLE, u64, u64)]) {
     const MB: f64 = 1048576.0;
     let d: Vec<i64> = crate::DIAG.iter().map(|a| a.load(std::sync::atomic::Ordering::Relaxed)).collect();
     let mut line = format!(
-        "heaps diag: host pipelines compiled {} from cache {}; console resources live {}; heaps open {} ({:.0} MB); core live {:.1} MB;",
+        "heaps diag: host pipelines compiled {} from cache {}; console resources live {} (buffers {}: <=64 KiB {}, <=1 MiB {}, larger {}, {:.0} MB); heaps open {} ({:.0} MB); core live {:.1} MB;",
         d[0],
         d[1],
         d[2],
+        d[5],
+        d[6],
+        d[7],
+        d[8],
+        d[9] as f64 / MB,
         d[3],
         d[4] as f64 / MB,
         crate::alloc::heap_bytes() as f64 / MB
