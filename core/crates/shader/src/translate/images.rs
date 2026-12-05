@@ -2419,7 +2419,7 @@ fn position(cx: &mut Ctx<'_, '_>, place: &Place, stride: u32) -> Value {
     };
     let mut offset = cx.i32(offset);
     if let Some(load) = load {
-        let s = cx.soffsets[&load];
+        let s = cx.soffset(load);
         offset = cx.b.bin(BinOp::Add, offset, s);
     }
     let shift = cx.i32(stride.trailing_zeros().into());

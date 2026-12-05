@@ -7,9 +7,9 @@
 //! cut hands its registers on, one that reaches an end first is done, and each thread says which in the first dword
 //! it hands on (1 to go on), so the next part ends a done wave at once. With LDS, a cut sits right after an
 //! `s_barrier`, where every wave still running is, and the group's LDS goes along: each wave copies all of it, lane by
-//! lane, so it doesn't matter which waves are done. No cut has a float-mode write before it in its block, and none
-//! leaves a descriptor's SGPR offset (which the translator keeps outside the registers) in an earlier part than its
-//! image.
+//! lane, so it doesn't matter which waves are done. No cut has a float-mode write before it in its block. A scalar
+//! load's SGPR offset, which the translator keeps outside the registers for the image places it names, is handed on
+//! like a register when an image after the cut needs it.
 //!
 //! The host gives each part a header in the root CBV `b2, space 0` ([`HEADER_REGISTER`]): the dispatch's groups along x
 //! and y, how many groups the scratch has room for (`cap`), the first group it holds (`first`), then for an indirect
@@ -19,9 +19,9 @@
 //! registers the parts hand on, slot-major, after the go-on dword: register `k` of held host thread `t` (held group
 //! times host threads plus the flat index) at dword `(k + 1) * cap * host threads + t` of that area.
 //!
-//! Parts are translated last to first: a part's prologue keeps none of the registers it sets, and each register the
-//! part reads before writing is loaded at the prologue's end the first time it's read; the part before stores exactly
-//! those, so only live registers cross a cut.
+//! Parts are translated last to first: a part's prologue keeps none of the registers it sets, and each register (or
+//! SGPR offset) the part reads before writing is loaded at the prologue's end the first time it's read; the part
+//! before stores exactly those, so only live values cross a cut.
 
 use super::{Ctx, Known, NU, PlaceSampler, RN, Refusal, Refusals, SCC, Slot, Translated, Value};
 use crate::container::{NativeProgram, StageIo};
@@ -75,15 +75,23 @@ impl Split {
 pub(super) struct Part {
     pub start: Option<Cut>,
     end: Option<Cut>,
-    /// The registers the next part reads, stored at `end` in this order.
-    saves: Vec<Slot>,
-    /// The registers this part reads from the part before, in the order they're loaded.
-    restores: Vec<Slot>,
+    /// What the next part reads, stored at `end` in this order.
+    saves: Vec<Hand>,
+    /// What this part reads from the part before, in the order it's loaded.
+    restores: Vec<Hand>,
     /// The blocks this part runs.
     pub blocks: Vec<bool>,
     /// The LDS bytes that go along with the registers.
     lds_bytes: u32,
     at: Option<At>,
+}
+
+/// A dword one part hands on to the next: a register, or the SGPR offset of a scalar load (block and index) in an
+/// earlier part, which a later part's image places add to the descriptor's.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Hand {
+    Slot(Slot),
+    Soffset((usize, usize)),
 }
 
 /// Where the part's thread is in the scratch, once its prologue has read the header.
@@ -99,7 +107,7 @@ struct At {
 }
 
 impl Part {
-    fn new(program: &Program, start: Option<Cut>, end: Option<Cut>, saves: Vec<Slot>, lds_bytes: u32) -> Part {
+    fn new(program: &Program, start: Option<Cut>, end: Option<Cut>, saves: Vec<Hand>, lds_bytes: u32) -> Part {
         let mut blocks = vec![false; program.blocks.len()];
         let from = start.map_or(0, |c| c.block);
         let mut stack = vec![from];
@@ -147,24 +155,9 @@ fn split(
     let StageIo::Cs(io) = &native.io else { return Err(Refusal::Stage(native.stage).into()) };
     let code = native.code_with_exports(|_| super::ExportFormat::Abgr32);
     let program = Program::build(&code, native.stage, native.wave).map_err(Refusal::Cfg)?;
-    let sources = crate::ir::sources::Sources::new(&program);
-    let (bounds, _, _) = super::images::bind(&sources, native, &mut |_| Some(0), known.images_apart)?;
-    let loads: Vec<((usize, usize), (usize, usize))> = bounds
-        .iter()
-        .flat_map(|(&at, b)| {
-            let sampler = match &b.sampler {
-                Some(super::images::SamplerAt::Heap(p)) => Some(p),
-                _ => None,
-            };
-            [Some(&b.place), sampler].into_iter().flatten().filter_map(move |p| match p {
-                super::images::Place::At { load: Some(load), .. } => Some((at, *load)),
-                _ => None,
-            })
-        })
-        .collect();
     let uses_lds = program.instructions().any(|i| matches!(i.fields, Fields::Ds(_)));
     let lds_bytes = if uses_lds { native.lds_bytes.div_ceil(4) * 4 } else { 0 };
-    let (candidates, total) = candidates(&program, lds_bytes > 0, |after| loads.iter().any(|&(at, load)| after(at) && !after(load)));
+    let (candidates, total) = candidates(&program, lds_bytes > 0);
     let cuts = choose(&program.idom(), &candidates, total, pieces).ok_or(UNCUT)?;
     let host_threads = super::host_threads(super::layout(&program), super::group_threads(io)?);
     let mut saves = Vec::new();
@@ -197,10 +190,7 @@ fn weight(op: Op, fields: &Fields) -> u64 {
 }
 
 /// The places a program can be cut, each with the cost of what runs before it, cheapest first, and the whole cost.
-/// `crosses` gets whether an instruction (block and index) runs after the cut, and says the cut would part something
-/// the translator holds outside the registers.
-type After<'a> = &'a dyn Fn((usize, usize)) -> bool;
-fn candidates(program: &Program, lds: bool, crosses: impl Fn(After<'_>) -> bool) -> (Vec<(Cut, u64)>, u64) {
+fn candidates(program: &Program, lds: bool) -> (Vec<(Cut, u64)>, u64) {
     let n = program.blocks.len();
     let mut in_loop = vec![false; n];
     for (header, backs) in program.loops() {
@@ -242,10 +232,6 @@ fn candidates(program: &Program, lds: bool, crosses: impl Fn(After<'_>) -> bool)
                 break;
             }
             if lds && (i == 0 || block.insts[i - 1].op != Op::SBarrier) {
-                continue;
-            }
-            let after = |(x, j): (usize, usize)| if x == b { j >= i } else { reach[x] };
-            if crosses(&after) {
                 continue;
             }
             let rest = later + block_weight[b] - before;
@@ -425,10 +411,10 @@ impl Ctx<'_, '_> {
         }
     }
 
-    /// Register `slot` loaded from the scratch at the end of the prologue, as the next register this part takes.
+    /// Register `slot` loaded from the scratch at the end of the prologue, as the next dword this part takes.
     pub(super) fn restore(&mut self, slot: Slot) -> Value {
         let Some((at, k)) = self.part.as_mut().and_then(|p| {
-            p.restores.push(slot);
+            p.restores.push(Hand::Slot(slot));
             Some((p.at?, p.restores.len() - 1))
         }) else {
             return self.i32(0);
@@ -445,6 +431,28 @@ impl Ctx<'_, '_> {
             v
         };
         self.b.at(here);
+        v
+    }
+
+    /// The SGPR offset of the scalar load at `load`: its own in this part, else loaded from the scratch at the end of
+    /// the prologue (once), as the next dword this part takes.
+    pub(super) fn soffset(&mut self, load: (usize, usize)) -> Value {
+        if let Some(&v) = self.soffsets.get(&load) {
+            return v;
+        }
+        let Some((at, k)) = self.part.as_mut().filter(|p| p.start.is_some()).and_then(|p| {
+            p.restores.push(Hand::Soffset(load));
+            Some((p.at?, p.restores.len() - 1))
+        }) else {
+            return self.i32(0);
+        };
+        let here = self.b.current();
+        self.b.at(self.exit[self.prologue_index()]);
+        let byte = self.slot_byte(at, k);
+        let v = self.raw_load(at.scratch, byte, None, 1);
+        let v = self.b.extract_value(v, 0);
+        self.b.at(here);
+        self.soffsets.insert(load, v);
         v
     }
 
@@ -475,9 +483,15 @@ impl Ctx<'_, '_> {
         let Some((saves, at, lds_bytes)) = self.part.as_ref().and_then(|p| Some((p.saves.clone(), p.at?, p.lds_bytes))) else { return };
         let (byte, one) = (self.dword_byte(at, 0), self.i32(1));
         self.raw_store(at.scratch, byte, one);
-        for (k, slot) in saves.into_iter().enumerate() {
-            let v = self.get(slot);
-            let v = if slot == SCC { self.b.cast(CastOp::ZExt, v, self.t.i32) } else { v };
+        for (k, hand) in saves.into_iter().enumerate() {
+            let v = match hand {
+                Hand::Slot(SCC) => {
+                    let v = self.get(SCC);
+                    self.b.cast(CastOp::ZExt, v, self.t.i32)
+                }
+                Hand::Slot(slot) => self.get(slot),
+                Hand::Soffset(load) => self.soffset(load),
+            };
             let byte = self.slot_byte(at, k);
             self.raw_store(at.scratch, byte, v);
         }
