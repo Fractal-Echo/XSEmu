@@ -242,6 +242,9 @@ fn programs_in_parts_compute_what_the_reference_does() {
                 let peek = xsemu_gpu::dispatch::PEEK.lock().unwrap().clone();
                 let threads = 2 * 64;
                 eprintln!("PROBE scratch dwords {} registers {}", peek.len(), split.registers);
+                for t in [0usize, 31, 32, 39, 40, 63, 64, 95, 96, 103, 104, 127] {
+                    eprintln!("PROBE mark t{t}: {}", peek.get(60 * threads + t).copied().unwrap_or(0xdead));
+                }
                 for t in [0usize, 31, 32, 39, 64, 95, 96, 103] {
                     let row: Vec<String> = (0..split.registers as usize).map(|k| format!("{:x}", peek.get(k * threads + t).copied().unwrap_or(0xdead))).collect();
                     eprintln!("PROBE t{t}: {}", row.join(" "));

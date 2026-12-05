@@ -1183,6 +1183,7 @@ impl<'m, 'p> Ctx<'m, 'p> {
         self.cur = i;
         self.mode = self.modes.get(i).copied().unwrap_or_default();
         self.b.at(self.first[i]);
+        self.probe_mark(i);
         let program = self.program;
         let block = &program.blocks[i];
         let mut next = block.at;

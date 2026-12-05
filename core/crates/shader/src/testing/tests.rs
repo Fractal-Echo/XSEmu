@@ -1071,3 +1071,15 @@ fn scratch_any_parts() {
         std::fs::write(format!("/tmp/any{i}.dxil"), &p.container).unwrap();
     }
 }
+
+#[test]
+fn scratch_any_mem() {
+    let case = suite().into_iter().find(|c| c.name == "any-32-13").unwrap();
+    let want = case.reference().unwrap();
+    for (i, (at, init)) in case.memory.iter().enumerate() { eprintln!("mem {i} at {at:#x} len {}", init.len()); }
+    let (_, init) = &case.memory[2];
+    eprintln!("init {:02x?}", &init[0x480..0x490]);
+    eprintln!("want {:02x?}", &want.memory[2][0x480..0x490]);
+    eprintln!("threads {} dump {:?}", case.threads, case.dump);
+    for (i, l) in case.cuts() { if l.contains("v_cmpx_le_u32") || l.contains("s_and_saveexec") { eprintln!("cut {i}: {l}"); } }
+}

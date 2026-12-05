@@ -175,6 +175,7 @@ fn split(
         registers = registers.max(saves.len() as u32 + 1);
     }
     parts.reverse();
+    let registers = if FORCE.lock().unwrap().is_some() { 61 } else { registers };
     Ok(Split { parts, cuts, registers, lds_bytes, host_threads })
 }
 
@@ -459,6 +460,17 @@ impl Ctx<'_, '_> {
     /// The byte offset of this thread's register `k` in the scratch.
     fn slot_byte(&mut self, at: At, k: usize) -> Value {
         self.dword_byte(at, k + 1)
+    }
+
+    /// Probe only: the last block a thread of a part before the last entered, at dword 60.
+    pub(super) fn probe_mark(&mut self, b: usize) {
+        if FORCE.lock().unwrap().is_none() {
+            return;
+        }
+        let Some(at) = self.part.as_ref().filter(|p| p.end.is_some()).and_then(|p| p.at) else { return };
+        let byte = self.dword_byte(at, 60);
+        let v = self.i32(100 + b as i64);
+        self.raw_store(at.scratch, byte, v);
     }
 
     /// The byte offset of this thread's handed-on dword `k`: the go-on dword, then the registers.
