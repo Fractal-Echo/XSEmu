@@ -5,7 +5,9 @@
 //! (`Bindings::null_view`), which read 0 and drop writes, so no access waits behind a branch: branches in every load
 //! and store made programs the host's compiler took tens of seconds over. A page with a write view is read through
 //! it, never its read view: the dispatch may write it, so it stays in UNORDERED_ACCESS, where a read through an SRV
-//! is invalid. A read loads through both views, the one it doesn't use being the null one, and ORs them.
+//! is invalid. A read loads through both views, the one it doesn't use being the null one, and ORs them. The dwords of
+//! one access span at most two pages: each page's views are loaded four dwords at a time and each dword takes its own
+//! page's, a dword the access doesn't read being 0.
 //!
 //! Scalar loads: `s_load_dword*` from an address in an SGPR pair, `s_buffer_load_dword*` from a V#'s range, each dword
 //! checked against it (bytes `num_records`, times the stride when it has one); a dword out of range, unmapped, or past
