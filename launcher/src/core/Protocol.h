@@ -73,9 +73,13 @@ struct SettingDef {
     QStringList options; // choice: a value is one of these names
 };
 
+// One entry of a settings schema, as the Core writes it.
+SettingDef settingDef(const QJsonObject& o);
+
 // The schema and every value by id, after hello and on {"cmd":"settings"}.
 struct Settings {
     QList<SettingDef> schema;
+    QJsonArray schemaJson; // the schema as sent, for AppSettings::coreSettingsSchema
     QJsonObject values;
 };
 

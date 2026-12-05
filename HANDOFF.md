@@ -23,8 +23,8 @@ widget and the F3 overlay round trip, plus the built-in warm-up, all exercised b
 `tst_protocol`, `tst_controllers` and `tst_ingame`. The protocol Core is a runner only while
 `XSEMU_EMULATOR` names its program (`Runners::kProtocolCore`, "XSEmu Core (development)"). The
 Settings sections that configure it (Graphics, Shaders, Overlay, Input, Network, Logs, Run profile)
-and the per-game `xcl.toml` overrides are still there and still say "XSEmu Core"; the new Core's
-protocol v2 settings messages replace them.
+are still there and still say "XSEmu Core"; the new Core's protocol v2 settings messages replace them.
+Game details' per-game overrides already offer the Core's declared settings instead of `xcl.toml` keys.
 
 ## Next
 

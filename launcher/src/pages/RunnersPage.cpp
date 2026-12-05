@@ -282,6 +282,13 @@ public:
             rh->addWidget(toggle, 0, Qt::AlignVCenter);
             body()->addWidget(row);
         }
+        if (!spec.options.isEmpty()) {
+            auto* perGame = new Label(QStringLiteral("Every game gets these switches as set here. A game's Per-game overrides, on its details page, can set them for that game alone."),
+                                      Label::Style::Caption, Theme::Role::Text3);
+            perGame->setWordWrap(true);
+            perGame->setContentsMargins(20, 0, 20, 14);
+            body()->addWidget(perGame);
+        }
 
         // the install steps, shown while installing and after a failure
         m_stepsRule = Panel::rule();
