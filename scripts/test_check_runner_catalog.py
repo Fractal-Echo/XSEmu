@@ -133,6 +133,12 @@ class Check(unittest.TestCase):
         def setting(catalog):
             runner(catalog, "larp")["settings"][0]["arguments"] = ["--fps", "{value}"]
         self.assertRefused(edited(setting), "larp", "passes \"--\"")
+        def malformed(catalog):
+            runner(catalog, "larp")["options"][0]["arguments"] = "--stream-budget"
+            runner(catalog, "larp")["settings"] = "none"
+        code, out = run(edited(malformed))
+        self.assertEqual(code, 1, out)
+        self.assertNotIn("Traceback", out)
 
     def test_a_mirror_is_checked_like_the_runners_own_home(self):
         def mirror(value):

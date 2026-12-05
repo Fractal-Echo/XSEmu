@@ -86,10 +86,11 @@ def problems(path: Path, validator) -> list[str]:
         if runner.get("install") == "release" and not runner.get("repo") and not replaced_by and "{tag}" not in as_text(runner.get("assetUrl")):
             out.append(f"{runner_id}: a release runner that is not replaced must name a repo or an assetUrl holding {{tag}}, "
                        "or nothing can look for a newer release")
-        passing = [(o.get("key"), (o.get("arguments") or []) + (o.get("offArguments") or []))
-                   for o in runner.get("options") or [] if isinstance(o, dict)]
-        passing += [(s.get("key"), s.get("arguments") or []) for s in runner.get("settings") or [] if isinstance(s, dict)]
-        passing = [(key, args) for key, args in passing if isinstance(args, list) and args]
+        as_list = lambda value: value if isinstance(value, list) else []  # noqa: E731
+        listed = lambda value: [item for item in as_list(value) if isinstance(item, dict)]  # noqa: E731
+        passing = [(o.get("key"), as_list(o.get("arguments")) + as_list(o.get("offArguments"))) for o in listed(runner.get("options"))]
+        passing += [(s.get("key"), as_list(s.get("arguments"))) for s in listed(runner.get("settings"))]
+        passing = [(key, args) for key, args in passing if args]
         for n, (key, args) in enumerate(passing[:-1]):
             if "--" in args:
                 out.append(f"{runner_id}: the switch {key!r} passes \"--\" but {passing[n + 1][0]!r} passes arguments after it, "
