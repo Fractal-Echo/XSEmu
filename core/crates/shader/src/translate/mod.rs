@@ -1229,6 +1229,14 @@ impl<'m, 'p> Ctx<'m, 'p> {
                     let not = self.b.bin(BinOp::Xor, c, yes);
                     self.group_barriers_where(not, pads[1] - both);
                 }
+                let c = if std::env::var_os("ABL_UNIFORM").is_some() {
+                    let w = self.b.cast(CastOp::ZExt, c, self.t.i32);
+                    let w = self.op_call("dx.op.waveReadLaneFirst.i32", 118, self.t.i32, &[self.t.i32], NU, &[w]);
+                    let zero = self.i32(0);
+                    self.b.cmp(Pred::INe, w, zero)
+                } else {
+                    c
+                };
                 self.b.cond_br(c, self.first[taken as usize], self.first[next as usize]);
             }
             Term::End if let Some(exit) = self.mesh_exit => {
