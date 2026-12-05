@@ -2222,7 +2222,19 @@ impl State {
         let dot = name.starts_with("v_dot") && !name.contains("f16");
         let packed = name.starts_with("v_pk_") || name.starts_with("v_fma_mix");
         let sixteen = integer16(name) || float16(name) || packed || (name.starts_with("v_cmp") && name.ends_with("_f16"));
-        let saturates = matches!(name, "v_add_nc_u16" | "v_add_nc_i16" | "v_sub_nc_u16" | "v_sub_nc_i16") || float16(name) || packed;
+        let saturates = matches!(
+            name,
+            "v_add_nc_u16"
+                | "v_add_nc_i16"
+                | "v_sub_nc_u16"
+                | "v_sub_nc_i16"
+                | "v_add_nc_u32"
+                | "v_add_nc_i32"
+                | "v_sub_nc_u32"
+                | "v_sub_nc_i32"
+                | "v_subrev_nc_u32"
+        ) || float16(name)
+            || packed;
         if (v.opsel != 0 && !permlane && !dot && !sixteen) || (v.clamp && !saturates) || v.omod != 0 {
             return err(format!("{name} with a modifier the reference doesn't take"));
         }
@@ -2702,6 +2714,11 @@ impl State {
             "v_ffbl_b32" => first_set(u(0)?),
             "v_ffbh_u32" => last_set(u(0)?),
             "v_ffbh_i32" => sign_bits(u(0)?),
+            "v_add_nc_u32" if v.clamp => u(0)?.saturating_add(u(1)?),
+            "v_add_nc_i32" if v.clamp => (u(0)? as i32).saturating_add(u(1)? as i32) as u32,
+            "v_sub_nc_u32" if v.clamp => u(0)?.saturating_sub(u(1)?),
+            "v_sub_nc_i32" if v.clamp => (u(0)? as i32).saturating_sub(u(1)? as i32) as u32,
+            "v_subrev_nc_u32" if v.clamp => u(1)?.saturating_sub(u(0)?),
             "v_add_nc_u32" | "v_add_nc_i32" => u(0)?.wrapping_add(u(1)?),
             "v_sub_nc_u32" | "v_sub_nc_i32" => u(0)?.wrapping_sub(u(1)?),
             "v_subrev_nc_u32" => u(1)?.wrapping_sub(u(0)?),
