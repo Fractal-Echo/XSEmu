@@ -309,16 +309,26 @@ fn run(host: &ID3D12CommandQueue, timer: &mut Option<Timer>, idle: &mut Idle, op
             let Some(done) = &r.done else {
                 let _applied = Applied(&r.device);
                 let mut said = false;
+                let mut refused_since = None;
                 loop {
                     match idle.drain(host) {
                         Drain::Done => break,
+                        _ if crate::removed::check(&idle.device) => return,
                         Drain::Refused(hr) => {
+                            let since = *refused_since.get_or_insert_with(std::time::Instant::now);
+                            if since.elapsed() < labels::LIMIT {
+                                std::thread::sleep(std::time::Duration::from_millis(1));
+                                continue;
+                            }
+                            r.device.inner.dropped_remap.store(hr, Ordering::Relaxed);
                             failures::failed(hr, r.site, || {
-                                "the host refused the signal after the queue's work before the remap; nothing remapped".into()
+                                format!(
+                                    "the host refused the signal after the queue's work before the remap for {:?}; nothing remapped, and every later remap fails",
+                                    labels::LIMIT
+                                )
                             });
                             return;
                         }
-                        Drain::Late if crate::removed::check(&idle.device) => return,
                         Drain::Late => {
                             if !std::mem::replace(&mut said, true) {
                                 failures::failed(E_FAIL, r.site, || {
@@ -641,6 +651,10 @@ fn remap(q: &Queue, site: &'static str, batches: &[(u64, Vec<Range>)], pool: u64
     };
     if remaps.is_empty() {
         return S_OK;
+    }
+    let dropped = q.device.inner.dropped_remap.load(Ordering::Relaxed);
+    if dropped != 0 {
+        return fail(dropped, "an earlier queued remap was dropped: the host refused the queue's signal before it".into());
     }
     let remap = *q.device.inner.remap.lock().unwrap_or_else(|e| e.into_inner());
     let state = Arc::new(AtomicU8::new(PENDING));
