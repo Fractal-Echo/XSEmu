@@ -144,7 +144,7 @@ mod host {
         /// The host buffers read, kept until the allocator's reset, when the GPU is done with them.
         held: Vec<ID3D12Resource>,
         /// An upload buffer holding 1, copied as each read's mark.
-        mark: Option<ID3D12Resource>,
+        mark: Option<(ID3D12Resource, Charge)>,
         refused: bool,
     }
 
@@ -179,7 +179,7 @@ mod host {
                     Err(e) => return self.refuse(&e),
                 }
             }
-            let (Some(mark), r) = (&self.mark, &self.rings[ring]) else { return };
+            let (Some((mark, _)), r) = (&self.mark, &self.rings[ring]) else { return };
             // SAFETY: the read's mark in the ring's mapped memory, which no recorded command writes before this read's.
             unsafe { r.mapped.add(2 * k as usize + 1).write_volatile(0) };
             let at = target.offset + (address - target.viewed.address);
@@ -221,7 +221,7 @@ mod host {
             Ok(Ring { buffer, mapped: mapped.cast(), _charge: charge(Owner::GpuObjects, Domain::Ram, bytes) })
         }
 
-        fn mark(device: &ID3D12Device) -> windows::core::Result<ID3D12Resource> {
+        fn mark(device: &ID3D12Device) -> windows::core::Result<(ID3D12Resource, Charge)> {
             let buffer = d3d::buffer(device, D3D12_HEAP_TYPE_UPLOAD, 256, D3D12_RESOURCE_STATE_GENERIC_READ)?;
             let mut mapped = std::ptr::null_mut();
             // SAFETY: an upload buffer of 256 bytes, written once and unmapped.
@@ -230,7 +230,7 @@ mod host {
                 mapped.cast::<u32>().write(1);
                 buffer.Unmap(0, None);
             }
-            Ok(buffer)
+            Ok((buffer, charge(Owner::GpuObjects, Domain::Ram, 256)))
         }
 
         /// Gives what the reads since the last reset saw to the log, on queue `queue`: the reads the GPU ran (a list
