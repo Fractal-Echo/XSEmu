@@ -972,6 +972,7 @@ fn memory_cases() -> Vec<Case> {
         .chain(lane_permute_cases())
         .chain(dot_cases())
         .chain(int16_cases())
+        .chain(clamped_int_cases())
         .chain(pack16_cases())
         .chain(f16_cases())
         .chain(f16_transcendental_cases())
@@ -2738,6 +2739,40 @@ fn int16_cases() -> Vec<Case> {
         .map(|wave| Case {
             pixel: None,
             name: format!("int16-{}", wave.lanes()),
+            code: code.clone(),
+            wave,
+            threads: 64,
+            groups: 1,
+            user_data: Vec::new(),
+            floats: vec![false; dump.len()],
+            dump: dump.clone(),
+            memory: Vec::new(),
+            images: Vec::new(),
+        })
+        .collect()
+}
+
+/// The 32-bit adds and subtractions with `clamp` on hashed lanes, which saturate: unsigned to 0 and 2^32 - 1, signed to
+/// -2^31 and 2^31 - 1; and one without, which wraps.
+fn clamped_int_cases() -> Vec<Case> {
+    use Operand::*;
+    let v = Vgpr;
+    let mut a = Asm::new();
+    a.v("v_mul_lo_u32", 1, &[v(0), Literal(0x9E37_79B9)]);
+    a.v("v_mul_lo_u32", 2, &[v(0), Literal(0x85EB_CA6B)]);
+    let ops = ["v_add_nc_u32", "v_add_nc_i32", "v_sub_nc_u32", "v_sub_nc_i32", "v_subrev_nc_u32"];
+    for (k, name) in ops.iter().enumerate() {
+        a.v3(name, 10 + k as u8, None, &[v(1), v(2)], 0, 0);
+        a.opsel(0, true);
+    }
+    a.v3("v_add_nc_i32", 15, None, &[v(1), v(2)], 0, 0);
+    let code = a.finish();
+    let dump: Vec<Operand> = (10..16).map(v).collect();
+    [Wave::W32, Wave::W64]
+        .into_iter()
+        .map(|wave| Case {
+            pixel: None,
+            name: format!("int32-clamped-{}", wave.lanes()),
             code: code.clone(),
             wave,
             threads: 64,
