@@ -25,6 +25,10 @@ fn compile_size() {
             for c in &cross {
                 *kinds.entry(format!("{c:?}")).or_insert(0) += 1;
             }
+            if std::env::var_os("XSEMU_SIZE_CENSUS").is_some() {
+                println!("C {n} {} {:?} {:?} {} {}", native.code.len(), native.wave, xsemu_shader::translate::layout(&p), native.vgprs, kinds.keys().cloned().collect::<Vec<_>>().join("+"));
+                continue;
+            }
             println!("  wave {:?}, layout {:?}, cross {kinds:?}", native.wave, xsemu_shader::translate::layout(&p));
         }
         if std::env::var_os("XSEMU_SIZE_ORIGINS").is_some()
