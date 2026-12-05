@@ -211,6 +211,29 @@ fn programs_in_parts_compute_what_the_reference_does() {
         Err(e) => panic!("XSEMU_REQUIRE_WARP is set: {e}"),
     };
     let on_warp = !warp.caps.warp.as_os_str().is_empty();
+    {
+        use xsemu_shader::translate::split::{Cut, FORCE};
+        let case = suite().into_iter().find(|c| c.name == "any-32-13").unwrap();
+        let mut sets: Vec<Vec<Cut>> = Vec::new();
+        for k in 0..10 { sets.push(vec![Cut { block: 7, index: k }]); }
+        for k in [0, 4, 10, 16, 17] { sets.push(vec![Cut { block: 6, index: k }]); }
+        for k in [0, 1, 4, 10, 17] { sets.push(vec![Cut { block: 8, index: k }]); }
+        sets.push(vec![Cut { block: 4, index: 0 }, Cut { block: 7, index: 5 }]);
+        sets.push(vec![Cut { block: 4, index: 0 }, Cut { block: 8, index: 4 }]);
+        sets.push(vec![Cut { block: 14, index: 0 }]);
+        sets.push(vec![Cut { block: 14, index: 6 }]);
+        for set in sets {
+            *FORCE.lock().unwrap() = Some(set.clone());
+            let r = case.translate_split(set.len() + 1).map_err(|e| e.to_string()).and_then(|split| {
+                let rest: Vec<&[u8]> = split.parts[1..].iter().map(|p| &p.container[..]).collect();
+                run_parts(warp, &split.parts[0], &rest, split.group_bytes(), &case).and_then(|got| case.check(&got.dump, &got.ranges, &got.targets))
+            });
+            eprintln!("PROBE {set:?}: {}", match r { Ok(()) => "ok".to_string(), Err(e) => e.replace('\n', " ") });
+        }
+        *FORCE.lock().unwrap() = None;
+        panic!("probe done");
+    }
+    #[allow(unreachable_code)]
     let (mut ran, mut failures) = (0, Vec::new());
     for case in suite().into_iter().filter(|c| c.pixel.is_none()) {
         if on_warp && avx512_warp_skips(&case.name) {

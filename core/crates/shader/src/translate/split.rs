@@ -132,6 +132,9 @@ impl Part {
     }
 }
 
+/// Probe only: cuts to use instead of choosing.
+pub static FORCE: std::sync::Mutex<Option<Vec<Cut>>> = std::sync::Mutex::new(None);
+
 /// [`super::translate_on_host`] in `pieces` parts.
 pub fn translate_on_host(native: &NativeProgram, place: &mut PlaceSampler<'_>, known: &Known, pieces: usize) -> Result<Split, Refusals> {
     split(native, &[], Some(place), known, pieces)
@@ -157,7 +160,8 @@ fn split(
     let uses_lds = program.instructions().any(|i| matches!(i.fields, Fields::Ds(_)));
     let lds_bytes = if uses_lds { native.lds_bytes.div_ceil(4) * 4 } else { 0 };
     let (candidates, total) = candidates(&program);
-    let cuts = choose(&program.idom(), &candidates, total, pieces).ok_or(UNCUT)?;
+    let forced = FORCE.lock().unwrap().clone();
+    let cuts = match forced { Some(c) => c, None => choose(&program.idom(), &candidates, total, pieces).ok_or(UNCUT)? };
     let host_threads = super::host_threads(super::layout(&program), super::group_threads(io)?);
     let mut saves = Vec::new();
     let mut parts = Vec::with_capacity(cuts.len() + 1);
