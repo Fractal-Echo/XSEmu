@@ -277,7 +277,7 @@ pub fn start() {
             let gm = xsemu_telemetry::sampler::try_latest().and_then(|s| s.gpu_memory);
             #[cfg(windows)]
             let census = format!(
-                "{}; allocators {} direct, {} compute, {} copy, host lists made {}; {}; {}; GPU memory local {} MB, nonlocal {} MB",
+                "{}; allocators {} direct, {} compute, {} copy, host lists made {}; {}; {}; {}; GPU memory local {} MB, nonlocal {} MB",
                 super::resource::diag_line(),
                 a(0),
                 a(1),
@@ -285,6 +285,7 @@ pub fn start() {
                 a(3),
                 xsemu_telemetry::driver_regions(),
                 super::resource::diag_drv_line(),
+                super::resource::diag_title_line(),
                 gm.map_or(0, |m| m.local_usage >> 20),
                 gm.map_or(0, |m| m.nonlocal_usage >> 20)
             );

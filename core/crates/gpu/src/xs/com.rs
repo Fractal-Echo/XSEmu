@@ -355,13 +355,13 @@ fn vtable<T: Class>(edition: Edition) -> *const usize {
             other: other_hook::<T>,
             private_offset: std::mem::offset_of!(Com<T>, private),
         }));
-        let release = release::<T> as *const () as usize;
+        let release = title_release::<T> as *const () as usize;
         let traps = methods.iter().enumerate().map(|(i, m)| if returns_struct(layout.name, m) { trap_ret_at(i) } else { trap_at(i) });
         let mut v: Vec<usize> = std::iter::once(info as *const ClassInfo as usize).chain(traps).collect();
         let slots = &mut v[1..];
         let common: [(&str, usize); 8] = [
             ("QueryInterface", query_interface as *const () as usize),
-            ("AddRef", add_ref as *const () as usize),
+            ("AddRef", title_add_ref::<T> as *const () as usize),
             ("Release", release),
             ("GetPrivateData", get_private_data as *const () as usize),
             ("SetPrivateData", set_private_data as *const () as usize),
@@ -458,6 +458,11 @@ unsafe extern "system" fn query_interface(this: *mut c_void, iid: *const Guid, o
         } else if mine || *iid == IID_IUNKNOWN {
             // SAFETY: as above.
             unsafe { header(this) }.refs.fetch_add(1, Ordering::Relaxed);
+            #[cfg(windows)]
+            if iface == super::abi::Iface::Resource {
+                // SAFETY: a resource interface is a resource object.
+                unsafe { &*this.cast::<Com<super::resource::Resource>>() }.inner.diag_title.fetch_add(1, Ordering::Relaxed);
+            }
             // SAFETY: checked above.
             unsafe { *out = this };
             S_OK
@@ -469,6 +474,34 @@ unsafe extern "system" fn query_interface(this: *mut c_void, iid: *const Guid, o
     super::failures::failed(hr, "object::QueryInterface", || {
         format!("this = {:?}, iid = {:?}, out = {:?}", this, (!iid.is_null()).then(|| unsafe { iid.read_unaligned() }), out)
     })
+}
+
+/// Diag: the references on a live object.
+pub fn diag_refs(this: *mut c_void) -> u32 {
+    // SAFETY: the caller's live object.
+    unsafe { header(this) }.refs.load(Ordering::Relaxed)
+}
+
+fn diag_title<T: Class>(this: *mut c_void, by: i32) {
+    #[cfg(not(windows))]
+    let _ = (this, by);
+    #[cfg(windows)]
+    if std::any::TypeId::of::<T>() == std::any::TypeId::of::<super::resource::Resource>() {
+        // SAFETY: `this` is a live resource.
+        unsafe { &*this.cast::<Com<super::resource::Resource>>() }.inner.diag_title.fetch_add(by, Ordering::Relaxed);
+    }
+}
+
+unsafe extern "system" fn title_add_ref<T: Class>(this: *mut c_void) -> u32 {
+    diag_title::<T>(this, 1);
+    // SAFETY: as `add_ref`.
+    unsafe { add_ref(this) }
+}
+
+unsafe extern "system" fn title_release<T: Class>(this: *mut c_void) -> u32 {
+    diag_title::<T>(this, -1);
+    // SAFETY: as `release`.
+    unsafe { release::<T>(this) }
 }
 
 unsafe extern "system" fn add_ref(this: *mut c_void) -> u32 {

@@ -776,6 +776,32 @@ pub fn diag_drv_line() -> String {
     format!("driver per create: {}", parts.join(", "))
 }
 
+/// Diag: live resources the title has let go of (its AddRefs less Releases at -1 or below), by backing, and by the
+/// references left on them.
+pub fn diag_title_line() -> String {
+    let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut total, mut done, mut kinds, mut refs) = (0u64, 0u64, [0u64; 9], [0u64; 4]);
+    for &raw in live.iter().flat_map(|m| m.values()) {
+        total += 1;
+        // SAFETY: a resource in LIVE is not freed while LIVE is locked: its drop takes the lock to leave it.
+        let com = unsafe { &*(raw as *const super::com::Com<Resource>) };
+        if com.inner.diag_title.load(Ordering::Relaxed) <= -1 {
+            done += 1;
+            kinds[diag_kind(&com.inner.backing)] += 1;
+            refs[(super::com::diag_refs(raw as *mut std::ffi::c_void) as usize).min(3)] += 1;
+        }
+    }
+    let names = ["mapped", "title", "address", "block", "title-range", "small", "runs", "unplaced", "reserved"];
+    let by: Vec<String> = names.iter().zip(kinds).filter(|(_, c)| *c > 0).map(|(n, c)| format!("{n} {c}")).collect();
+    format!(
+        "resources the title let go of but alive: {done} of {total} live ({}); references left 1 {}, 2 {}, 3+ {}",
+        by.join(", "),
+        refs[1],
+        refs[2],
+        refs[3]
+    )
+}
+
 pub fn diag_line() -> String {
     let g = |i: usize| DIAG_LIVE[i].load(Ordering::Relaxed);
     let names = ["mapped", "title", "address", "block", "title-range", "small", "runs", "unplaced", "reserved"];
@@ -1021,6 +1047,8 @@ pub struct Resource {
     shadow: OnceLock<Option<Shadow>>,
     _charge: Option<Charge>,
     pub device: ComPtr<Device>,
+    /// Diag: the title's AddRef calls less its Release calls; -1 once it has let go of the reference it was made with.
+    pub diag_title: std::sync::atomic::AtomicI32,
 }
 
 /// A depth target's shadow: a texture of its typeless format and size that takes unordered access, which a depth
@@ -1461,6 +1489,7 @@ impl Resource {
             shadow: OnceLock::new(),
             _charge: charge,
             device,
+            diag_title: std::sync::atomic::AtomicI32::new(0),
         }
     }
 
