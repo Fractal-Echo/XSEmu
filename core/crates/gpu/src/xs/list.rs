@@ -318,7 +318,8 @@ impl Recorder {
         self.device.inner.bindless.recheck(&mut r.known);
         let bindless = &self.device.inner.bindless;
         for ((check, _), pipeline) in &r.words {
-            if !check.holds(|at| bindless.heap_word(at)) && !pipeline.inner.volatile_changed.swap(true, Ordering::Relaxed) {
+            if !check.holds(|at| bindless.heap_word(at)) {
+                pipeline.inner.volatile_changed.store(true, Ordering::Relaxed);
                 super::failures::failed(
                     E_NOTIMPL,
                     "ExecuteCommandLists (a V# in a volatile table changed after a draw or dispatch built for it was recorded; that work reaches nothing through it, and its pipeline reads volatile V#s as it runs from now on)",
