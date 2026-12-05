@@ -5129,6 +5129,100 @@ mod compute {
         crate::xs::entry::tests::assert_no_debug_errors();
     }
 
+    /// A compute program laid out as titles' large root signatures lay it out: 4 user SGPRs, 19 root constants from
+    /// dword 16 and root UAVs at the odd dwords 35 and 37, all spilled. It loads dwords 35 to 38 with one
+    /// `s_load_dwordx4` across a 16-byte boundary of the table, builds a raw V# on the second UAV's address and stores
+    /// at a constant offset plus 256 bytes a group, its group's id in SGPR 4 after the user SGPRs, over three groups.
+    #[test]
+    fn a_spilled_layout_reaches_odd_root_descriptors_and_the_group_id() {
+        use xsemu_shader::isa::Fields;
+        use xsemu_shader::isa::Operand::{Literal, Null};
+        use xsemu_shader::testing::op;
+        let Some(d) = title_device() else { return };
+        if let Some(lacks) = host_lacks() {
+            super::skip(&format!("the host can't run translated programs ({lacks})"));
+            return;
+        }
+        crate::xs::binder::set_spill(true);
+        let mut a = Asm::new();
+        a.sop2("s_and_b32", Sgpr(3), Sgpr(1), Literal(0xff));
+        a.sop1("s_mov_b32", Sgpr(2), Sgpr(0));
+        a.smem("s_load_dwordx4", 8, 2, 0x4c, None);
+        a.smem("s_load_dwordx4", 12, 2, 0, None);
+        a.inst(op("s_waitcnt"), Fields::Sopp { simm16: 0 });
+        a.sop2("s_or_b32", Sgpr(17), Sgpr(11), Literal(0x10000));
+        a.sop1("s_mov_b32", Sgpr(16), Sgpr(10));
+        a.sop1("s_mov_b32", Sgpr(18), Int(-1));
+        a.sop1("s_mov_b32", Sgpr(19), Literal(0x1101_4fac));
+        a.sop2("s_lshl_b32", Sgpr(0), Sgpr(4), Int(8));
+        a.sop2("s_add_i32", Sgpr(12), Sgpr(12), Sgpr(0));
+        a.sop2("s_mul_i32", Sgpr(1), Sgpr(4), Literal(1000));
+        a.v("v_lshlrev_b32", 1, &[Int(2), Vgpr(0)]);
+        a.v("v_add_nc_u32", 1, &[Sgpr(12), Vgpr(1)]);
+        a.v("v_add_nc_u32", 2, &[Sgpr(13), Vgpr(0)]);
+        a.v("v_add_nc_u32", 2, &[Sgpr(1), Vgpr(2)]);
+        a.v("v_add_nc_u32", 2, &[Sgpr(8), Vgpr(2)]);
+        a.buffer("buffer_store_dword", 2, 1, 16, Null, 0, false, true);
+        let mut program = store_ids();
+        program.layout = vec![
+            RootParam { root: RootType::Constants, table_offset_dwords: 0, sgprs: 19, base_register: 0, user_data: 16, slot: 0 },
+            RootParam { root: RootType::Descriptor, table_offset_dwords: 0, sgprs: 2, base_register: 0, user_data: 35, slot: 1 },
+            RootParam { root: RootType::Descriptor, table_offset_dwords: 0, sgprs: 2, base_register: 1, user_data: 37, slot: 2 },
+        ];
+        program.sgprs = 24;
+        program.io = StageIo::Cs(ComputeIo { rsrc2: (4 << 1) | (1 << 7), threads: [64, 1, 1] });
+        program.code = a.finish();
+        let cs = container(&program);
+        let root = signature(&d);
+        let create: Create = call(d.as_raw(), "CreateComputePipelineState");
+        let mut out = std::ptr::null_mut();
+        // SAFETY: the method's shape.
+        let pipeline = take(unsafe { create(d.as_raw(), &desc(&root, &cs), &IID_PIPELINE_STATE, &mut out) }, out);
+
+        let memory = committed(&d, D3D12_HEAP_TYPE_DEFAULT, &buffer_uav(1024), 0x8);
+        let back = committed(&d, D3D12_HEAP_TYPE_READBACK, &buffer(1024), 0x400);
+        let at = gpu_address(&memory);
+        let (q, alloc, f) = (queue(&d, DIRECT), allocator(&d, DIRECT), fence(&d));
+        let l = list(&d, DIRECT, &alloc);
+        let raw = l.as_raw();
+        let set_signature: unsafe extern "system" fn(*mut c_void, *mut c_void) = call(raw, "SetComputeRootSignature");
+        let set_constants: unsafe extern "system" fn(*mut c_void, u32, u32, *const u32, u32) = call(raw, "SetComputeRoot32BitConstants");
+        let set_uav: unsafe extern "system" fn(*mut c_void, u32, u64) = call(raw, "SetComputeRootUnorderedAccessView");
+        let set_pipeline: unsafe extern "system" fn(*mut c_void, *mut c_void) = call(raw, "SetPipelineState");
+        let dispatch: unsafe extern "system" fn(*mut c_void, u32, u32, u32) = call(raw, "Dispatch");
+        let barrier: unsafe extern "system" fn(*mut c_void, u32, *const crate::xs::commands::Barrier) = call(raw, "ResourceBarrier");
+        let copy: unsafe extern "system" fn(*mut c_void, *mut c_void, u64, *mut c_void, u64, u64) = call(raw, "CopyBufferRegion");
+        let mut constants = [0u32; 19];
+        constants[0] = 64;
+        constants[1] = 0x0B00_0000;
+        // SAFETY: the methods' shapes, with the test's objects.
+        unsafe {
+            set_pipeline(raw, pipeline.as_raw());
+            set_signature(raw, root.as_raw());
+            set_constants(raw, 0, 19, constants.as_ptr(), 0);
+            set_uav(raw, 1, (at >> 32) + 0x50);
+            set_uav(raw, 2, at);
+            dispatch(raw, 3, 1, 1);
+            barrier(raw, 1, &crate::xs::commands::Barrier::transition(memory.as_raw(), 0xffff_ffff, 0x8, 0x800));
+            copy(raw, back.as_raw(), 0, memory.as_raw(), 0, 1024);
+        }
+        assert_eq!(close(&l), S_OK);
+        execute(&q, &[&l]);
+        signal(&q, &f, 1);
+        wait_cpu(&f, 1);
+        // SAFETY: a mapped readback buffer of 1024 bytes the GPU is done with.
+        let got = unsafe { std::slice::from_raw_parts(map(&back).cast::<u32>(), 256) };
+        let first = ((at >> 32) + 0x50) as u32;
+        let mut want = vec![0u32; 256];
+        for g in 0..3u32 {
+            for i in 0..64u32 {
+                want[(16 + g * 64 + i) as usize] = 0x0B00_0000 + i + g * 1000 + first;
+            }
+        }
+        assert_eq!(got, &want[..], "each group stores at its own place, from both root descriptors' dwords");
+        crate::xs::entry::tests::assert_no_debug_errors();
+    }
+
     /// A GPU-only buffer filled by a copy, moved to a shader-resource state as a title moves it, and read by a translated
     /// program, which reads it through its write view: the host holds it in `UNORDERED_ACCESS` for every shader use, so the
     /// barriers the title records keep it in a state that view allows.
