@@ -757,7 +757,7 @@ fn build(device: &ComPtr<Device>, recipe: &Recipe, on_pool: bool, shape: &[Known
                 program_recipe.native.lds_bytes
             );
             let site = "ID3D12Device::CreateComputePipelineState (its compile)";
-            let host = compiled(device, on_pool, site, "the compute program".into(), move |d| {
+            let host = compiled(device, on_pool, site, "the compute program".into(), dxil.len(), move |d| {
                 compute_pipeline(d, &root, &dxil).map_err(|e| (e.code().0, refused))
             })?;
             Ok(Built { programs: Programs::Compute { program: bound(&device.inner, program)?, threads: *threads }, host })
@@ -968,7 +968,8 @@ fn compile_graphics(
         graphics_root(&device.inner).map_err(|hr| (hr, "the host refused the binding contract's graphics root signature".to_string()))?;
     let stages = dxil.iter().map(|(s, _)| s.name()).collect::<Vec<_>>().join(" and ");
     let site = "ID3D12Device::CreatePipelineState (a graphics pipeline's compile)";
-    compiled(device, on_pool, site, format!("{stages} programs"), move |d| {
+    let bytes = dxil.iter().map(|(_, code)| code.len()).sum();
+    compiled(device, on_pool, site, format!("{stages} programs"), bytes, move |d| {
         let shaders: Vec<(Stage, &[u8])> = dxil.iter().map(|(s, code)| (*s, &code[..])).collect();
         stream_pipeline(d, &root, &g, &shaders)
     })
@@ -1060,20 +1061,24 @@ unsafe fn derive_graphics(
 
 /// The host pipeline `compile` makes on `device`'s host device, its time added to the driver compiles: on the
 /// `gpu.compile` pool when `on_pool`, where a refusal can no longer reach the title and is logged at `site` with
-/// `what` it compiles and counted, else now, a refusal returned.
+/// `what` it compiles and counted, else now, a refusal returned. It starts once [`compile::admit`] lets its `dxil`
+/// bytes.
 fn compiled(
     device: &ComPtr<Device>,
     on_pool: bool,
     site: &'static str,
     what: String,
+    dxil: usize,
     compile: impl FnOnce(&ID3D12Device) -> Result<ID3D12PipelineState, Refusal> + Send + 'static,
 ) -> Result<Pending<Result<ID3D12PipelineState, Refusal>>, Refusal> {
     let host = device.inner.gpu.device.clone();
     if !on_pool {
+        let _admitted = compile::admit(dxil);
         return pipeline_stats::time(&STATS.compiles, || compile(&host)).map(|h| Pending::ready(Ok(h)));
     }
     Ok(Pending::make(Need::Ahead, move || {
         let _scope = owner_scope(Owner::GpuObjects);
+        let _admitted = compile::admit(dxil);
         let made = pipeline_stats::time(&STATS.compiles, || compile(&host));
         if let Err((hr, why)) = &made {
             STATS.late_refused.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
