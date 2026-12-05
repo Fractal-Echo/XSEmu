@@ -62,7 +62,7 @@ pub struct Stats {
 }
 
 /// Diagnostics (a diag branch): peek calls, peek ns, takes, shadow ns, logged ns, re-arm ns, re-armed, logged runs, failed peeks, take total ns.
-pub static DIAG: [AtomicU64; 25] = [const { AtomicU64::new(0) }; 25];
+pub static DIAG: [AtomicU64; 30] = [const { AtomicU64::new(0) }; 30];
 
 fn d(i: usize, v: u64) {
     DIAG[i].fetch_add(v, Ordering::Relaxed);
@@ -630,6 +630,16 @@ impl Pages {
         let _scope = owner_scope(Owner::CoreHeap);
         let at = address & !(P - 1);
         let Some(page) = self.pages.get(&at).copied() else { return false };
+        if page.state == State::Armed {
+            d(28, 1);
+            let unit = at & !(UNIT - 1);
+            if self.pages.range(unit..unit + UNIT).any(|(&a, p)| a != at && p.state == State::Written) {
+                d(27, 1);
+            }
+            if page.arms == 0 {
+                d(29, 1);
+            }
+        }
         match page.state {
             State::Armed if os.protect(at, page.protection) => {
                 self.set(at, State::Written);
@@ -1110,7 +1120,11 @@ pub(crate) mod windows_os {
         let started = Instant::now();
         let taken = {
             let mut pages = PAGES.lock().unwrap_or_else(|e| e.into_inner());
-            pages.as_mut().is_some_and(|p| p.fault(&Host, record.ExceptionInformation[1] as u64))
+            super::d(25, started.elapsed().as_nanos() as u64);
+            let inside = Instant::now();
+            let taken = pages.as_mut().is_some_and(|p| p.fault(&Host, record.ExceptionInformation[1] as u64));
+            super::d(26, inside.elapsed().as_nanos() as u64);
+            taken
         };
         if !taken {
             return CONTINUE_SEARCH;
