@@ -254,6 +254,7 @@ extern "system" fn title_virtual_alloc(base: *mut c_void, size: usize, allocatio
     const MEM_RESET: u32 = 0x8_0000;
     const MEM_RESET_UNDO: u32 = 0x100_0000;
     if allocation_type & (MEM_RESET | MEM_RESET_UNDO) != 0 {
+        xsemu_memory::diag::RESET.fetch_add(size as u64, Ordering::Relaxed);
         // SAFETY: the host's VirtualAlloc with the title's own arguments.
         return unsafe {
             VirtualAlloc(Some(base.cast_const()), size, VIRTUAL_ALLOCATION_TYPE(allocation_type), PAGE_PROTECTION_FLAGS(protect))
@@ -272,6 +273,9 @@ fn virtual_alloc(base: u64, size: u64, allocation_type: u32, xmem_flags: u64, pr
         return fail(ERROR_NOT_ENOUGH_MEMORY, 0);
     }
     let (pages, mut kind) = PageSize::split(allocation_type);
+    if kind & MEM_COMMIT.0 != 0 {
+        xsemu_memory::diag::COMMIT.fetch_add(size, Ordering::Relaxed);
+    }
     if kind & (MEM_RESERVE.0 | MEM_COMMIT.0) == 0 || size == 0 {
         return fail(ERROR_INVALID_PARAMETER, 0);
     }
@@ -497,6 +501,11 @@ fn set_by_title(address: u64) -> Option<u32> {
 
 /// `VirtualFree`: the host's, keeping xmem's charges right.
 extern "system" fn virtual_free(address: *mut c_void, size: usize, free_type: u32) -> i32 {
+    if free_type & MEM_DECOMMIT.0 != 0 {
+        xsemu_memory::diag::DECOMMIT.fetch_add(size as u64, Ordering::Relaxed);
+    } else if free_type & MEM_RELEASE.0 != 0 {
+        xsemu_memory::diag::RELEASE.fetch_add(1, Ordering::Relaxed);
+    }
     let placeholder = {
         let all = reservations();
         holding(&all, address as u64).filter(|b| all[b].remappable).map(|b| (b, all[&b].len, all[&b].pages.bytes()))

@@ -901,10 +901,15 @@ fn diag_report() {
             let st = &xsemu_memory::pages::STATS;
             let remapped = st.mapped.load(std::sync::atomic::Ordering::Relaxed) + st.unmapped.load(std::sync::atomic::Ordering::Relaxed);
             let pages = remapped - DIAG_REMAPPED.swap(remapped, std::sync::atomic::Ordering::Relaxed);
+            let d = |c: &std::sync::atomic::AtomicU64| c.swap(0, std::sync::atomic::Ordering::Relaxed);
             eprintln!(
-                "xsemu-core: fill diag: process faults {} in {} ms, {fills} of them in fills; access violations {av}, guard pages {guard}; remapped pages {pages}",
+                "xsemu-core: fill diag: process faults {} in {} ms, {fills} of them in fills; access violations {av}, guard pages {guard}; remapped pages {pages}; title MB committed {}, reset {}, decommitted {}, releases {}",
                 now - before,
-                at.elapsed().as_millis()
+                at.elapsed().as_millis(),
+                d(&xsemu_memory::diag::COMMIT) >> 20,
+                d(&xsemu_memory::diag::RESET) >> 20,
+                d(&xsemu_memory::diag::DECOMMIT) >> 20,
+                d(&xsemu_memory::diag::RELEASE)
             );
             *last = Some((std::time::Instant::now(), now));
         }

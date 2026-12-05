@@ -5,6 +5,14 @@
 //! to an owner. The rest comes with Phase 4 of docs/core/ARCHITECTURE.md.
 
 pub mod commit;
+/// Diag counters (never merge).
+pub mod diag {
+    use std::sync::atomic::AtomicU64;
+    pub static COMMIT: AtomicU64 = AtomicU64::new(0);
+    pub static RESET: AtomicU64 = AtomicU64::new(0);
+    pub static DECOMMIT: AtomicU64 = AtomicU64::new(0);
+    pub static RELEASE: AtomicU64 = AtomicU64::new(0);
+}
 pub mod console;
 pub mod core_view;
 pub mod pages;
