@@ -77,10 +77,15 @@ pub struct PageDestination {
 }
 
 impl PageDestination {
-    /// Copies the landed bytes to the pages, each run held writable for write tracking while it is.
-    fn scatter(&self) {
+    /// Copies the first `written` landed bytes to the pages, each run held writable for write tracking while it
+    /// is; the rest of the destination keeps what it had.
+    fn scatter(&self, written: usize) {
         let mut from = 0;
         for &(at, len) in self.view.pieces() {
+            let len = (len as usize).min(written - from) as u64;
+            if len == 0 {
+                break;
+            }
             let _writing = xsemu_memory::watch::writing(at, len);
             // SAFETY: `at` is `len` bytes of the title's pages at the Core's view of them, committed read-write, and
             // the landing buffer holds every byte of the destination.
@@ -424,7 +429,7 @@ fn done(mut job: Job, staging: Vec<u8>, key: usize, bytes: u32, failed: Option<w
     match result {
         Ok(n) => {
             if let Some(pages) = job.view.as_ref().filter(|p| !p.landing.is_empty()) {
-                pages.scatter();
+                pages.scatter(n.min(pages.landing.len()));
             }
             finish(job, S_OK, true, read, n as u64)
         }
