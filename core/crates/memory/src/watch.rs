@@ -27,8 +27,8 @@
 //! write through any of them counts as written at every watched one.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use xsemu_telemetry::Owner;
 use xsemu_telemetry::alloc::owner_scope;
@@ -61,8 +61,12 @@ pub struct Stats {
     pub take_ns: AtomicU64,
     /// Pages the faults opened: each fault opens the armed pages around it in its 64 KiB unit.
     pub opened: AtomicU64,
-    /// Time the faults spent waiting before they could open their pages.
+    /// Time the faults spent waiting before they could open their pages: for another's change
+    /// of their unit under way, and for the tracker where only it can open the page.
     pub fault_wait_ns: AtomicU64,
+    /// Faults only the tracker could take, under its lock (a page armed with another protection
+    /// than the rest of its unit).
+    pub fault_locks: AtomicU64,
 }
 
 pub static STATS: Stats = Stats {
@@ -78,6 +82,7 @@ pub static STATS: Stats = Stats {
     take_ns: AtomicU64::new(0),
     opened: AtomicU64::new(0),
     fault_wait_ns: AtomicU64::new(0),
+    fault_locks: AtomicU64::new(0),
 };
 
 /// What the OS says of a page, and what it sets.
@@ -159,6 +164,221 @@ pub fn digest_of(words: impl Iterator<Item = u64>) -> u64 {
 /// Whether a write of the Core's own that outlived its call has finished.
 type Done = Box<dyn FnMut() -> bool + Send>;
 
+/// Bits of a [`Unit`]'s word: bit k of each mask is the unit's k-th page.
+const ARMED: u64 = 0xffff;
+const ODD: u32 = 16;
+const OPENED: u32 = 32;
+const BUSY: u64 = 1 << 48;
+const QUEUED: u64 = 1 << 49;
+/// Counts the unit's protection changes begun, in the word's top bits.
+const CHANGE: u64 = 1 << 50;
+/// Units in a leaf of [`Units`] (256 MiB of addresses), and leaves in the console's address space.
+const LEAF: usize = 4096;
+const LEAVES: usize = (crate::console::ADDRESS_END >> 16) as usize / LEAF;
+const NONE: u32 = u32::MAX;
+
+/// What the fault path knows of one 64 KiB unit, read and changed without the tracker's lock.
+#[derive(Default)]
+struct Unit {
+    /// Its pages armed to open to `protection`, those armed with another protection (which only
+    /// the tracker opens), the pages faults opened that the tracker hasn't seen yet, whether a
+    /// protection change of the unit is under way ([`BUSY`]), whether it is queued, and how many
+    /// changes have begun ([`CHANGE`]).
+    word: AtomicU64,
+    protection: AtomicU32,
+    /// Its pages armed or written: a write to one that faults runs again once it is writable.
+    open: AtomicU32,
+    /// The unit queued after it.
+    next: AtomicU32,
+}
+
+fn wait(spins: &mut u32) {
+    *spins += 1;
+    if *spins < 64 { std::hint::spin_loop() } else { std::thread::yield_now() }
+}
+
+impl Unit {
+    /// Takes the unit for a protection change of the tracker's, once no fault's is under way.
+    fn lock(&self) {
+        let mut spins = 0;
+        loop {
+            let w = self.word.load(Ordering::Relaxed);
+            let to = (w | BUSY).wrapping_add(CHANGE);
+            if w & BUSY == 0 && self.word.compare_exchange_weak(w, to, Ordering::Acquire, Ordering::Relaxed).is_ok() {
+                return;
+            }
+            wait(&mut spins);
+        }
+    }
+
+    fn unlock(&self) {
+        self.word.fetch_and(!BUSY, Ordering::Release);
+    }
+
+    /// Changes the word by `f`, giving what it was: at once while the tracker holds the unit, else
+    /// once no fault's change is under way, so the tracker never sees or undoes half of one.
+    fn update(&self, held: bool, f: impl Fn(u64) -> u64) -> u64 {
+        let mut spins = 0;
+        loop {
+            let w = self.word.load(Ordering::Acquire);
+            if !held && w & BUSY != 0 {
+                wait(&mut spins);
+                continue;
+            }
+            if self.word.compare_exchange_weak(w, f(w), Ordering::AcqRel, Ordering::Relaxed).is_ok() {
+                return w;
+            }
+        }
+    }
+}
+
+/// The run of set bits of `mask` around bit `k`.
+fn run_around(mask: u64, k: u32) -> u64 {
+    let (mut lo, mut hi) = (k, k + 1);
+    while lo > 0 && mask & (1 << (lo - 1)) != 0 {
+        lo -= 1;
+    }
+    while hi < 16 && mask & (1 << hi) != 0 {
+        hi += 1;
+    }
+    ((1 << (hi - lo)) - 1) << lo
+}
+
+/// The fault path's view of the watched pages, so a fault never waits for the tracker: a
+/// [`Unit`] per 64 KiB of the console's address space, in leaves made as pages are armed and
+/// kept while this lives, and the units whose pages faults opened, queued for the tracker.
+pub struct Units {
+    leaves: Box<[AtomicPtr<Unit>]>,
+    queue: AtomicU32,
+}
+
+impl Default for Units {
+    fn default() -> Units {
+        let _scope = owner_scope(Owner::CoreHeap);
+        Units { leaves: (0..LEAVES).map(|_| AtomicPtr::new(std::ptr::null_mut())).collect(), queue: AtomicU32::new(NONE) }
+    }
+}
+
+impl Drop for Units {
+    fn drop(&mut self) {
+        for leaf in self.leaves.iter().map(|l| l.load(Ordering::Acquire)).filter(|l| !l.is_null()) {
+            // SAFETY: made by `make` from a boxed slice of LEAF units, dropped once here.
+            drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(leaf, LEAF)) });
+        }
+    }
+}
+
+impl Units {
+    fn index(at: u64) -> Option<usize> {
+        let index = (at >> 16) as usize;
+        (index < LEAVES * LEAF).then_some(index)
+    }
+
+    fn get(&self, index: usize) -> Option<&Unit> {
+        let leaf = self.leaves[index / LEAF].load(Ordering::Acquire);
+        // SAFETY: a leaf once made holds LEAF units and lives as long as `self`.
+        (!leaf.is_null()).then(|| unsafe { &*leaf.add(index % LEAF) })
+    }
+
+    /// The unit at `index`, its leaf made if it has none; only the tracker makes leaves.
+    fn make(&self, index: usize) -> &Unit {
+        let slot = &self.leaves[index / LEAF];
+        let mut leaf = slot.load(Ordering::Acquire);
+        if leaf.is_null() {
+            let _scope = owner_scope(Owner::CoreHeap);
+            leaf = Box::into_raw((0..LEAF).map(|_| Unit::default()).collect::<Box<[Unit]>>()).cast::<Unit>();
+            slot.store(leaf, Ordering::Release);
+        }
+        // SAFETY: as in `get`.
+        unsafe { &*leaf.add(index % LEAF) }
+    }
+
+    fn push(&self, index: usize, unit: &Unit) {
+        let mut head = self.queue.load(Ordering::Relaxed);
+        loop {
+            unit.next.store(head, Ordering::Relaxed);
+            match self.queue.compare_exchange_weak(head, index as u32, Ordering::Release, Ordering::Relaxed) {
+                Ok(_) => return,
+                Err(now) => head = now,
+            }
+        }
+    }
+
+    /// A write to `address` faulted. `Some(true)` when it opened the run of armed pages around
+    /// it in its unit, each to the unit's protection in one change (the page alone where the OS
+    /// refuses the run), or found its page opened since: the write runs again. `Some(false)` when
+    /// the page isn't the tracker's to open. `None` when only the tracker can say: a page armed
+    /// with another protection, or an address past the console's.
+    pub fn open(&self, os: &impl Os, address: u64) -> Option<bool> {
+        let index = Self::index(address)?;
+        let Some(unit) = self.get(index) else { return Some(false) };
+        let at = address & !(P - 1);
+        let k = ((at >> 12) & 15) as u32;
+        let (mut spins, mut waited) = (0, None);
+        let counted = |waited: &mut Option<std::time::Instant>| {
+            if let Some(since) = waited.take() {
+                STATS.fault_wait_ns.fetch_add(since.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            }
+        };
+        loop {
+            let w = unit.word.load(Ordering::Acquire);
+            if w & BUSY != 0 {
+                if waited.is_none() && STATS.detail.load(Ordering::Relaxed) {
+                    waited = Some(std::time::Instant::now());
+                }
+                wait(&mut spins);
+                continue;
+            }
+            if w & (1 << k) == 0 {
+                counted(&mut waited);
+                if w >> ODD & (1 << k) != 0 {
+                    return None;
+                }
+                // Opened by another fault: the write runs again if the page is writable, unless a
+                // change of the unit began meanwhile (armed again), when it is asked again.
+                let open = unit.open.load(Ordering::Acquire) & (1 << k) != 0;
+                let writable = open && os.protection(at).is_some_and(|p| read_only(p).is_some());
+                let now = unit.word.load(Ordering::Acquire);
+                if now & BUSY != 0 || now / CHANGE != w / CHANGE {
+                    continue;
+                }
+                return Some(writable);
+            }
+            // The run counts as opened, and its unit as queued, before any of it is writable: a
+            // take that begins once another thread's write landed on it waits for this change and
+            // hands the run over.
+            let run = run_around(w & ARMED, k);
+            let claimed = ((w | BUSY | QUEUED | run << OPENED) & !run).wrapping_add(CHANGE);
+            if unit.word.compare_exchange_weak(w, claimed, Ordering::AcqRel, Ordering::Relaxed).is_err() {
+                continue;
+            }
+            if w & QUEUED == 0 {
+                self.push(index, unit);
+            }
+            counted(&mut waited);
+            let protection = unit.protection.load(Ordering::Relaxed);
+            let first = (at & !(UNIT - 1)) + u64::from(run.trailing_zeros()) * P;
+            let len = u64::from(run.count_ones()) * P;
+            let opened = if len > P && os.protect_run(first, len, protection) {
+                run
+            } else if os.protect(at, protection) {
+                1 << k
+            } else {
+                0
+            };
+            let back = run & !opened;
+            if back != 0 {
+                unit.word.fetch_or(back, Ordering::Relaxed);
+            }
+            unit.word.fetch_and(!(back << OPENED | BUSY), Ordering::Release);
+            if STATS.detail.load(Ordering::Relaxed) {
+                STATS.opened.fetch_add(u64::from(opened.count_ones()), Ordering::Relaxed);
+            }
+            return Some(opened != 0);
+        }
+    }
+}
+
 /// The watched pages, by address, and the written ones among them.
 #[derive(Default)]
 pub struct Pages {
@@ -188,6 +408,10 @@ pub struct Pages {
     /// The units at addresses of the Core's own ([`Pages::core_mapped`]): never armed, since only
     /// the Core writes through them, under [`Pages::writing`].
     quiet: BTreeSet<u64>,
+    /// What faults read of the armed pages without the tracker's lock, kept by [`Pages::set`].
+    fast: Arc<Units>,
+    /// The units this tracker holds for a protection change of its own ([`Pages::holding`]).
+    held: BTreeSet<usize>,
 }
 
 /// Runs of consecutive pages.
@@ -213,10 +437,12 @@ impl Pages {
     /// it is taken, whatever its state is later (an alias's arming can make it read-only again).
     fn set(&mut self, at: u64, to: State) {
         let Some(page) = self.pages.get_mut(&at) else { return };
-        if page.state == State::Armed {
+        let (was, protection) = (page.state, page.protection);
+        if was == State::Armed {
             self.armed -= 1;
         }
         page.state = to;
+        self.mark(at, was, to, protection);
         if !matches!(to, State::Compared(_)) {
             self.compared.remove(&at);
         }
@@ -235,6 +461,93 @@ impl Pages {
                 self.runs_stale |= self.logged.insert(at);
             }
             State::Unarmed => {}
+        }
+    }
+
+    /// Keeps the fault path's unit of the page at `at` up to date as it moves from `from` to
+    /// `to`: one entering [`State::Armed`] is read-only already, under a unit held for the change,
+    /// and one leaving it has its access back already.
+    fn mark(&mut self, at: u64, from: State, to: State, protection: u32) {
+        let (was, now) = (from == State::Armed, to == State::Armed);
+        let open = |s: State| matches!(s, State::Armed | State::Written);
+        let Some(index) = Units::index(at).filter(|_| was || now || open(from) != open(to)) else { return };
+        let unit = self.fast.make(index);
+        let held = self.held.contains(&index);
+        debug_assert!(held || !now, "a page is armed only in a unit held for it");
+        let bit = 1_u64 << ((at >> 12) & 15);
+        if open(to) {
+            unit.open.fetch_or(bit as u32, Ordering::Release);
+        } else {
+            unit.open.fetch_and(!(bit as u32), Ordering::Release);
+        }
+        if !was && !now {
+            return;
+        }
+        let to = if !now {
+            0
+        } else if unit.word.load(Ordering::Acquire) & ARMED & !bit == 0 {
+            unit.protection.store(protection, Ordering::Relaxed);
+            bit
+        } else if unit.protection.load(Ordering::Relaxed) == protection {
+            bit
+        } else {
+            bit << ODD
+        };
+        unit.update(held, |w| (w & !(bit | bit << ODD)) | to);
+    }
+
+    /// Runs `f` holding the units of the watched pages of `range`, so no fault changes their
+    /// protection meanwhile; units held already stay held.
+    fn holding<R>(&mut self, range: std::ops::Range<u64>, f: impl FnOnce(&mut Self) -> R) -> R {
+        let units = Arc::clone(&self.fast);
+        let mut took: Vec<usize> = Vec::new();
+        for &at in self.pages.range(range).map(|(a, _)| a) {
+            if let Some(index) = Units::index(at)
+                && took.last() != Some(&index)
+                && !self.held.contains(&index)
+            {
+                took.push(index);
+            }
+        }
+        for &index in &took {
+            units.make(index).lock();
+            self.held.insert(index);
+        }
+        let r = f(self);
+        for &index in &took {
+            self.held.remove(&index);
+            units.make(index).unlock();
+        }
+        r
+    }
+
+    /// Takes in what faults opened since the tracker last looked: each page is written, and
+    /// written through to every watched address of its memory.
+    fn drain(&mut self) {
+        let _scope = owner_scope(Owner::CoreHeap);
+        let units = Arc::clone(&self.fast);
+        let mut index = units.queue.swap(NONE, Ordering::AcqRel);
+        while index != NONE {
+            let unit = units.get(index as usize).expect("queued");
+            let next = unit.next.load(Ordering::Relaxed);
+            let w = unit.update(self.held.contains(&(index as usize)), |w| w & !(QUEUED | ARMED << OPENED));
+            let base = u64::from(index) << 16;
+            let mut opened = (w >> OPENED) & ARMED;
+            while opened != 0 {
+                let k = opened.trailing_zeros();
+                opened &= opened - 1;
+                let at = base + u64::from(k) * P;
+                let armed = unit.word.load(Ordering::Acquire) & (1 << k) != 0;
+                match self.pages.get(&at) {
+                    Some(p) if p.state == State::Armed && !armed => self.set(at, State::Written),
+                    Some(_) => {
+                        self.written.insert(at);
+                    }
+                    None => {}
+                }
+                self.written_through(at);
+            }
+            index = next;
         }
     }
 
@@ -322,10 +635,14 @@ impl Pages {
                     if p.arms == 0 {
                         self.written.remove(&page);
                         self.arm_page(os, page);
-                    } else if let Some(ro) = read_only(p.protection).filter(|_| os.protection(page) == Some(p.protection))
-                        && os.protect(page, ro)
-                    {
-                        self.set(page, State::Armed);
+                    } else {
+                        self.holding(page..page + P, |s| {
+                            if let Some(ro) = read_only(p.protection).filter(|_| os.protection(page) == Some(p.protection))
+                                && os.protect(page, ro)
+                            {
+                                s.set(page, State::Armed);
+                            }
+                        });
                     }
                 }
                 Some(_) => {}
@@ -367,6 +684,10 @@ impl Pages {
     /// writable and counts as written. One the OS won't make read-only is watched by its bytes,
     /// and counts as written if they changed since it was last so.
     fn arm_page(&mut self, os: &impl Os, at: u64) {
+        self.holding(at..at + P, |s| s.arm_held(os, at));
+    }
+
+    fn arm_held(&mut self, os: &impl Os, at: u64) {
         let page = self.pages.get_mut(&at).expect("watched");
         let was = page.state;
         let to = match os.protection(at) {
@@ -430,15 +751,18 @@ impl Pages {
                 j += 1;
             }
             let run = &pages[i..j];
-            let whole = run.len() > 1 && os.protect_run(run[0], run.len() as u64 * P, to);
-            for &at in run {
-                if whole || os.protect(at, to) {
-                    self.pages.get_mut(&at).expect("watched").protection = now[i].expect("writable");
-                    self.set(at, State::Armed);
-                } else {
-                    self.arm_page(os, at);
+            let open = now[i].expect("writable");
+            self.holding(run[0]..run[run.len() - 1] + P, |s| {
+                let whole = run.len() > 1 && os.protect_run(run[0], run.len() as u64 * P, to);
+                for &at in run {
+                    if whole || os.protect(at, to) {
+                        s.pages.get_mut(&at).expect("watched").protection = open;
+                        s.set(at, State::Armed);
+                    } else {
+                        s.arm_page(os, at);
+                    }
                 }
-            }
+            });
             i = j;
         }
     }
@@ -447,6 +771,7 @@ impl Pages {
     pub fn arm(&mut self, os: &impl Os, address: u64, len: u64) {
         let _scope = owner_scope(Owner::CoreHeap);
         self.settle();
+        self.drain();
         for at in span(address, len).step_by(PAGE) {
             let page = self.pages.entry(at).or_insert(Page { protection: 0, state: State::Unarmed, arms: 0 });
             page.arms += 1;
@@ -465,6 +790,7 @@ impl Pages {
 
     /// Stops watching `[address, address + len)` for one of the ranges that armed it.
     pub fn disarm(&mut self, os: &impl Os, address: u64, len: u64) {
+        self.drain();
         for at in span(address, len).step_by(PAGE) {
             let Some(page) = self.pages.get_mut(&at).filter(|p| p.arms > 0) else { continue };
             page.arms -= 1;
@@ -495,6 +821,7 @@ impl Pages {
     fn take(&mut self, os: &impl Os, range: std::ops::Range<u64>) -> Vec<u64> {
         let _scope = owner_scope(Owner::CoreHeap);
         self.settle();
+        self.drain();
         let shadows: Vec<u64> = self.written.range(range.clone()).copied().filter(|a| self.pages[a].arms == 0 && !self.held(*a)).collect();
         let open: Vec<u64> = shadows.iter().copied().filter(|a| self.pages[a].state == State::Written).collect();
         for at in &open {
@@ -598,10 +925,26 @@ impl Pages {
     }
 
     /// A write to `address` faulted: true when it was the first write to an armed page, which is
-    /// now written and writable again, so the write can run again.
+    /// now written and writable again with the armed pages around it in its unit, so the write
+    /// can run again. What the fault path does: [`Units::open`] without the tracker's lock, and
+    /// [`Pages::fault_locked`] under it only where that can't say.
     pub fn fault(&mut self, os: &impl Os, address: u64) -> bool {
+        let units = Arc::clone(&self.fast);
+        units.open(os, address).unwrap_or_else(|| self.fault_locked(os, address))
+    }
+
+    /// [`Pages::fault`] for a page only the tracker can open: one armed with another protection
+    /// than the rest of its unit, or past the console's addresses.
+    pub fn fault_locked(&mut self, os: &impl Os, address: u64) -> bool {
         let _scope = owner_scope(Owner::CoreHeap);
         let at = address & !(P - 1);
+        self.holding(at..at + P, |s| {
+            s.drain();
+            s.open_locked(os, at)
+        })
+    }
+
+    fn open_locked(&mut self, os: &impl Os, at: u64) -> bool {
         let Some(page) = self.pages.get(&at).copied() else { return false };
         match page.state {
             State::Armed => {
@@ -651,6 +994,7 @@ impl Pages {
     pub fn writing(&mut self, os: &impl Os, address: u64, len: u64) -> u64 {
         let _scope = owner_scope(Owner::CoreHeap);
         self.settle();
+        self.drain();
         let pages = span(address, len);
         let armed: Vec<(u64, u32)> =
             self.pages.range(pages.clone()).filter(|(_, p)| p.state == State::Armed).map(|(&a, p)| (a, p.protection)).collect();
@@ -680,6 +1024,7 @@ impl Pages {
     /// a fill meanwhile read it as zeros.
     pub fn protected(&mut self, os: &impl Os, address: u64, len: u64) {
         let _scope = owner_scope(Owner::CoreHeap);
+        self.drain();
         let hit: Vec<(u64, State)> = self.pages.range(span(address, len)).map(|(&a, p)| (a, p.state)).collect();
         for (at, state) in hit {
             if state == State::Written {
@@ -702,7 +1047,13 @@ impl Pages {
     /// The protection the title gave the page at `address`, where arming changed what the OS
     /// says; `None` where it didn't.
     pub fn title_protection(&self, address: u64) -> Option<u32> {
-        self.pages.get(&(address & !(P - 1))).filter(|p| p.state == State::Armed).map(|p| p.protection)
+        let at = address & !(P - 1);
+        let opened = || {
+            let unit = Units::index(at).and_then(|i| self.fast.get(i));
+            let bit = 1 << ((at >> 12) & 15);
+            unit.is_some_and(|u| u.word.load(Ordering::Acquire) & (bit | bit << ODD) == 0)
+        };
+        self.pages.get(&at).filter(|p| p.state == State::Armed && !opened()).map(|p| p.protection)
     }
 
     /// For a run of `len` bytes from the page `base` that the OS says are all `host`: the
@@ -720,6 +1071,7 @@ impl Pages {
     /// where it is still what the arming made it.
     pub fn replaced(&mut self, os: &impl Os, address: u64, len: u64) {
         let _scope = owner_scope(Owner::CoreHeap);
+        self.drain();
         let hit: Vec<(u64, State, u32)> = self.pages.range(span(address, len)).map(|(&a, p)| (a, p.state, p.protection)).collect();
         for (at, state, protection) in hit {
             if state == State::Armed && os.protection(at).is_some_and(|now| Some(now) == read_only(protection)) {
@@ -734,6 +1086,7 @@ impl Pages {
     /// space, one per 64 KiB, the same wherever it is mapped).
     pub fn mapped(&mut self, os: &impl Os, address: u64, len: u64, memory: u64) {
         let _scope = owner_scope(Owner::CoreHeap);
+        self.drain();
         for offset in (0..len).step_by(UNIT as usize) {
             let unit = address + offset;
             self.memory.insert(unit, memory + offset);
@@ -765,6 +1118,7 @@ impl Pages {
     /// holding it, and every shadow, is armed now.
     pub fn backed(&mut self, os: &impl Os, memory: u64, len: u64) {
         let _scope = owner_scope(Owner::CoreHeap);
+        self.drain();
         for offset in (0..len).step_by(UNIT as usize) {
             let Some(units) = self.units.get(&(memory + offset)).cloned() else { continue };
             for at in units.into_iter().flat_map(|unit| (unit..unit + UNIT).step_by(PAGE)) {
@@ -779,6 +1133,7 @@ impl Pages {
     /// `[address, address + len)` no longer holds what [`Pages::mapped`] said.
     pub fn unmapped(&mut self, os: &impl Os, address: u64, len: u64) {
         let _scope = owner_scope(Owner::CoreHeap);
+        self.drain();
         for unit in (address..address.saturating_add(len)).step_by(UNIT as usize) {
             let Some(memory) = self.memory.remove(&unit) else { continue };
             self.quiet.remove(&unit);
@@ -803,9 +1158,15 @@ impl Pages {
 
 static PAGES: Mutex<Option<Pages>> = Mutex::new(None);
 
+/// The process's tracker's [`Units`], which the fault path reads without [`PAGES`].
+static UNITS: OnceLock<Arc<Units>> = OnceLock::new();
+
 fn with<R>(f: impl FnOnce(&mut Pages) -> R) -> R {
     let mut pages = PAGES.lock().unwrap_or_else(|e| e.into_inner());
-    f(pages.get_or_insert_with(|| Pages { global: true, ..Pages::default() }))
+    f(pages.get_or_insert_with(|| {
+        let units = Arc::clone(UNITS.get_or_init(Arc::default));
+        Pages { global: true, fast: units, ..Pages::default() }
+    }))
 }
 
 /// Watches `[address, address + len)` for writes, until [`disarm`]; ranges may overlap.
@@ -907,12 +1268,15 @@ pub fn writing(address: u64, len: u64) -> Writing {
 pub fn virtual_protect(address: u64, len: u64, new: u32) -> windows::core::Result<u32> {
     use windows::Win32::System::Memory::{PAGE_PROTECTION_FLAGS, VirtualProtect};
     with(|p| {
-        let before = p.title_protection(address);
-        let mut was = PAGE_PROTECTION_FLAGS::default();
-        // SAFETY: the host's VirtualProtect with the title's own arguments.
-        unsafe { VirtualProtect(address as *const std::ffi::c_void, len as usize, PAGE_PROTECTION_FLAGS(new), &mut was) }?;
-        p.protected(&windows_os::Host, address, len);
-        Ok(before.unwrap_or(was.0))
+        // The units held, so no fault opens a page to its old protection over the title's change.
+        p.holding(span(address, len), |p| {
+            let before = p.title_protection(address);
+            let mut was = PAGE_PROTECTION_FLAGS::default();
+            // SAFETY: the host's VirtualProtect with the title's own arguments.
+            unsafe { VirtualProtect(address as *const std::ffi::c_void, len as usize, PAGE_PROTECTION_FLAGS(new), &mut was) }?;
+            p.protected(&windows_os::Host, address, len);
+            Ok(before.unwrap_or(was.0))
+        })
     })
 }
 
@@ -980,7 +1344,7 @@ pub(crate) mod windows_os {
     use windows::Win32::System::ProcessStatus::{K32QueryWorkingSetEx, PSAPI_WORKING_SET_EX_INFORMATION};
     use windows::Win32::System::Threading::GetCurrentProcess;
 
-    use super::{Os, PAGES, STATS};
+    use super::{Os, PAGES, STATS, UNITS};
     use crate::protect::PAGE;
 
     pub struct Host;
@@ -1110,14 +1474,17 @@ pub(crate) mod windows_os {
         if record.ExceptionCode != EXCEPTION_ACCESS_VIOLATION || record.NumberParameters < 2 || record.ExceptionInformation[0] != 1 {
             return CONTINUE_SEARCH;
         }
+        let Some(units) = UNITS.get() else { return CONTINUE_SEARCH };
         let started = Instant::now();
-        let taken = {
+        let address = record.ExceptionInformation[1] as u64;
+        let taken = units.open(&Host, address).unwrap_or_else(|| {
             let mut pages = PAGES.lock().unwrap_or_else(|e| e.into_inner());
             if STATS.detail.load(Ordering::Relaxed) {
                 STATS.fault_wait_ns.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                STATS.fault_locks.fetch_add(1, Ordering::Relaxed);
             }
-            pages.as_mut().is_some_and(|p| p.fault(&Host, record.ExceptionInformation[1] as u64))
-        };
+            pages.as_mut().is_some_and(|p| p.fault_locked(&Host, address))
+        });
         if !taken {
             return CONTINUE_SEARCH;
         }
@@ -1131,6 +1498,7 @@ pub(crate) mod windows_os {
 mod tests {
     use std::cell::{Cell, RefCell};
     use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
 
     use super::*;
 
@@ -1700,6 +2068,7 @@ mod tests {
 
     const A: u64 = 0x1_0000;
     const B: u64 = 0x5_0000;
+    const C: u64 = 0x9_0000;
 
     /// One memory at A and B, a host page of it at each.
     fn aliased() -> (Fake, Pages) {
@@ -1836,6 +2205,220 @@ mod tests {
         p.disarm(&fake, A, 0x1000);
         p.unmapped(&fake, A, UNIT);
         assert!(p.pages.is_empty() && p.units.is_empty() && p.memory.is_empty());
+    }
+
+    #[test]
+    fn a_page_armed_with_another_protection_than_its_unit_is_opened_by_the_tracker() {
+        const RWX: u32 = 0x40;
+        let fake = os(&[(A, RW), (A + P, RWX), (A + 2 * P, RW)]);
+        let mut p = Pages::default();
+        p.arm(&fake, A, 3 * P);
+        assert_eq!(p.fast.open(&fake, A + P), None, "not the fault path's to open");
+        assert!(p.fault(&fake, A + P));
+        assert_eq!([A, A + P, A + 2 * P].map(|a| fake.protection(a)), [Some(RO), Some(RWX), Some(RO)]);
+        assert_eq!(p.fast.open(&fake, A + 2 * P), Some(true), "the rest of the unit is");
+        assert_eq!(p.take_all_written(&fake), [A + P, A + 2 * P]);
+        assert_eq!([A, A + P, A + 2 * P].map(|a| fake.protection(a)), [Some(RO), Some(0x20), Some(RO)]);
+        assert_eq!(p.fast.open(&fake, 0x9000), Some(false), "nobody armed it");
+    }
+
+    /// An OS threads share: each page's protection, and a word of what each page of memory
+    /// holds, the units at A and B holding the same memory. A write lands only on a page that is
+    /// writable as it lands, as the CPU checks it. `done` is the newest write each page holds
+    /// whose writer has finished with it, and `holds` counts each page's Core writes begun and
+    /// ended: odd while one is under way.
+    struct Shared {
+        protections: Mutex<HashMap<u64, u32>>,
+        words: Vec<AtomicU64>,
+        done: Vec<AtomicU64>,
+        holds: Vec<AtomicU64>,
+    }
+
+    impl Shared {
+        fn new(pages: &[(u64, u32)]) -> Arc<Shared> {
+            let words = || (0..32).map(|_| AtomicU64::new(0)).collect();
+            Arc::new(Shared { protections: Mutex::new(pages.iter().copied().collect()), words: words(), done: words(), holds: words() })
+        }
+
+        fn slot(at: u64) -> usize {
+            let unit = if at & !(UNIT - 1) == C { 1 } else { 0 };
+            (unit * 16 + ((at >> 12) & 15)) as usize
+        }
+
+        fn word(&self, at: u64) -> &AtomicU64 {
+            &self.words[Self::slot(at)]
+        }
+
+        fn finished(&self, at: u64, value: u64) {
+            self.done[Self::slot(at)].fetch_max(value, Ordering::Relaxed);
+        }
+
+        fn write(&self, at: u64, value: u64) -> bool {
+            let protections = self.protections.lock().unwrap();
+            let writable = protections.get(&at).is_some_and(|&p| read_only(p).is_some());
+            if writable {
+                self.word(at).fetch_max(value, Ordering::Relaxed);
+            }
+            writable
+        }
+    }
+
+    impl Os for Shared {
+        fn protection(&self, page: u64) -> Option<u32> {
+            self.protections.lock().unwrap().get(&page).copied()
+        }
+
+        fn protect(&self, page: u64, protection: u32) -> bool {
+            self.protections.lock().unwrap().get_mut(&page).map(|p| *p = protection).is_some()
+        }
+
+        fn digest(&self, _page: u64) -> Option<u64> {
+            None
+        }
+
+        fn take_log(&self, _start: u64, _len: u64) -> Option<Vec<u64>> {
+            None
+        }
+
+        fn peek_log(&self, _start: u64, _len: u64) -> Option<Vec<u64>> {
+            None
+        }
+    }
+
+    fn spawn(f: impl FnOnce() + Send + 'static) -> std::thread::JoinHandle<()> {
+        xsemu_telemetry::thread::spawn("memory.watch-test", xsemu_telemetry::thread::Role::Other, f).unwrap()
+    }
+
+    #[test]
+    fn a_fault_opens_its_pages_while_a_take_holds_the_tracker() {
+        let os = Shared::new(&[(A, RW), (A + P, RW)]);
+        let mut p = Pages::default();
+        p.arm(&*os, A, 2 * P);
+        let fast = Arc::clone(&p.fast);
+        let pages = Mutex::new(p);
+        let take = pages.lock().unwrap();
+        let writer = {
+            let os = Arc::clone(&os);
+            spawn(move || {
+                assert!(!os.write(A + P, 1), "armed");
+                assert_eq!(fast.open(&*os, A + P), Some(true));
+                assert!(os.write(A + P, 1));
+            })
+        };
+        writer.join().unwrap();
+        let mut p = take;
+        assert_eq!(p.take_all_written(&*os), [A, A + P]);
+    }
+
+    #[test]
+    fn a_fault_waits_only_for_a_change_of_its_own_unit_under_way() {
+        let os = Shared::new(&[(A, RW), (C, RW)]);
+        let mut p = Pages::default();
+        p.arm(&*os, A, P);
+        p.arm(&*os, C, P);
+        let fast = Arc::clone(&p.fast);
+        let opened = Arc::new(AtomicU64::new(0));
+        p.holding(A..A + P, |_| {
+            let writer = |at: u64| {
+                let (os, fast, opened) = (Arc::clone(&os), Arc::clone(&fast), Arc::clone(&opened));
+                spawn(move || {
+                    assert_eq!(fast.open(&*os, at), Some(true));
+                    opened.fetch_add(at, Ordering::SeqCst);
+                })
+            };
+            let (a, c) = (writer(A), writer(C));
+            c.join().unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            assert_eq!(opened.load(Ordering::SeqCst), C, "another unit opens at once; this one waits for the change");
+            a
+        })
+        .join()
+        .unwrap();
+        assert_eq!(opened.load(Ordering::SeqCst), A + C);
+        assert_eq!(p.take_all_written(&*os), [A, C]);
+    }
+
+    /// Title threads write watched pages, their aliases and a page armed with another protection
+    /// than its unit while takes and the Core's own writes run: no write to a watched page fails,
+    /// and every take hands over every page written before it began.
+    #[test]
+    fn faults_on_many_threads_beside_takes_lose_no_write_and_never_fail() {
+        const RWX: u32 = 0x40;
+        let pages: Vec<u64> = [A, B, C].iter().flat_map(|&u| (u..u + UNIT).step_by(PAGE)).collect();
+        let os = Shared::new(&pages.iter().map(|&a| (a, if a == C + 3 * P { RWX } else { RW })).collect::<Vec<_>>());
+        let mut p = Pages::default();
+        p.mapped(&*os, A, UNIT, 0x100_0000);
+        p.mapped(&*os, B, UNIT, 0x100_0000);
+        p.arm(&*os, A, UNIT);
+        p.arm(&*os, C, UNIT);
+        let fast = Arc::clone(&p.fast);
+        let tracker = Arc::new(Mutex::new(p));
+        let next = Arc::new(AtomicU64::new(1));
+        let mut threads: Vec<_> = (0..4_u64)
+            .map(|t| {
+                let (os, fast, tracker, next, pages) =
+                    (Arc::clone(&os), Arc::clone(&fast), Arc::clone(&tracker), Arc::clone(&next), pages.clone());
+                spawn(move || {
+                    let mut x = 0x9e37_79b9_7f4a_7c15_u64 ^ (t + 1);
+                    for _ in 0..20_000 {
+                        x ^= x << 13;
+                        x ^= x >> 7;
+                        x ^= x << 17;
+                        let at = pages[(x % pages.len() as u64) as usize];
+                        let value = next.fetch_add(1, Ordering::Relaxed);
+                        while !os.write(at, value) {
+                            let ok = fast.open(&*os, at).unwrap_or_else(|| tracker.lock().unwrap().fault_locked(&*os, at));
+                            assert!(ok, "a write to the watched page {at:#x} failed");
+                        }
+                        os.finished(at, value);
+                    }
+                })
+            })
+            .collect();
+        threads.push({
+            let (os, tracker, next) = (Arc::clone(&os), Arc::clone(&tracker), Arc::clone(&next));
+            spawn(move || {
+                for k in 0..2_000_u64 {
+                    let at = [A, B, C][(k % 3) as usize] + (k % 16) * P;
+                    os.holds[Shared::slot(at)].fetch_add(1, Ordering::SeqCst);
+                    let write = tracker.lock().unwrap().writing(&*os, at, 8);
+                    let value = next.fetch_add(1, Ordering::Relaxed);
+                    assert!(os.write(at, value), "the Core's own write to {at:#x} failed");
+                    tracker.lock().unwrap().written(write);
+                    os.finished(at, value);
+                    os.holds[Shared::slot(at)].fetch_add(1, Ordering::SeqCst);
+                }
+            })
+        });
+        let watched: Vec<u64> = pages.iter().copied().filter(|&a| a & !(UNIT - 1) != B).collect();
+        let mut copy: HashMap<u64, u64> = HashMap::new();
+        // A page the Core was writing while the take ran waits for a later take, by design.
+        let mut take = || {
+            let holds = |a: u64| os.holds[Shared::slot(a)].load(Ordering::SeqCst);
+            let before: Vec<(u64, u64)> = watched.iter().map(|&a| (holds(a), os.done[Shared::slot(a)].load(Ordering::SeqCst))).collect();
+            for at in tracker.lock().unwrap().take_all_written(&*os) {
+                copy.insert(at, os.word(at).load(Ordering::SeqCst));
+            }
+            for (&at, &(held, was)) in watched.iter().zip(&before) {
+                let free = held % 2 == 0 && holds(at) == held;
+                assert!(!free || copy.get(&at).copied().unwrap_or(0) >= was, "a write to {at:#x} before the take wasn't handed over");
+            }
+        };
+        let mut takes = 0;
+        while !threads.iter().all(|t| t.is_finished()) {
+            take();
+            takes += 1;
+        }
+        threads.into_iter().for_each(|t| t.join().unwrap());
+        take();
+        assert!(takes > 1);
+        assert!(
+            watched.iter().all(|&a| copy.get(&a).copied().unwrap_or(0) == os.word(a).load(Ordering::SeqCst)),
+            "every write handed over"
+        );
+        let p = tracker.lock().unwrap();
+        assert!(watched.iter().all(|&a| os.protection(a).is_some_and(|p| read_only(p).is_none())), "every page armed again");
+        assert_eq!(p.armed, watched.len() as u64 + UNIT / P, "the shadows too");
     }
 
     /// Memory committed on use can't be armed while it's only reserved: once it's committed, at
