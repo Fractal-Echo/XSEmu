@@ -441,6 +441,10 @@ pub fn set_threads(n: usize) {
 fn pool() -> Option<&'static Pool> {
     *POOL.get_or_init(|| {
         let pool: &'static Pool = Box::leak(Box::new(Pool::new()));
+        let _ = spawn("diag.compile-queue", Role::Telemetry, || loop {
+            std::thread::sleep(std::time::Duration::from_secs(10));
+            eprintln!("xsemu-core: queue diag: {}; driver compiles {}", describe(), STATS.compiles.count.load(Ordering::Relaxed));
+        });
         (pool.resize(threads()) > 0).then_some(pool)
     })
 }
