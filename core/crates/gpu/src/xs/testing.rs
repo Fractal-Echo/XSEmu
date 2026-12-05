@@ -1137,7 +1137,7 @@ mod resources {
         crate::xs::entry::tests::assert_no_debug_errors();
     }
 
-    /// A texture the title placed over an older one it keeps owns their pages: once they are written, the older one
+    /// A texture the title placed over an older one it keeps, in another layout, owns their pages: once they are written, the older one
     /// gives its tiles back instead of taking the newer one's bytes, and takes them again, with what the pages hold
     /// then, once it's used again or the texture used after it goes.
     #[test]
@@ -1165,13 +1165,13 @@ mod resources {
             *const Guid,
             *mut *mut c_void,
         ) -> Hresult = call(d.as_raw(), "CreatePlacedResourceX");
-        let place = || {
+        let place = |desc: &D3D12_RESOURCE_DESC| {
             let mut out = std::ptr::null_mut();
             // SAFETY: CreatePlacedResourceX's shape, on memory we own, in PIXEL_SHADER_RESOURCE.
-            take(unsafe { f(d.as_raw(), base, &desc, 0x80, std::ptr::null(), &IID_RESOURCE, &mut out) }, out)
+            take(unsafe { f(d.as_raw(), base, desc, 0x80, std::ptr::null(), &IID_RESOURCE, &mut out) }, out)
         };
         let submit = || run(&d, DIRECT, |_| {});
-        let older = place();
+        let older = place(&desc);
         // SAFETY: one of our resources.
         let old = unsafe { crate::xs::com::downcast::<crate::xs::resource::Resource>(older.as_raw()) }.unwrap();
         let Some(old_tiles) = old.inner.reserved() else {
@@ -1181,7 +1181,7 @@ mod resources {
         submit();
         assert_eq!(old_tiles.bytes(), 16 * TILE, "a 512² texture of 4 bytes a texel is 16 tiles");
 
-        let newer = place();
+        let newer = place(&D3D12_RESOURCE_DESC { Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UINT, ..desc });
         // SAFETY: one of our resources.
         let new = unsafe { crate::xs::com::downcast::<crate::xs::resource::Resource>(newer.as_raw()) }.unwrap();
         submit();

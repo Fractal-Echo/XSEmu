@@ -145,6 +145,8 @@ struct Entry<T> {
     end: u64,
     /// When it was last used: placed, or used again.
     used: u64,
+    /// Its layout: textures at one start with one layout hold the same bytes the same way.
+    layout: u64,
     value: T,
 }
 
@@ -191,14 +193,14 @@ impl<T: Copy> Cover<T> {
         })
     }
 
-    /// Notes a texture placed over `[start, start + bytes)`, used after every one noted before it.
-    pub fn insert(&mut self, start: u64, bytes: u64, serial: u64, value: T) {
+    /// Notes a texture placed over `[start, start + bytes)` with layout `layout`, used after every one noted before it.
+    pub fn insert(&mut self, start: u64, bytes: u64, serial: u64, layout: u64, value: T) {
         if bytes == 0 {
             return;
         }
         let k = Self::class(bytes);
         self.clock += 1;
-        self.classes[k].insert((start, serial), Entry { end: start.saturating_add(bytes), used: self.clock, value });
+        self.classes[k].insert((start, serial), Entry { end: start.saturating_add(bytes), used: self.clock, layout, value });
         self.held |= 1 << k;
     }
 
@@ -230,11 +232,15 @@ impl<T: Copy> Cover<T> {
         Some(e.value)
     }
 
-    /// Whether every byte of `bytes` is under textures used after the one at `[start, start + len)`.
+    /// Whether every byte of `bytes` is under textures used after the one at `[start, start + len)`, other than ones
+    /// at its start with its layout, which hold its bytes as it does.
     pub fn covered(&self, start: u64, len: u64, serial: u64, bytes: Bytes<u64>) -> bool {
-        let Some(used) = self.get(start, len, serial).map(|e| e.used) else { return false };
-        let mut over: Vec<(u64, u64)> =
-            self.reaching(bytes.start, bytes.end).filter(|(_, e)| e.used > used).map(|(s, e)| (s, e.end)).collect();
+        let Some((used, layout)) = self.get(start, len, serial).map(|e| (e.used, e.layout)) else { return false };
+        let mut over: Vec<(u64, u64)> = self
+            .reaching(bytes.start, bytes.end)
+            .filter(|&(s, e)| e.used > used && !(s == start && e.layout == layout))
+            .map(|(s, e)| (s, e.end))
+            .collect();
         over.sort_unstable();
         let mut at = bytes.start;
         for (s, e) in over {
@@ -612,12 +618,12 @@ mod tests {
     #[test]
     fn bytes_are_covered_only_when_all_are_under_textures_used_later() {
         let mut c: Cover<u32> = Cover::default();
-        c.insert(0x10000, 0x40000, 1, 1);
-        c.insert(0x10000, 0x10000, 2, 2);
-        c.insert(0x30000, 0x10000, 3, 3);
+        c.insert(0x10000, 0x40000, 1, 1, 1);
+        c.insert(0x10000, 0x10000, 2, 2, 2);
+        c.insert(0x30000, 0x10000, 3, 3, 3);
         assert!(c.covered(0x10000, 0x40000, 1, 0x10000..0x20000));
         assert!(!c.covered(0x10000, 0x40000, 1, 0x10000..0x40000), "a gap at 0x20000");
-        c.insert(0x18000, 0x20000, 4, 4);
+        c.insert(0x18000, 0x20000, 4, 4, 4);
         assert!(c.covered(0x10000, 0x40000, 1, 0x10000..0x40000));
         assert!(!c.covered(0x10000, 0x40000, 1, 0x10000..0x50000));
         assert!(!c.covered(0x10000, 0x10000, 2, 0x10000..0x18000), "only texture 4, used later, is over half of it");
@@ -626,18 +632,28 @@ mod tests {
     }
 
     #[test]
+    fn a_texture_at_the_same_start_with_the_same_layout_doesnt_cover_it() {
+        let mut c: Cover<u32> = Cover::default();
+        c.insert(0, 0x20000, 1, 7, 1);
+        c.insert(0, 0x20000, 2, 7, 2);
+        assert!(!c.covered(0, 0x20000, 1, 0..0x20000), "the same bytes, laid out the same way");
+        c.insert(0, 0x20000, 3, 8, 3);
+        assert!(c.covered(0, 0x20000, 1, 0..0x20000), "another layout");
+    }
+
+    #[test]
     fn a_long_texture_far_below_is_found_over_its_whole_length() {
         let mut c: Cover<u32> = Cover::default();
-        c.insert(0x100_0000, 0x1000, 1, 1);
-        c.insert(0, 0x1000_0000, 2, 2);
+        c.insert(0x100_0000, 0x1000, 1, 1, 1);
+        c.insert(0, 0x1000_0000, 2, 2, 2);
         assert!(c.covered(0x100_0000, 0x1000, 1, 0x100_0000..0x100_1000));
     }
 
     #[test]
     fn a_texture_used_again_is_over_the_ones_that_covered_it() {
         let mut c: Cover<u32> = Cover::default();
-        c.insert(0, 0x20000, 1, 1);
-        c.insert(0, 0x20000, 2, 2);
+        c.insert(0, 0x20000, 1, 1, 1);
+        c.insert(0, 0x20000, 2, 2, 2);
         assert!(c.covered(0, 0x20000, 1, 0..0x20000));
         assert_eq!(c.touch(0, 0x20000, 2), None, "nothing used after the newest");
         assert_eq!(c.touch(0, 0x20000, 1), Some(1));
@@ -649,10 +665,10 @@ mod tests {
     #[test]
     fn a_texture_taken_out_names_the_older_ones_it_was_over() {
         let mut c: Cover<u32> = Cover::default();
-        c.insert(0, 0x40000, 1, 1);
-        c.insert(0x30000, 0x20000, 2, 2);
-        c.insert(0x10000, 0x30000, 3, 3);
-        c.insert(0x60000, 0x10000, 4, 4);
+        c.insert(0, 0x40000, 1, 1, 1);
+        c.insert(0x30000, 0x20000, 2, 2, 2);
+        c.insert(0x10000, 0x30000, 3, 3, 3);
+        c.insert(0x60000, 0x10000, 4, 4, 4);
         let mut under = c.remove(0x10000, 0x30000, 3);
         under.sort_by_key(|(v, _)| *v);
         assert_eq!(under, [(1, 0x10000..0x40000), (2, 0x30000..0x40000)], "not texture 4: past its end");

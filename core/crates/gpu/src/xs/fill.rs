@@ -43,6 +43,24 @@ pub fn fillable(desc: &D3D12_RESOURCE_DESC) -> bool {
     filled(desc) && states::texture_surface(console_desc(desc)).is_ok_and(|s| s.size() != 0 && untile::supported(&s))
 }
 
+/// A texture's layout as a number: equal for the same description.
+fn layout(d: &D3D12_RESOURCE_DESC) -> u64 {
+    let fields = [
+        d.Dimension.0 as u64,
+        d.Alignment,
+        d.Width,
+        u64::from(d.Height),
+        u64::from(d.DepthOrArraySize),
+        u64::from(d.MipLevels),
+        d.Format.0 as u64,
+        u64::from(d.SampleDesc.Count),
+        u64::from(d.SampleDesc.Quality),
+        d.Layout.0 as u64,
+        d.Flags.0 as u64,
+    ];
+    fields.iter().fold(0xcbf2_9ce4_8422_2325, |h, &f| (h ^ f).wrapping_mul(0x0100_0000_01b3))
+}
+
 /// Whether a texture placed with this console description is filled from its title memory.
 pub fn filled(desc: &D3D12_RESOURCE_DESC) -> bool {
     desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER && desc.Flags.0 as u32 & GPU_ONLY == 0 && desc.SampleDesc.Count <= 1
@@ -175,7 +193,7 @@ impl Fills {
         let _scope = owner_scope(Owner::GpuObjects);
         let bytes = r.inner.fill.as_ref().map_or(0, |t| t.bytes);
         let p = Pending { raw: r.as_raw() as u64, serial: r.inner.serial, address: r.inner.address, bytes };
-        self.watched.lock().unwrap_or_else(|e| e.into_inner()).insert(p.address, p.bytes, p.serial, p);
+        self.watched.lock().unwrap_or_else(|e| e.into_inner()).insert(p.address, p.bytes, p.serial, layout(&r.inner.desc), p);
         self.pending.lock().unwrap_or_else(|e| e.into_inner()).push(p);
     }
 
