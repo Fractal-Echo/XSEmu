@@ -440,15 +440,7 @@ impl PipelineState {
                     Recipe::Compute { .. } => "a compute pipeline, built at its first bind",
                     Recipe::Graphics(_) => "a graphics pipeline, built at its first bind",
                 };
-                let built_for = match shape.as_slice() {
-                    [] => "any buffer, read as it runs".to_string(),
-                    shape => format!(
-                        "{} V# words bound{}",
-                        shape.iter().map(|k| k.buffer_word3.len()).sum::<usize>(),
-                        if shape.iter().any(|k| k.images_apart) { ", its images apart" } else { "" }
-                    ),
-                };
-                let why = format!("{why}, built for {built_for}");
+                let why = format!("{why}, built for {}", built_for(&shape));
                 failed_each(*hr, site, &why, || format!("{why}; each draw and dispatch that binds the pipeline is dropped"));
             }
             built
@@ -456,6 +448,24 @@ impl PipelineState {
         named_when_built(&pending, &self.name);
         pending
     }
+}
+
+/// What a build for `shape` reads its buffers as.
+fn built_for(shape: &[Known]) -> String {
+    match shape {
+        [] => "any buffer, read as it runs".to_string(),
+        shape => format!(
+            "{} V# words bound{}",
+            shape.iter().map(|k| k.buffer_word3.len()).sum::<usize>(),
+            if shape.iter().any(|k| k.images_apart) { ", its images apart" } else { "" }
+        ),
+    }
+}
+
+/// The program `s` runs as `gpu.time_calls` names it, with its `dxil` bytes and VGPRs.
+fn compiled_program(s: &StageRecipe, dxil: usize) -> String {
+    let p = super::call_times::Program::of(&s.native.code);
+    format!("{:016x}/{} ({} KiB of DXIL, {} VGPRs)", p.id, p.dwords, dxil.div_ceil(1024), s.native.vgprs)
 }
 
 /// Counts a pipeline built as nothing because its programs trace rays with `gpu.raytracing` off, and says once that
@@ -788,14 +798,26 @@ fn build(device: &ComPtr<Device>, recipe: &Recipe, on_pool: bool, shape: &[Known
                 program_recipe.native.lds_bytes
             );
             let site = "ID3D12Device::CreateComputePipelineState (its compile)";
-            let host = compiled(device, on_pool, site, "the compute program".into(), dxil.len(), move |d| {
+            let programs = format!("compute {}, built for {}", compiled_program(program_recipe, dxil.len()), built_for(shape));
+            let host = compiled(device, on_pool, site, "the compute program".into(), programs, dxil.len(), move |d| {
                 compute_pipeline(d, &root, &dxil).map_err(|e| (e.code().0, refused))
             })?;
             Ok(Built { programs: Programs::Compute { program: bound(&device.inner, program)?, threads: *threads }, host })
         }
         Recipe::Graphics(r) => {
             let (stages, dxil) = r.stages.built(&device.inner, shape)?;
-            let host = compile_graphics(device, on_pool, drawn_topology(r.g, &r.stages), dxil)?;
+            let programs = r
+                .stages
+                .programs
+                .iter()
+                .map(|(stage, s)| {
+                    let bytes = dxil.iter().find(|(d, _)| d == stage).map_or(0, |(_, code)| code.len());
+                    format!("{} {}", stage.name(), compiled_program(s, bytes))
+                })
+                .collect::<Vec<_>>()
+                .join(" and ");
+            let programs = format!("{programs}, built for {}", built_for(shape));
+            let host = compile_graphics(device, on_pool, drawn_topology(r.g, &r.stages), dxil, programs)?;
             Ok(Built { programs: Programs::Graphics(stages), host })
         }
     }
@@ -994,13 +1016,14 @@ fn compile_graphics(
     on_pool: bool,
     g: Graphics,
     dxil: Vec<(Stage, Arc<Vec<u8>>)>,
+    programs: String,
 ) -> Result<Pending<Result<ID3D12PipelineState, Refusal>>, Refusal> {
     let root =
         graphics_root(&device.inner).map_err(|hr| (hr, "the host refused the binding contract's graphics root signature".to_string()))?;
     let stages = dxil.iter().map(|(s, _)| s.name()).collect::<Vec<_>>().join(" and ");
     let site = "ID3D12Device::CreatePipelineState (a graphics pipeline's compile)";
     let bytes = dxil.iter().map(|(_, code)| code.len()).sum();
-    compiled(device, on_pool, site, format!("{stages} programs"), bytes, move |d| {
+    compiled(device, on_pool, site, format!("{stages} programs"), programs, bytes, move |d| {
         let shaders: Vec<(Stage, &[u8])> = dxil.iter().map(|(s, code)| (*s, &code[..])).collect();
         stream_pipeline(d, &root, &g, &shaders)
     })
@@ -1090,27 +1113,29 @@ unsafe fn derive_graphics(
     unsafe { make(device, root_signature, recipe, base.inner.expanded, iid, out, call) }
 }
 
-/// The host pipeline `compile` makes on `device`'s host device, its time added to the driver compiles: on the
-/// `gpu.compile` pool when `on_pool`, where a refusal can no longer reach the title and is logged at `site` with
-/// `what` it compiles and counted, else now, a refusal returned. It starts once [`compile::admit`] lets its `dxil`
-/// bytes.
+/// The host pipeline `compile` makes on `device`'s host device, its time added to the driver compiles and logged with
+/// its `programs` when slow ([`pipeline_stats::set_slow_compiles`]): on the `gpu.compile` pool when `on_pool`, where a refusal can no
+/// longer reach the title and is logged at `site` with `what` it compiles and counted, else now, a refusal returned.
+/// It starts once [`compile::admit`] lets its `dxil` bytes.
 fn compiled(
     device: &ComPtr<Device>,
     on_pool: bool,
     site: &'static str,
     what: String,
+    programs: String,
     dxil: usize,
     compile: impl FnOnce(&ID3D12Device) -> Result<ID3D12PipelineState, Refusal> + Send + 'static,
 ) -> Result<Pending<Result<ID3D12PipelineState, Refusal>>, Refusal> {
     let host = device.inner.gpu.device.clone();
+    let timed = move |host: &ID3D12Device| pipeline_stats::compile(&programs, || compile(host));
     if !on_pool {
         let _admitted = compile::admit(dxil);
-        return pipeline_stats::time(&STATS.compiles, || compile(&host)).map(|h| Pending::ready(Ok(h)));
+        return timed(&host).map(|h| Pending::ready(Ok(h)));
     }
     Ok(Pending::make(Need::Ahead, move || {
         let _scope = owner_scope(Owner::GpuObjects);
         let _admitted = compile::admit(dxil);
-        let made = pipeline_stats::time(&STATS.compiles, || compile(&host));
+        let made = timed(&host);
         if let Err((hr, why)) = &made {
             STATS.late_refused.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             failed_each(*hr, site, why, || format!("{what}: {why}; each draw and dispatch that binds the pipeline is dropped"));
@@ -1564,4 +1589,16 @@ pub fn graphics() -> Vec<(&'static str, usize)> {
         ("Dispatch", dispatch as *const () as usize),
         ("DispatchX", dispatch_x as *const () as usize),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_build_says_what_it_reads_its_buffers_as() {
+        assert_eq!(built_for(&[]), "any buffer, read as it runs");
+        let none = Known::default();
+        assert_eq!(built_for(&[none.clone(), Known { images_apart: true, ..none }]), "0 V# words bound, its images apart");
+    }
 }

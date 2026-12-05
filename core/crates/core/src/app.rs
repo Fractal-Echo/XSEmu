@@ -199,6 +199,7 @@ fn main_loop(
         xsemu_gpu::xs::activity::start();
     }
     xsemu_gpu::xs::call_times::set_on(store.get(store.key::<bool>("gpu.time_calls").map_err(invalid)?));
+    xsemu_gpu::xs::pipeline_stats::set_slow_compiles(store.get(store.key::<i64>("gpu.slow_compiles").map_err(invalid)?).max(0) as u64);
     xsemu_gpu::xs::probe::set(store.get(store.key::<i64>("gpu.probe").map_err(invalid)?) as u64);
     let synthetic = game.is_none() && store.get(store.key::<bool>("harness.title").map_err(invalid)?);
     // A title's frames, or the synthetic title's, are what the window shows.
