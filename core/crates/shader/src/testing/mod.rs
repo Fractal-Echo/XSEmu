@@ -90,7 +90,7 @@ pub(crate) static KINDS: std::sync::Mutex<std::collections::BTreeMap<String, u64
 pub(crate) fn tally_kinds(m: &crate::dxil::Module, body: &crate::dxil::module::Body, when: &str) {
     use crate::dxil::Op;
     let mut k = KINDS.lock().unwrap_or_else(|e| e.into_inner());
-    for i in &body.insts {
+    for i in body.blocks.iter().flatten().map(|id| &body.insts[id.0 as usize]) {
         let name = match &i.op {
             Op::Bin(op, ..) => format!("bin {op:?}"),
             Op::Cast(op, _) => format!("cast {op:?}"),
