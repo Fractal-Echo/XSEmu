@@ -142,6 +142,9 @@ pub fn trace(sources: &Sources, native: &NativeProgram, block: BlockId, index: u
             address: l.address,
         };
     }
+    if lead.exchanged {
+        return Origin::Other("several definitions, through an exchange of registers by s_xor".into());
+    }
     Origin::Followed { loads: loads.into_iter().map(|(l, _)| l).collect(), moves: lead.moves }
 }
 
@@ -153,10 +156,12 @@ enum Made {
     Entry(u8),
 }
 
-/// Every place the value of an SGPR comes from, over every path, seen through moves, and the moves on the way.
+/// Every place the value of an SGPR comes from, over every path, seen through moves, and the moves on the way; whether
+/// it went through an exchange of registers by `s_xor`s, which the moves don't describe.
 struct Walk {
     made: Vec<Made>,
     moves: Vec<Move>,
+    exchanged: bool,
 }
 
 /// How many holders a walk looks at before it gives up: untrusted code can give a register as many definitions as it
@@ -166,9 +171,34 @@ const MAX_WALK: usize = 64;
 /// Where SGPR `reg`'s value, as instruction `index` of block `block` reads it, was made on every path, seen through
 /// [`moved_from`]'s moves.
 fn walk(sources: &Sources, block: BlockId, index: usize, reg: u8) -> Result<Walk, String> {
-    let mut out = Walk { made: Vec::new(), moves: Vec::new() };
+    let mut out = Walk { made: Vec::new(), moves: Vec::new(), exchanged: false };
     let mut seen = Vec::new();
     let mut work = vec![(block, index, Holder::Sgpr(reg))];
+    let define = |out: &mut Walk, work: &mut Vec<(BlockId, usize, Holder)>, (b, i): (BlockId, usize), holder: Holder| {
+        let mut at = (b, i, holder);
+        for _ in 0..MAX_WALK {
+            let (b, i, holder) = at;
+            match moved_from(sources, (b, i), holder)? {
+                Step::Moved(from) => {
+                    push_new(&mut out.moves, Move { at: (b, i), from, to: holder });
+                    work.push((b, i, from));
+                }
+                Step::Past => work.push((b, i, holder)),
+                Step::Made(r) => push_new(&mut out.made, Made::At(b, i, r)),
+                Step::Exchanged(Term::Entry(r)) => {
+                    out.exchanged = true;
+                    push_new(&mut out.made, Made::Entry(r));
+                }
+                Step::Exchanged(Term::Def(db, di, r)) => {
+                    out.exchanged = true;
+                    at = (db, di, Holder::Sgpr(r));
+                    continue;
+                }
+            }
+            return Ok(());
+        }
+        Err("definitions past the walk's limit".to_string())
+    };
     while let Some(at) = work.pop() {
         if seen.contains(&at) {
             continue;
@@ -194,14 +224,7 @@ fn walk(sources: &Sources, block: BlockId, index: usize, reg: u8) -> Result<Walk
                 }
                 (_, Holder::Lane(..)) => return Err("a spill lane the program didn't write".into()),
             };
-            match moved_from(sources, (b, i), holder)? {
-                Step::Moved(from) => {
-                    push_new(&mut out.moves, Move { at: (b, i), from, to: holder });
-                    work.push((b, i, from));
-                }
-                Step::Past => work.push((b, i, holder)),
-                Step::Made(r) => push_new(&mut out.made, Made::At(b, i, r)),
-            }
+            define(&mut out, &mut work, (b, i), holder)?;
         }
     }
     Ok(out)
@@ -221,6 +244,53 @@ enum Step {
     Past,
     /// Made the value of the SGPR.
     Made(u8),
+    /// Wrote, by `s_xor`s that cancel out (an exchange of two registers), the value another definition made.
+    Exchanged(Term),
+}
+
+/// A value an `s_xor` reads, by where it was made: a definition (block, index and the SGPR it wrote) or a user SGPR.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Term {
+    Def(BlockId, usize, u8),
+    Entry(u8),
+}
+
+/// The values `s_xor_b32` or `s_xor_b64` at `at` combines into `reg`, through the `s_xor`s that made its sources,
+/// each that appears twice cancelled; `None` past [`MAX_WALK`] `s_xor`s, for a constant or for a source with several
+/// definitions.
+fn xor_terms(sources: &Sources, (b, i): (BlockId, usize), reg: u8, terms: &mut Vec<Term>, steps: &mut usize) -> Option<()> {
+    *steps = steps.checked_sub(1)?;
+    let inst = &sources.program.blocks[b as usize].insts[i];
+    let Fields::Sop2 { sdst, src0, src1 } = &inst.fields else { return None };
+    let half = reg.wrapping_sub(sgpr(sdst)?);
+    let wide = match inst.op.name() {
+        "s_xor_b32" if half == 0 => false,
+        "s_xor_b64" if half < 2 => true,
+        _ => return None,
+    };
+    for src in [src0, src1] {
+        let r = sgpr(src)?.wrapping_add(if wide { half } else { 0 });
+        let term = match sources.source(b, i, Reg::S(r)) {
+            Source::At(db, di) if xors(sources, (db, di)) => {
+                xor_terms(sources, (db, di), r, terms, steps)?;
+                continue;
+            }
+            Source::At(db, di) => Term::Def(db, di, r),
+            Source::Entry => Term::Entry(r),
+            Source::Many => return None,
+        };
+        match terms.iter().position(|t| *t == term) {
+            Some(k) => {
+                terms.swap_remove(k);
+            }
+            None => terms.push(term),
+        }
+    }
+    Some(())
+}
+
+fn xors(sources: &Sources, (b, i): (BlockId, usize)) -> bool {
+    matches!(sources.program.blocks[b as usize].insts[i].op.name(), "s_xor_b32" | "s_xor_b64")
 }
 
 /// What instruction `at` did to `holder`, which it writes: `s_mov_b32` and `s_mov_b64` of SGPRs and `v_readlane_b32`
@@ -238,6 +308,16 @@ fn moved_from(sources: &Sources, at: (BlockId, usize), holder: Holder) -> Result
         && let Some(from) = copied(inst, r)
     {
         return Ok(Step::Moved(Holder::Sgpr(from)));
+    }
+    if let Holder::Sgpr(r) = holder
+        && xors(sources, at)
+    {
+        let mut terms = Vec::new();
+        if xor_terms(sources, at, r, &mut terms, &mut { MAX_WALK }).is_some()
+            && let [term] = terms[..]
+        {
+            return Ok(Step::Exchanged(term));
+        }
     }
     Ok(match (holder, inst.op.name(), &inst.fields) {
         (Holder::Sgpr(r), "v_readlane_b32", Fields::Valu(v)) => match (v.src[0], lane(v.src[1])) {
@@ -1091,6 +1171,30 @@ mod tests {
             Origin::Other("s_load from an address by v_readlane_b32, high half a constant".into()),
             "a lane the program didn't spill an SGPR to"
         );
+    }
+
+    #[test]
+    fn registers_exchanged_by_s_xor_keep_their_values() {
+        let mut swapped = Asm::new();
+        swapped.sop1("s_mov_b32", Sgpr(40), Sgpr(4));
+        swapped.sopk("s_movk_i32", Sgpr(41), 0);
+        swapped.sop1("s_mov_b64", Sgpr(24), Sgpr(40));
+        swapped.sop1("s_mov_b64", Sgpr(40), Int(0));
+        swapped.sop2("s_xor_b64", Sgpr(24), Sgpr(24), Sgpr(40));
+        swapped.sop2("s_xor_b64", Sgpr(40), Sgpr(24), Sgpr(40));
+        swapped.sop2("s_xor_b64", Sgpr(24), Sgpr(24), Sgpr(40));
+        swapped.smem("s_load_dwordx8", 8, 40, 0x40, None);
+        let high = "high half a constant".to_string();
+        assert_eq!(
+            traced(swapped, 8, 8),
+            Origin::Indexed { param: 1, root: RootType::Table, load: (0, 7), offset: 0x40, soffset: None, high, address: None }
+        );
+        let mut a = Asm::new();
+        a.sop1("s_mov_b32", Sgpr(40), Sgpr(4));
+        a.sopk("s_movk_i32", Sgpr(41), 0);
+        a.sop2("s_xor_b64", Sgpr(40), Sgpr(40), Sgpr(0));
+        a.smem("s_load_dwordx8", 8, 40, 0x40, None);
+        assert_eq!(traced(a, 8, 8), Origin::Other("s_load from an address by s_xor_b64, high half by s_xor_b64".into()), "one s_xor");
     }
 
     #[test]
