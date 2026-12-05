@@ -165,6 +165,7 @@ fn mix(cx: &mut Ctx<'_, '_>, op: Op, v: &Valu) -> Result<()> {
             let h = cx.b.bin(BinOp::And, h, m);
             widen(cx, h)
         } else {
+            let x = super::vector::flushed(cx, x);
             cx.bitcast(x, cx.t.f32)
         };
         if (v.neg_hi >> i) & 1 != 0 {

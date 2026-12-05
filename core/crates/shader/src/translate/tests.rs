@@ -128,6 +128,69 @@ fn branches_through_first_lane() -> (usize, usize) {
     })
 }
 
+/// Where the float mode flushes fp32 denormals, a subnormal constant reaches an operation as a zero of its sign: the
+/// host's compiler may fold an operation of constants without the mode.
+#[test]
+fn subnormal_constants_are_flushed_where_the_mode_flushes() {
+    use Op::*;
+    use Operand::*;
+    let items = vec![
+        Item::I(sopp(SDenormMode, 0xC)),
+        vop(VMovB32, ValuEnc::Vop1, 8, &[Literal(0x0040_0000)]),
+        vop(VMovB32, ValuEnc::Vop1, 9, &[Literal(0x4000_0000)]),
+        vop(VFmacF32, ValuEnc::Vop2, 8, &[Literal(0x0080_0000), Vgpr(9)]),
+        vop(VAddF32, ValuEnc::Vop2, 10, &[Literal(0x8040_0000), Vgpr(9)]),
+        vop(VMovB32, ValuEnc::Vop1, 11, &[Literal(0x0040_0000)]),
+        vop(VCubeidF32, ValuEnc::Vop3, 12, &[Vgpr(11), Int(0), Int(0)]),
+        vop(VFmaMixF32, ValuEnc::Vop3p, 13, &[Vgpr(11), Vgpr(9), Vgpr(9)]),
+        Item::I(sopp(SEndpgm, 0)),
+    ];
+    let t = translate_dumping(&cs(assemble(items), 0), &[Vgpr(8), Vgpr(10), Vgpr(12), Vgpr(13)]).unwrap();
+    check("flushed-subnormals", &t);
+    LAST.with(|last| {
+        let mut last = last.borrow_mut();
+        let (m, main) = last.as_mut().expect("a program was translated");
+        let subnormals = [m.f32(f32::from_bits(0x0040_0000)), m.f32(f32::from_bits(0x8040_0000))];
+        let body = m.function(*main).body.as_ref().expect("main has a body");
+        let reads = |&id: &crate::dxil::module::InstId| match body.op(id) {
+            crate::dxil::Op::Call(_, args) => args.iter().any(|a| subnormals.contains(a)),
+            crate::dxil::Op::Bin(_, a, b, _) | crate::dxil::Op::Cmp(_, a, b) => subnormals.contains(a) || subnormals.contains(b),
+            _ => false,
+        };
+        assert!(!body.blocks.iter().flatten().any(reads));
+    });
+}
+
+/// The operations the ISA defines on a denormal input as it is keep a subnormal constant whatever the float mode: a
+/// class compare classifies it as one, and `v_div_fmas_f32` multiplies and adds it.
+#[test]
+fn operations_on_denormal_inputs_keep_a_subnormal_constant() {
+    use Operand::*;
+    let mut a = crate::testing::Asm::new();
+    a.inst(Op::SDenormMode, Fields::Sopp { simm16: 0xC });
+    a.sop1("s_mov_b32", Sgpr(20), Literal(0x80));
+    a.v3("v_cmp_class_f32", 0, Some(VccLo), &[Literal(0x0040_0000), Sgpr(20)], 0, 0);
+    a.v3("v_cndmask_b32", 13, None, &[Int(0), Int(1), VccLo], 0, 0);
+    a.v3("v_div_fmas_f32", 14, None, &[Literal(0x0040_0000), Vgpr(0), Vgpr(0)], 0, 0);
+    let t = translate_dumping(&cs(a.finish(), 0), &[Vgpr(13), Vgpr(14)]).unwrap();
+    check("denormal-inputs", &t);
+    LAST.with(|last| {
+        let mut last = last.borrow_mut();
+        let (m, main) = last.as_mut().expect("a program was translated");
+        let no = m.i1(false);
+        let subnormal = m.f32(f32::from_bits(0x0040_0000));
+        let body = m.function(*main).body.as_ref().expect("main has a body");
+        let ballots_false = body.blocks.iter().flatten().any(|&id| match body.op(id) {
+            crate::dxil::Op::Call(f, args) => m.function(*f).name == "dx.op.waveActiveBallot" && args.contains(&no),
+            _ => false,
+        });
+        assert!(!ballots_false, "the class compare is true in every lane");
+        let fmas =
+            body.blocks.iter().flatten().any(|&id| matches!(body.op(id), crate::dxil::Op::Call(_, args) if args.contains(&subnormal)));
+        assert!(fmas, "v_div_fmas_f32 reads the subnormal as it is");
+    });
+}
+
 /// A loop on a user SGPR, a branch on EXEC around a divergent section, conversions and lane reads.
 #[test]
 fn loops_and_divergence_translate_to_valid_dxil() {
