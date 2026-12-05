@@ -3390,7 +3390,7 @@ mod bindless {
         assert_eq!(bound.tables[..3], [b.resolve(resources + 64), b.resolve_sampler(samplers + 48), UNRESOLVED]);
         assert_ne!(bound.tables[0], UNRESOLVED);
         assert_ne!(bound.tables[1], UNRESOLVED);
-        assert_eq!(bound.uav_offset, b.uav_offset);
+        assert_eq!(bound.null_write_view, b.bindings().null_write_view);
 
         // SAFETY: as above.
         unsafe { set_signature(raw, one.as_raw()) };

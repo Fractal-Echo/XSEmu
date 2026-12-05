@@ -6,6 +6,7 @@
 //! the queue then takes the list's segments as a stream, holding its later work until the list
 //! closes, and each kickoff sends the part recorded so far.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -28,6 +29,7 @@ use super::device::Device;
 use super::draw::DrawState;
 use super::fill::Transition;
 use super::graphics::Stage;
+use super::heaps::KnownCheck;
 use super::labels::Wait;
 use super::pipeline::{
     BINDINGS_PARAM, GRAPHICS_BINDINGS_PARAM, PipelineState, Programs, USER_DATA_PARAM, graphics_root, host_root, user_data_param,
@@ -35,6 +37,7 @@ use super::pipeline::{
 use super::resource::Chunk;
 use super::rootsig::TableSpan;
 use xsemu_shader::binding::{Bindings, CODE_ADDRESS_DWORD, ConstantTable, MAX_USER_SGPRS, UNRESOLVED};
+use xsemu_shader::binding::{KNOWN_RUNS, KnownRun};
 use xsemu_shader::container::native::{HwStage, RootParam};
 use xsemu_shader::translate::{BufferPlace, Known};
 use xsemu_telemetry::Owner;
@@ -68,6 +71,8 @@ struct Recording {
     gather: Option<GatherRoom>,
     /// The host state each buffer the list's transitions named is left in, by its pointer and serial.
     buffer_states: HashMap<(u64, u64), D3D12_RESOURCE_STATES>,
+    /// The known runs the list's draws and dispatches hold, checked at each submit.
+    known: Vec<KnownCheck>,
 }
 
 /// A gather buffer, the bytes of it the segment used, and the state its last use left it in.
@@ -296,6 +301,7 @@ impl Recorder {
         for t in &r.transitions {
             t.apply();
         }
+        self.device.inner.bindless.recheck(&mut r.known);
         if r.current.is_none() {
             return Ok(Batch::Closed(r.closed.clone()));
         }
@@ -428,15 +434,32 @@ impl Recorder {
     /// What a draw (or with `compute`, a dispatch) binds for a program of root layout `layout` whose V#s are read at
     /// `places`: each V#'s word 3 where the root arguments set put its table, when the root signature (`static_tables`)
     /// says its descriptors are static while set and a shader-visible heap holds it (a loose or volatile table's V#s
-    /// are read as the program runs).
-    fn known(&self, compute: bool, static_tables: &[bool], layout: &[RootParam], places: &[BufferPlace]) -> Known {
+    /// are read as the program runs). A V# whose range one directory run covers takes the next of `runs`, the draw's
+    /// `Bindings::known_runs`, while there is one.
+    fn known(
+        &self,
+        compute: bool,
+        static_tables: &[bool],
+        layout: &[RootParam],
+        places: &[BufferPlace],
+        runs: &RefCell<Vec<(KnownRun, u64, u64)>>,
+    ) -> Known {
         if places.is_empty() {
             return Known::default();
         }
         let r = self.lock();
         let args = if compute { &r.roots.compute } else { &r.roots.graphics };
         let bindless = &self.device.inner.bindless;
-        binder::known(layout, args, static_tables, places, |at| bindless.heap_word(at))
+        let run = |base: u64, bytes: u64| {
+            let mut runs = runs.borrow_mut();
+            if runs.len() >= KNOWN_RUNS as usize {
+                return None;
+            }
+            let (srv, uav, delta) = bindless.run_covering(base, bytes)?;
+            runs.push((KnownRun { srv, uav, delta, reserved: 0 }, base, bytes));
+            Some(runs.len() as u8 - 1)
+        };
+        binder::known(layout, args, static_tables, places, |at| bindless.heap_word(at), run)
     }
 
     /// `SetPipelineState` on a list that's recording.
@@ -462,11 +485,12 @@ impl Recorder {
         };
         let Some(pipeline) = pipeline else { return Err((E_INVALIDARG, "no pipeline is set".into())) };
         let pso = &pipeline.inner;
-        let (programs, host) = pso.bind(&|layout, places| self.known(true, pso.static_tables(), layout, places))?;
+        let runs = RefCell::new(Vec::new());
+        let (programs, host) = pso.bind(&|layout, places| self.known(true, pso.static_tables(), layout, places, &runs))?;
         let Programs::Compute { program, threads } = programs else {
             return Err((E_INVALIDARG, "the pipeline set is a graphics pipeline".into()));
         };
-        let (user, bindings) = self
+        let (user, mut bindings) = self
             .bind(true, &program.layout, HwStage::Cs, &program.heap_slots, &program.constant_tables, pso.table_spans())
             .map_err(|dword| {
                 (E_NOTIMPL, format!("the program's root layout reaches user-data dword {dword}, past the compute stage's registers"))
@@ -474,15 +498,19 @@ impl Recorder {
         if let Some(k) = binder::unresolved_image_slot(&bindings, &program.heap_slots) {
             return Err((E_INVALIDARG, format!("the program reads images through root slot {k}, which names no shader-visible heap")));
         }
+        let runs = runs.into_inner();
+        for (entry, (run, ..)) in bindings.known_runs.iter_mut().zip(&runs) {
+            *entry = *run;
+        }
         let root = host_root(&self.device.inner).map_err(|hr| (hr, "the host has no binding contract root signature".to_string()))?;
         let _scope = owner_scope(Owner::GpuObjects);
-        let r = self.lock();
-        let (Some(segment), Some(allocator)) = (r.current.as_ref(), r.allocator.as_ref()) else { return Ok(()) };
+        let mut r = self.lock();
+        let Recording { current: Some(segment), allocator: Some(allocator), known, .. } = &mut *r else { return Ok(()) };
         let b0 = user_data(&user, program.code.address());
-        let [b0, b1] = allocator
-            .inner
-            .constants([&b0, &bindings.dwords()])
-            .map_err(|e| (e.code().0, "no upload memory for the root constants".to_string()))?;
+        let no_room = |e: windows::core::Error| (e.code().0, "no upload memory for the root constants".to_string());
+        let [b0] = allocator.inner.constants([&b0]).map_err(no_room)?;
+        let (b1, cpu) = allocator.inner.bindings(&bindings.dwords()).map_err(no_room)?;
+        known.extend(checks(cpu, runs));
         let bindless = &self.device.inner.bindless;
         let l = segment.list();
         // SAFETY: a recording host list; every object it is given lives until the GPU is done with it (the device's,
@@ -518,7 +546,9 @@ impl Recorder {
         };
         let Some(pipeline) = pipeline else { return Err((E_INVALIDARG, "no pipeline is set".into())) };
         let _scope = owner_scope(Owner::GpuObjects);
-        let (programs, host) = pipeline.inner.bind(&|layout, places| self.known(false, pipeline.inner.static_tables(), layout, places))?;
+        let runs = RefCell::new(Vec::new());
+        let (programs, host) =
+            pipeline.inner.bind(&|layout, places| self.known(false, pipeline.inner.static_tables(), layout, places, &runs))?;
         let Programs::Graphics(stages) = programs else {
             return Err((E_INVALIDARG, "the pipeline set is a compute pipeline".into()));
         };
@@ -559,20 +589,25 @@ impl Recorder {
         let Some(mut bindings) = shared else { return Err((E_INVALIDARG, "the pipeline has no stages".into())) };
         bindings.start_instance = start_instance;
         bindings.first_vertex = first_vertex;
+        let runs = runs.into_inner();
+        for (entry, (run, ..)) in bindings.known_runs.iter_mut().zip(&runs) {
+            *entry = *run;
+        }
         let root =
             graphics_root(&self.device.inner).map_err(|hr| (hr, "the host has no binding contract graphics root signature".to_string()))?;
         let mut r = self.lock();
-        let Recording { current: Some(segment), allocator: Some(allocator), draw: state, .. } = &mut *r else { return Ok(()) };
+        let Recording { current: Some(segment), allocator: Some(allocator), draw: state, known, .. } = &mut *r else { return Ok(()) };
         bindings.vertex_buffers = state.vertex_buffers;
         let mut at = Vec::with_capacity(b0s.len());
         for (stage, b0) in &b0s {
             let [a] = allocator.inner.constants([b0]).map_err(|e| (e.code().0, "no upload memory for the root constants".to_string()))?;
             at.push((*stage, a));
         }
-        let [b1] = allocator
+        let (b1, cpu) = allocator
             .inner
-            .constants([&bindings.dwords()])
+            .bindings(&bindings.dwords())
             .map_err(|e| (e.code().0, "no upload memory for the root constants".to_string()))?;
+        known.extend(checks(cpu, runs));
         let bindless = &self.device.inner.bindless;
         let l = segment.list();
         let expanded = pipeline.inner.expanded;
@@ -593,6 +628,16 @@ impl Recorder {
         issue(l);
         Ok(())
     }
+}
+
+/// The submit checks of the known runs `runs` a `b1` at CPU address `cpu` holds.
+fn checks(cpu: usize, runs: Vec<(KnownRun, u64, u64)>) -> impl Iterator<Item = KnownCheck> {
+    runs.into_iter().enumerate().map(move |(k, (run, base, bytes))| KnownCheck {
+        at: cpu + 4 * (Bindings::KNOWN_RUNS_DWORD as usize + 4 * k),
+        base,
+        bytes,
+        run,
+    })
 }
 
 /// The hardware stage whose user registers a graphics stage's program has.
