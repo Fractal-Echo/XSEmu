@@ -224,6 +224,12 @@ pub struct BufferPlace {
 /// where they differ reaches nothing (its range taken as empty), as a draw whose build isn't ready is dropped. A
 /// guarded place takes no known run.
 ///
+/// `image_classes` gives the number class (0 float, 1 UINT, 2 SINT: [`image_class`]) of the T# at each place of
+/// [`image_places`] the binder read one at, so an access there reads through that class's view alone, not a switch
+/// over all three. Those in `image_guarded` came from where the title may still change them before the list runs (a
+/// volatile table or the resource heap): an access there works the class out as it runs too and reaches nothing
+/// (reads 0, writes nothing) where it isn't the known one.
+///
 /// `images_apart` says the binder found every pair of [`image_pairs`] at two different descriptors, so an image read
 /// beside a store reads its own view and the write view's copy of it (software filtering for a sample) isn't written.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
@@ -231,6 +237,8 @@ pub struct Known {
     pub buffer_word3: Vec<(BufferPlace, u32)>,
     pub buffer_runs: Vec<(BufferPlace, u8)>,
     pub buffer_guarded: Vec<BufferPlace>,
+    pub image_classes: Vec<((u32, i64), u8)>,
+    pub image_guarded: Vec<(u32, i64)>,
     pub images_apart: bool,
 }
 
@@ -253,6 +261,28 @@ pub fn image_pairs(native: &NativeProgram) -> Vec<ImagePair> {
     pairs.sort_unstable();
     pairs.dedup();
     pairs
+}
+
+/// The root slot and byte offset of each image access's T# in `native` that is read from one place with no SGPR
+/// offset (atomics aside), each once: the places a bind reads [`Known::image_classes`] at.
+pub fn image_places(native: &NativeProgram) -> Vec<(u32, i64)> {
+    let code = native.code_with_exports(|_| ExportFormat::Abgr32);
+    let Ok(program) = Program::build(&code, native.stage, native.wave) else { return Vec::new() };
+    let sources = crate::ir::sources::Sources::new(&program);
+    let Ok((bounds, ..)) = images::bind(&sources, native, &mut |_| Some(0), false) else { return Vec::new() };
+    let mut places: Vec<(u32, i64)> = bounds
+        .iter()
+        .filter(|&(&(b, i), _)| images::classed(program.blocks[b].insts[i].op))
+        .filter_map(|(_, bound)| bound.place.fixed())
+        .collect();
+    places.sort_unstable();
+    places.dedup();
+    places
+}
+
+/// The number class of GFX10 image format `format` as an image access reads it: 0 float, 1 UINT, 2 SINT.
+pub fn image_class(format: u32) -> u8 {
+    images::class_of_format(format)
 }
 
 /// Where the V# of each buffer access (MUBUF, MTBUF) in `native` is read from, where it is read from one place: the
@@ -455,7 +485,16 @@ fn translate_with(
             cx.lowered = crate::testing::accesses::tallying().then(Vec::new);
         }
         cx.modes = float.at;
-        cx.images = images;
+        cx.images = images
+            .into_iter()
+            .map(|(at, mut bound)| {
+                bound.class = bound.place.fixed().filter(|_| images::classed(program.blocks[at.0].insts[at.1].op)).and_then(|place| {
+                    let &(_, class) = known.image_classes.iter().find(|(p, _)| *p == place)?;
+                    Some((class, known.image_guarded.contains(&place)))
+                });
+                (at, bound)
+            })
+            .collect();
         cx.follows = follows;
         cx.reads_code_address = code_address;
         cx.driver_sgprs = native
