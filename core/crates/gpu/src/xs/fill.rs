@@ -301,7 +301,9 @@ impl Fills {
         let fresh = std::mem::take(&mut *self.pending.lock().unwrap_or_else(|e| e.into_inner()));
         // Every page written under any watched texture, taken once for all of them: textures can
         // share pages. A fresh texture's fill reads every page, so writes until now are in it.
+        let t0 = std::time::Instant::now();
         let pages = self.take_written();
+        fdiag::add(0, t0);
         let under = |p: &Pending| pages.range(p.address.saturating_sub(PAGE - 1)..p.address + p.bytes);
         let mut due: Vec<(ComPtr<Resource>, Want)> =
             fresh.iter().filter_map(|p| Resource::live(p.raw, p.serial)).map(|r| (r, Want::All)).collect();
@@ -400,6 +402,7 @@ impl Host {
         textures: &[(ComPtr<Resource>, Want)],
         watched: &Mutex<Cover<Pending>>,
     ) -> windows::core::Result<()> {
+        let t_plan = std::time::Instant::now();
         let mut plans = Vec::new();
         let mut total = 0u64;
         for (r, want) in textures {
@@ -424,6 +427,10 @@ impl Host {
             }
             return Ok(());
         }
+        fdiag::add(1, t_plan);
+        let t_buf = std::time::Instant::now();
+        fdiag::DIAG[6].fetch_add(total, std::sync::atomic::Ordering::Relaxed);
+        fdiag::DIAG[7].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let upload = d3d::buffer(device, D3D12_HEAP_TYPE_UPLOAD, total, D3D12_RESOURCE_STATE_GENERIC_READ)?;
         let ram = charge(Owner::GpuStaging, Domain::Ram, total);
         let mut at: *mut c_void = std::ptr::null_mut();
@@ -431,17 +438,24 @@ impl Host {
         unsafe { upload.Map(0, None, Some(&mut at))? };
         // SAFETY: the mapping is `total` bytes and nothing else uses it until the copy is recorded.
         let out = unsafe { std::slice::from_raw_parts_mut(at.cast::<u8>(), total as usize) };
+        fdiag::add(2, t_buf);
         #[cfg(test)]
         between_plan_and_untile(plans.iter().map(|(r, ..)| r.inner.address));
         let untiling = std::time::Instant::now();
         for (r, _, surface, footprints) in &plans {
+            let t_copy = std::time::Instant::now();
             let copy = readable_copy(r.inner.address, surface.size());
+            fdiag::add(3, t_copy);
+            fdiag::DIAG[8].fetch_add(surface.size(), std::sync::atomic::Ordering::Relaxed);
+            let t_detile = std::time::Instant::now();
             for (_, _, rows) in footprints {
                 if !untile::untile(surface, &copy, rows, out) {
                     failures::failed(E_INVALIDARG, SITE, || format!("texture at {:#x}, {rows:?}", r.inner.address));
                 }
             }
+            fdiag::add(4, t_detile);
         }
+        let t_rec = std::time::Instant::now();
         super::activity::add(super::activity::Count::FillUntileUs, untiling.elapsed().as_micros() as u64);
         // SAFETY: as above.
         unsafe { upload.Unmap(0, None) };
@@ -478,6 +492,8 @@ impl Host {
             self.tiles.signalled(self.value);
             (allocator, list)
         };
+        fdiag::add(5, t_rec);
+        fdiag::print();
         let textures = plans.iter().map(|(r, ..)| r.inner.host.clone()).collect();
         self.flights.push(Flight {
             value: self.value,
@@ -838,5 +854,35 @@ mod tests {
         assert!(page(1).iter().all(|&b| b == 0), "a no-access page as zeros");
         assert!(page(2).iter().all(|&b| b == 3));
         assert!(page(3).iter().all(|&b| b == 0), "and a page only reserved");
+    }
+}
+
+mod fdiag {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    pub static DIAG: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+    static AT: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+    pub fn add(i: usize, since: std::time::Instant) {
+        DIAG[i].fetch_add(since.elapsed().as_micros() as u64, Relaxed);
+    }
+    pub fn print() {
+        let mut at = AT.lock().unwrap_or_else(|e| e.into_inner());
+        let now = std::time::Instant::now();
+        if at.is_some_and(|t| now.duration_since(t).as_secs() < 10) {
+            return;
+        }
+        *at = Some(now);
+        let v: Vec<u64> = DIAG.iter().map(|a| a.swap(0, Relaxed)).collect();
+        eprintln!(
+            "xsemu-core: fill diag: ms take {}, plan {}, upload buffer {}, copy {}, detile {}, record {}; {} fills, {} MB uploaded, {} MB copied",
+            v[0] / 1000,
+            v[1] / 1000,
+            v[2] / 1000,
+            v[3] / 1000,
+            v[4] / 1000,
+            v[5] / 1000,
+            v[7],
+            v[6] >> 20,
+            v[8] >> 20
+        );
     }
 }
