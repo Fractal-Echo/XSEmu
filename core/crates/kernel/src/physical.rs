@@ -214,7 +214,12 @@ impl Drop for Locked {
 }
 
 fn physical() -> Locked {
+    let started = std::time::Instant::now();
     let held = Locked(PHYSICAL.lock().unwrap_or_else(|e| e.into_inner()));
+    let waited = started.elapsed().as_millis();
+    if waited >= 50 {
+        eprintln!("xsemu-core: physical diag: thread {:?} waited {waited} ms", std::thread::current().name().unwrap_or("?"));
+    }
     HOLDING.set(true);
     held
 }
