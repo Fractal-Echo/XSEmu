@@ -51,6 +51,11 @@ pub fn run(opts: RunOptions, reserved: Result<Option<Reserved>, String>) -> Exit
     };
     let _crash = xsemu_shell::crash::install(pipe.as_ref());
     xsemu_shell::crash::set_notes(crash_notes);
+    if let Some(every) = std::env::var("XSEMU_STALL_WATCH").ok().and_then(|s| s.parse::<u64>().ok()).filter(|&s| s > 0)
+        && let Err(e) = xsemu_shell::crash::watch_stalls(std::time::Duration::from_secs(every))
+    {
+        eprintln!("xsemu-core: can't start the stall watch: {e}");
+    }
     let send = |line: String| {
         if let Some(p) = &pipe {
             p.send(&line);

@@ -705,14 +705,13 @@ impl Bindless {
         let found = RefCell::new(None);
         let twins = translate::slot(&words, |a, buffer| {
             super::activity::add(super::activity::Count::Lookups, 1);
-            let (target, host, writable) =
-                super::activity::timed(super::activity::Count::LookupNs, || super::resource::target_at(a, buffer))?;
-            *found.borrow_mut() = Some((host, writable));
+            let (target, host, write) = super::activity::timed(super::activity::Count::LookupNs, || super::resource::target_at(a, buffer))?;
+            *found.borrow_mut() = Some((host, write));
             Some(target)
         });
-        let (resource, writable) = found.into_inner()?;
-        let typed = mirror::typed_format(twins.write).is_none_or(|f| self.typed_uav(f));
-        let desc = mirror::uav(twins.write).filter(|_| writable && typed)?;
+        let (_, resource) = found.into_inner()?;
+        let resource = resource.filter(|_| mirror::typed_format(twins.write).is_none_or(|f| self.typed_uav(f)))?;
+        let desc = mirror::uav(twins.write)?;
         let mirrored = self.lock().pairs.get(&index).copied();
         let (pair, writes) = match mirrored {
             Some(pair) => (pair, before),
@@ -764,7 +763,7 @@ impl Bindless {
     /// [`Bindless::mirror`] into resource remap entry `index`. A `tracked` slot is in a mirrored heap: it is noted
     /// against the memory its descriptor names, to be mirrored again when that changes, and retried once the pool has
     /// room; a loose table's isn't, since it lives only as long as the lists that bound it.
-    fn mirror_slot(&self, index: u32, address: u64, words: &[u32; 8], tracked: bool) -> Option<ID3D12Resource> {
+    fn mirror_slot(&self, index: u32, address: u64, words: &[u32; 8], tracked: bool) -> Option<(ID3D12Resource, Option<ID3D12Resource>)> {
         let _scope = owner_scope(Owner::GpuObjects);
         let found = RefCell::new(None);
         let looked = std::cell::Cell::new(false);
@@ -775,9 +774,8 @@ impl Bindless {
                 self.lock().dependents.named(address, Some(a));
             }
             super::activity::add(super::activity::Count::Lookups, 1);
-            let (target, host, writable) =
-                super::activity::timed(super::activity::Count::LookupNs, || super::resource::target_at(a, buffer))?;
-            *found.borrow_mut() = Some((host, writable));
+            let (target, host, write) = super::activity::timed(super::activity::Count::LookupNs, || super::resource::target_at(a, buffer))?;
+            *found.borrow_mut() = Some((host, write));
             Some(target)
         });
         if tracked && !looked.get() {
@@ -799,9 +797,10 @@ impl Bindless {
             }
         }
         let host = found.as_ref().map(|(h, _)| h);
-        let writable = found.as_ref().is_some_and(|&(_, w)| w) && mirror::typed_format(twins.write).is_none_or(|f| self.typed_uav(f));
+        let write_host =
+            found.as_ref().and_then(|(_, w)| w.as_ref()).filter(|_| mirror::typed_format(twins.write).is_none_or(|f| self.typed_uav(f)));
         let read = host.and(mirror::srv(twins.read));
-        let write = host.and(mirror::uav(twins.write).filter(|_| writable));
+        let write = write_host.and(mirror::uav(twins.write));
         let mut s = self.lock();
         if read.is_none() && write.is_none() {
             s.starved.remove(&address);
@@ -844,7 +843,7 @@ impl Bindless {
             _ => unsafe { self.device.CreateShaderResourceView(None, Some(&mirror::null_srv()), self.cpu_handle(pair)) },
         }
         let twin = self.cpu_handle(pair + self.uav_offset);
-        match (write, host) {
+        match (write, write_host) {
             // SAFETY: as above, on a resource that allows unordered access.
             (Some(desc), Some(h)) => unsafe { self.device.CreateUnorderedAccessView(h, None, Some(&desc), twin) },
             // SAFETY: a null view; the handle is in our heap.
@@ -857,13 +856,13 @@ impl Bindless {
             let kind = super::activity::slot_kind(read.is_some(), write.is_some(), buffer);
             super::activity::slot_changed(s.kinds.insert(index, kind), Some(kind));
         }
-        let view = (*words, host.map_or(0, |h| windows::core::Interface::as_raw(h) as usize));
+        let view = (*words, write_host.map_or(0, |h| windows::core::Interface::as_raw(h) as usize));
         if s.twin_views.insert(index, view) != Some(view) {
             *s.twin_writes.entry(index).or_default() += 1;
         }
         // SAFETY: inside the resource remap; written under the state lock, after the views it names are made.
         unsafe { self.resource_remap.write(index as usize, pair) };
-        found.map(|(h, _)| h)
+        found
     }
 
     /// Gives the descriptor table at `start` that no mirrored heap holds (a title writes console descriptors in its
@@ -901,7 +900,10 @@ impl Bindless {
                 self.mirror_sampler_slot(base + i as u32, &w);
             } else {
                 let w: [u32; 8] = words[8 * i..8 * i + 8].try_into().unwrap_or_default();
-                held.extend(self.mirror_slot(base + i as u32, start + i as u64 * stride, &w, false));
+                if let Some((host, write)) = self.mirror_slot(base + i as u32, start + i as u64 * stride, &w, false) {
+                    held.push(host);
+                    held.extend(write);
+                }
             }
         }
         Some(LooseTable { base, count, sampler, words, asked, resources, _held: held })

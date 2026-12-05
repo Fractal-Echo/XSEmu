@@ -1,11 +1,14 @@
 //! The crash handler. When a thread of the Core or the title faults with nothing to catch it, or
 //! a Core thread panics, the launcher gets one last line, `{"ev":"exit","reason":"crash",...}`,
 //! whose message names the exception, the module and offset it happened at, and the thread. Then
-//! the process ends as it would have: Windows' default handling for a fault (the exit code is the
-//! exception code), an abort for a panic.
+//! the process ends at once with `TerminateProcess`, its exit code the exception's code
+//! ([`ABORT_CODE`] for a panic).
 //!
-//! A stack overflow usually leaves no room to run the handler; the launcher still sees the exit
-//! code (`0xC00000FD`) without an exit line, as docs/launcher-protocol.md describes.
+//! No crash ever opens a window ([`no_crash_ui`]): Windows' fault and critical-error boxes and
+//! Windows Error Reporting's UI are off for the process, and the C runtime's `abort` neither shows
+//! its message nor asks for a fault report. A stack overflow usually leaves no room to run the
+//! handler; the process still ends with no window, and the launcher sees the exit code
+//! (`0xC00000FD`) without an exit line, as docs/launcher-protocol.md describes.
 
 use std::fmt;
 
@@ -123,38 +126,117 @@ pub fn file_name(path: &str) -> &str {
     path.rsplit(['\\', '/']).next().unwrap_or(path)
 }
 
+/// How long each thread has stayed at the same stack, from samples of every thread: the stall
+/// watch ([`watch_stalls`], off unless `XSEMU_STALL_WATCH` names its period in seconds). A
+/// thread waiting at one place for minutes stands out from the threads that keep moving, and a
+/// crash names each thread's time there beside its stack.
+#[derive(Default)]
+pub struct Stalls {
+    threads: std::collections::HashMap<u64, Still>,
+}
+
+struct Still {
+    frames: Vec<u64>,
+    since: std::time::Instant,
+    seen: std::time::Instant,
+}
+
+impl Stalls {
+    /// The time a stall is first logged; it is logged again each time it doubles.
+    pub const FIRST: std::time::Duration = std::time::Duration::from_secs(60);
+
+    /// Records thread `tid` at `frames` at `now`: how long it has been there, and whether that
+    /// time just passed a mark worth logging (one minute, then each doubling).
+    pub fn observe(&mut self, now: std::time::Instant, tid: u64, frames: &[u64]) -> (std::time::Duration, bool) {
+        let still = self.threads.entry(tid).or_insert_with(|| Still { frames: frames.to_vec(), since: now, seen: now });
+        let before = still.seen.saturating_duration_since(still.since);
+        if still.frames != frames {
+            still.frames = frames.to_vec();
+            still.since = now;
+        }
+        still.seen = now;
+        let after = now.saturating_duration_since(still.since);
+        let passed = std::iter::successors(Some(Self::FIRST), |m| m.checked_mul(2)).take_while(|&m| m <= after).any(|m| before < m);
+        (after, passed)
+    }
+
+    /// Forgets the threads the sample taken at `now` didn't see: they have ended.
+    pub fn forget_unseen(&mut self, now: std::time::Instant) {
+        self.threads.retain(|_, s| s.seen == now);
+    }
+
+    /// How long thread `tid` had stayed at `frames` when last sampled, if it was sampled there.
+    pub fn still_at(&self, tid: u64, frames: &[u64]) -> Option<std::time::Duration> {
+        self.threads.get(&tid).filter(|s| s.frames == frames).map(|s| s.seen.saturating_duration_since(s.since))
+    }
+}
+
 #[cfg(windows)]
-pub use self::win::{Installed, install, set_notes};
+pub use self::win::{Installed, install, no_crash_ui, set_notes, watch_stalls};
 
 #[cfg(windows)]
 mod win {
-    use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
+    use std::time::{Duration, Instant};
 
     use windows::Win32::Foundation::{CloseHandle, ERROR_IO_PENDING, HANDLE, HLOCAL, HMODULE, LocalFree, WAIT_OBJECT_0};
     use windows::Win32::Storage::FileSystem::WriteFile;
     use windows::Win32::System::Diagnostics::Debug::{
         CONTEXT, CONTEXT_FULL_AMD64, EXCEPTION_POINTERS, GetThreadContext, RtlLookupFunctionEntry, RtlVirtualUnwind,
-        SetUnhandledExceptionFilter, UNW_FLAG_NHANDLER,
+        SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX, SEM_NOOPENFILEERRORBOX, SetErrorMode, SetUnhandledExceptionFilter,
+        UNW_FLAG_NHANDLER,
     };
+    use windows::Win32::System::ErrorReporting::{WER_FAULT_REPORTING, WER_FAULT_REPORTING_NO_UI, WerSetFlags};
     use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
     use windows::Win32::System::LibraryLoader::{
         GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleFileNameW, GetModuleHandleExW,
     };
     use windows::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_READWRITE, VirtualQuery};
     use windows::Win32::System::Threading::{
-        CreateEventW, GetCurrentThreadId, GetCurrentThreadStackLimits, GetThreadDescription, ResumeThread, SuspendThread,
-        WaitForSingleObject,
+        CreateEventW, ExitProcess, GetCurrentProcess, GetCurrentThreadId, GetCurrentThreadStackLimits, GetThreadDescription, ResumeThread,
+        SuspendThread, TerminateProcess, WaitForSingleObject,
     };
     use windows::core::PCWSTR;
     use xsemu_telemetry::thread::Role;
 
-    use super::{ABORT_CODE, Fault, access, file_name, frame_text, panic_message};
+    use super::{ABORT_CODE, Fault, Stalls, access, file_name, frame_text, panic_message};
     use crate::pipe::Pipe;
     use crate::protocol::{self, ExitReason};
 
     const CONTINUE_SEARCH: i32 = 0;
 
+    /// Keeps every crash of the process windowless: no fault, critical-error or missing-file box, no Windows Error
+    /// Reporting UI, and a C runtime `abort` that ends the process without its message box or a fault report.
+    /// Called first thing in `main`, and again by [`install`].
+    pub fn no_crash_ui() {
+        unsafe extern "C" {
+            fn _set_abort_behavior(flags: u32, mask: u32) -> u32;
+        }
+        const WRITE_ABORT_MSG: u32 = 0x1;
+        const CALL_REPORTFAULT: u32 = 0x2;
+        // SAFETY: process-wide flags, set before anything can crash.
+        unsafe {
+            SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
+            let _ = WerSetFlags(WER_FAULT_REPORTING(WER_FAULT_REPORTING_NO_UI));
+            _set_abort_behavior(0, WRITE_ABORT_MSG | CALL_REPORTFAULT);
+        }
+    }
+
+    /// Ends the process now with `code`, once the crash is reported: no unwinding, no exit handlers, no window.
+    fn end(code: u32) -> ! {
+        use std::io::Write;
+        let _ = std::io::stderr().flush();
+        // SAFETY: ends this process.
+        let _ = unsafe { TerminateProcess(GetCurrentProcess(), code) };
+        // SAFETY: as above, should terminating fail.
+        unsafe { ExitProcess(code) }
+    }
+
     pub(super) static PIPE: AtomicPtr<core::ffi::c_void> = AtomicPtr::new(std::ptr::null_mut());
+    static STALLS: Mutex<Option<Stalls>> = Mutex::new(None);
+    /// The stall watch's thread id, which a crash leaves out of its sample: the two never suspend each other.
+    static WATCHER: AtomicU64 = AtomicU64::new(0);
     static REPORTED: AtomicBool = AtomicBool::new(false);
     static NOTES: AtomicPtr<()> = AtomicPtr::new(std::ptr::null_mut());
     static NOTED: AtomicBool = AtomicBool::new(false);
@@ -176,6 +258,7 @@ mod win {
 
     /// Installs the unhandled-exception filter and the panic hook for the whole process.
     pub fn install(pipe: Option<&Pipe>) -> Installed {
+        no_crash_ui();
         if let Some(p) = pipe {
             PIPE.store(p.raw().0, Ordering::SeqCst);
         }
@@ -193,20 +276,70 @@ mod win {
             let thread = thread_name();
             let location = info.location().map(|l| (l.file(), l.line()));
             report(ABORT_CODE, &panic_message(payload, location, thread.as_deref()));
-            std::process::abort();
+            end(ABORT_CODE);
         }));
         Installed(())
+    }
+
+    /// Starts the stall watch: every `every`, each other thread's stack is sampled as a crash
+    /// samples it; a thread still at the same stack after a minute is logged, and again each time
+    /// that time doubles, and a crash logs each thread's time at its stack beside it.
+    pub fn watch_stalls(every: Duration) -> std::io::Result<()> {
+        *STALLS.lock().unwrap_or_else(|e| e.into_inner()) = Some(Stalls::default());
+        xsemu_telemetry::thread::spawn("crash.stall-watch", Role::Telemetry, move || {
+            let _scope = xsemu_telemetry::alloc::owner_scope(xsemu_telemetry::owner::Owner::Telemetry);
+            // SAFETY: no preconditions.
+            WATCHER.store(u64::from(unsafe { GetCurrentThreadId() }), Ordering::SeqCst);
+            loop {
+                std::thread::sleep(every);
+                let mut sampled = Vec::new();
+                if each_other_thread(16, |thread| sampled.push(thread)).is_none() {
+                    continue;
+                }
+                let now = Instant::now();
+                let mut guard = STALLS.lock().unwrap_or_else(|e| e.into_inner());
+                let Some(stalls) = guard.as_mut() else { return };
+                for thread in &sampled {
+                    let (still, passed) = stalls.observe(now, thread.id, &thread.frames);
+                    if passed {
+                        eprintln!(
+                            "xsemu-core: stall: thread {} {} \"{}\" at the same stack for {}s: {}",
+                            thread.id,
+                            thread.role.label(),
+                            thread.name.as_deref().unwrap_or(""),
+                            still.as_secs(),
+                            frames_text(&thread.frames)
+                        );
+                    }
+                }
+                stalls.forget_unseen(now);
+            }
+        })
+        .map(drop)
+    }
+
+    fn frames_text(frames: &[u64]) -> String {
+        let texts: Vec<String> = frames.iter().map(|&f| frame_text(f, module_at(f).as_ref().map(|(m, o)| (m.as_str(), *o)))).collect();
+        texts.join(" ")
     }
 
     fn thread_name() -> Option<String> {
         xsemu_telemetry::thread::current_name().or_else(|| std::thread::current().name().map(str::to_owned))
     }
 
-    pub(super) unsafe extern "system" fn on_exception(info: *const EXCEPTION_POINTERS) -> i32 {
+    /// The unhandled-exception filter: reports the fault, then ends the process with its code.
+    unsafe extern "system" fn on_exception(info: *const EXCEPTION_POINTERS) -> i32 {
+        // SAFETY: the system's pointers, valid for the call.
+        match unsafe { report_fault(info) } {
+            Some(code) => end(code),
+            None => CONTINUE_SEARCH,
+        }
+    }
+
+    /// Reports the fault `info` describes, its stack and every other thread's: its code, or `None` with no record.
+    pub(super) unsafe fn report_fault(info: *const EXCEPTION_POINTERS) -> Option<u32> {
         // SAFETY: the system passes a valid record for the duration of the call.
-        let Some(record) = (unsafe { info.as_ref().and_then(|i| i.ExceptionRecord.as_ref()) }) else {
-            return CONTINUE_SEARCH;
-        };
+        let record = unsafe { info.as_ref().and_then(|i| i.ExceptionRecord.as_ref()) }?;
         let code = record.ExceptionCode.0 as u32;
         let count = (record.NumberParameters as usize).min(record.ExceptionInformation.len());
         let address = record.ExceptionAddress as u64;
@@ -223,14 +356,17 @@ mod win {
             let frames: Vec<String> = stack(*context, 24).iter().map(|f| format!("0x{f:x}")).collect();
             eprintln!("xsemu-core: crash stack: {}", frames.join(" "));
         }
+        let stalls = STALLS.try_lock().ok();
         let count = each_other_thread(16, |thread| {
-            let frames: Vec<String> =
-                thread.frames.iter().map(|&f| frame_text(f, module_at(f).as_ref().map(|(m, o)| (m.as_str(), *o)))).collect();
             let name = thread.name.as_deref().unwrap_or("");
-            eprintln!("xsemu-core: thread {} {} \"{name}\": {}", thread.id, thread.role.label(), frames.join(" "));
+            let still = match stalls.as_ref().and_then(|s| s.as_ref()).and_then(|s| s.still_at(thread.id, &thread.frames)) {
+                Some(d) => format!(" (same stack {}s)", d.as_secs()),
+                None => String::new(),
+            };
+            eprintln!("xsemu-core: thread {} {} \"{name}\"{still}: {}", thread.id, thread.role.label(), frames_text(&thread.frames));
         });
-        eprintln!("xsemu-core: crash: {count} other threads");
-        CONTINUE_SEARCH
+        eprintln!("xsemu-core: crash: {} other threads", count.unwrap_or(0));
+        Some(code)
     }
 
     /// A thread context where the host's functions store it: they save and restore the vector
@@ -346,11 +482,15 @@ mod win {
     /// room turns out too small, the thread runs again, more is allocated and it is tried
     /// again); the stack is walked from the copy once the thread runs again, so neither a thread
     /// holding the heap's lock nor one holding the unwinder's can stop this, and the walk can't
-    /// read past what the thread's own walk could. Returns how many threads there were.
-    pub(super) fn each_other_thread(depth: usize, mut f: impl FnMut(Thread)) -> usize {
+    /// read past what the thread's own walk could. The stall watch's thread is left out of
+    /// every sample but its own, so it and a crash never suspend each other. Returns how many
+    /// threads there were, or `None` when the registrations were busy and nothing was sampled.
+    pub(super) fn each_other_thread(depth: usize, mut f: impl FnMut(Thread)) -> Option<usize> {
         // SAFETY: no preconditions.
         let me = u64::from(unsafe { GetCurrentThreadId() });
-        let held: Vec<_> = xsemu_telemetry::thread::try_held().unwrap_or_default().into_iter().filter(|h| h.named.tid != me).collect();
+        let watcher = WATCHER.load(Ordering::SeqCst);
+        let held: Vec<_> =
+            xsemu_telemetry::thread::try_held()?.into_iter().filter(|h| h.named.tid != me && h.named.tid != watcher).collect();
         let count = held.len();
         /// Zeroed room past the copy, for an unwind that reads just above the stack's top.
         const SLACK: usize = 512;
@@ -400,7 +540,7 @@ mod win {
             }
             f(Thread { id: h.named.tid, role: h.named.role, name, frames });
         }
-        count
+        Some(count)
     }
 
     fn description(handle: HANDLE) -> Option<String> {
@@ -528,6 +668,34 @@ mod tests {
     }
 
     #[test]
+    fn a_thread_at_one_stack_is_logged_at_a_minute_and_each_doubling() {
+        let start = std::time::Instant::now();
+        let at = |s: u64| start + std::time::Duration::from_secs(s);
+        let mut stalls = Stalls::default();
+        let waiting = [0x1000, 0x2000];
+        let logged: Vec<u64> = (0..=300).step_by(5).filter(|&s| stalls.observe(at(s), 7, &waiting).1).collect();
+        assert_eq!(logged, [60, 120, 240]);
+        assert_eq!(stalls.still_at(7, &waiting), Some(std::time::Duration::from_secs(300)));
+        assert_eq!(stalls.still_at(7, &[0x1000]), None, "a crash at another stack isn't given the old time");
+        let (still, logged) = stalls.observe(at(305), 7, &[0x1000, 0x3000]);
+        assert_eq!((still.as_secs(), logged), (0, false), "a thread that moves starts again");
+        stalls.observe(at(310), 8, &waiting);
+        stalls.forget_unseen(at(310));
+        assert_eq!(stalls.still_at(7, &[0x1000, 0x3000]), None, "a thread no sample sees any more is forgotten");
+        assert_eq!(stalls.still_at(8, &waiting), Some(std::time::Duration::ZERO));
+    }
+
+    #[test]
+    fn a_sample_that_skips_a_mark_logs_once() {
+        let start = std::time::Instant::now();
+        let mut stalls = Stalls::default();
+        stalls.observe(start, 1, &[1]);
+        let (_, logged) = stalls.observe(start + std::time::Duration::from_secs(500), 1, &[1]);
+        assert!(logged);
+        assert!(!stalls.observe(start + std::time::Duration::from_secs(501), 1, &[1]).1);
+    }
+
+    #[test]
     fn frames_in_host_modules_are_named_by_module_and_offset() {
         assert_eq!(frame_text(0x7ffa_0000_1234, Some(("ntdll.dll", 0x1234))), "ntdll.dll+0x1234");
         assert_eq!(frame_text(0x1_4221_5c35, None), "0x142215c35");
@@ -561,6 +729,81 @@ mod tests {
         assert_eq!(file_name(r"C:\Users\someone\Games\Title.exe"), "Title.exe");
         assert_eq!(file_name("xsemu-core.exe"), "xsemu-core.exe");
         assert_eq!(panic_message("boom", Some(("src/app.rs", 7)), Some("present")), "panic: boom at src/app.rs:7 on thread present");
+    }
+
+    /// What `crash_child` crashes with, in the child the test below starts.
+    #[cfg(windows)]
+    const CRASH_CHILD: &str = "XSEMU_CRASH_CHILD";
+
+    /// The process ids of every `WerFault.exe` running.
+    #[cfg(windows)]
+    fn wer_faults() -> Vec<String> {
+        let out = std::process::Command::new("tasklist").args(["/FI", "IMAGENAME eq WerFault.exe", "/FO", "CSV", "/NH"]).output().unwrap();
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter(|l| l.to_ascii_lowercase().starts_with("\"werfault.exe\""))
+            .filter_map(|l| l.split(',').nth(1).map(str::to_owned))
+            .collect()
+    }
+
+    /// A fault, a panic and a C runtime abort each end the process within seconds, with the fault's code,
+    /// [`ABORT_CODE`] and the runtime's 3, and none starts Windows Error Reporting or opens a window.
+    #[cfg(windows)]
+    #[test]
+    fn a_crash_ends_the_process_at_once_with_no_window() {
+        let exe = std::env::current_exe().unwrap();
+        for (how, code) in [("fault", 0xC000_0005u32), ("panic", ABORT_CODE), ("abort", 3)] {
+            let before = wer_faults();
+            let mut child = std::process::Command::new(&exe)
+                .args(["--exact", "crash::tests::crash_child", "--ignored", "--test-threads=1"])
+                .env(CRASH_CHILD, how)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            let start = std::time::Instant::now();
+            let status = loop {
+                if let Some(status) = child.try_wait().unwrap() {
+                    break status;
+                }
+                if start.elapsed() > std::time::Duration::from_secs(10) {
+                    let _ = child.kill();
+                    panic!("a {how} left the process running past 10 s");
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            };
+            assert_eq!(status.code().map(|c| c as u32), Some(code), "{how}");
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            let new: Vec<String> = wer_faults().into_iter().filter(|p| !before.contains(p)).collect();
+            assert!(new.is_empty(), "a {how} started WerFault.exe {new:?}");
+        }
+    }
+
+    /// The child of the test above: crashes as `XSEMU_CRASH_CHILD` says, with the handler installed.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "run by a_crash_ends_the_process_at_once_with_no_window in a child process"]
+    fn crash_child() {
+        let Ok(how) = std::env::var(CRASH_CHILD) else { return };
+        let _installed = install(None);
+        match how.as_str() {
+            // SAFETY: none: the write faults on purpose, at an address no page is ever mapped at.
+            "fault" => unsafe { std::ptr::without_provenance_mut::<u32>(0x10).write_volatile(1) },
+            "panic" => drop(
+                xsemu_telemetry::thread::spawn("crash-test-panic", xsemu_telemetry::thread::Role::Io, || panic!("a test panic"))
+                    .unwrap()
+                    .join(),
+            ),
+            "abort" => {
+                unsafe extern "C" {
+                    fn abort() -> !;
+                }
+                // SAFETY: the C runtime's abort, on purpose.
+                unsafe { abort() }
+            }
+            _ => {}
+        }
+        std::thread::sleep(std::time::Duration::from_secs(30));
     }
 
     #[cfg(windows)]
@@ -597,7 +840,7 @@ mod tests {
             record.ExceptionInformation[1] = 0x10;
             let pointers = EXCEPTION_POINTERS { ExceptionRecord: &mut record, ContextRecord: std::ptr::null_mut() };
             win::PIPE.store(client.0, std::sync::atomic::Ordering::SeqCst);
-            assert_eq!(win::on_exception(&pointers), 0, "the filter lets Windows end the process");
+            assert_eq!(win::report_fault(&pointers), Some(0xC000_0005), "the filter ends the process with this code");
             win::PIPE.store(std::ptr::null_mut(), std::sync::atomic::Ordering::SeqCst);
             let mut buf = [0u8; 256];
             let mut read = 0u32;

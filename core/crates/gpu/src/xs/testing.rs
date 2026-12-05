@@ -524,7 +524,7 @@ mod resources {
         assert_eq!(host.Format, DXGI_FORMAT_R32_TYPELESS);
         assert!(!host.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS));
         let (viewed, _, writable) = crate::xs::resource::target_at(gpu_address(&depth), false).unwrap();
-        assert_eq!((viewed.host_format, viewed.viewed.format, writable), (39, 40, false));
+        assert_eq!((viewed.host_format, viewed.viewed.format, writable.is_some()), (39, 40, false));
 
         let heap_desc = D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_DSV, NumDescriptors: 1, ..Default::default() };
         let create: unsafe extern "system" fn(*mut c_void, *const D3D12_DESCRIPTOR_HEAP_DESC, *const Guid, *mut *mut c_void) -> Hresult =
@@ -598,13 +598,15 @@ mod resources {
         assert_eq!(pso.bind(&|_, _| Known::default()).err().map(|e| e.0), Some(E_FAIL), "the host's answer once compiled");
     }
 
-    /// A depth target the title also asks to write through UAVs, which the host can't make, is made as a depth target
-    /// without its UAV, named under `gpu.log_failures`; its barriers to and from `UNORDERED_ACCESS` drop that state.
+    /// A depth target the title also writes through UAVs stays a depth target on the host, and shaders' writes go to a
+    /// shadow made by the first view over it: its move into unordered access copies the depth to the shadow, a UAV clear
+    /// writes the shadow, and the move out copies it back, in order with a transition after it in the same call, so the depth then reads what the clear wrote. A depth format
+    /// no shadow can take (depth and stencil in one texture) is made without its UAV, named under `gpu.log_failures`.
     #[test]
-    fn a_depth_target_shaders_also_write_is_made_without_its_uav() {
+    fn a_depth_target_shaders_also_write_takes_their_writes_through_a_shadow() {
         use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
         const SITE: &str = "ID3D12Device::CreateCommittedResource/CreatePlacedResource (a depth target shaders also write: made without its UAV, whose reads and writes are lost)";
-        let Some(d) = title_device() else { return };
+        let Some(d) = crate::xs::entry::tests::private_device() else { return };
         let before = crate::xs::failures::count(SITE, crate::xs::com::E_NOTIMPL);
         let desc = D3D12_RESOURCE_DESC {
             Format: DXGI_FORMAT(53),
@@ -617,16 +619,78 @@ mod resources {
         let host = unsafe { super::host_resource(&depth).GetDesc() };
         assert!(host.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL));
         assert!(!host.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS));
-        assert!(crate::xs::failures::count(SITE, crate::xs::com::E_NOTIMPL) > before);
+        assert_eq!(crate::xs::failures::count(SITE, crate::xs::com::E_NOTIMPL), before, "a shadow takes its writes");
+        // SAFETY: the title's resource is ours.
+        let res = &unsafe { crate::xs::com::downcast::<crate::xs::resource::Resource>(depth.as_raw()) }.unwrap().inner;
+        assert!(res.depth_shadowed() && res.shadow().is_none(), "no shadow before a view or a move names it");
+
+        let heap_desc = D3D12_DESCRIPTOR_HEAP_DESC {
+            Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            NumDescriptors: 1,
+            Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+            NodeMask: 0,
+        };
+        let make_heap: unsafe extern "system" fn(*mut c_void, *const D3D12_DESCRIPTOR_HEAP_DESC, *const Guid, *mut *mut c_void) -> Hresult =
+            call(d.as_raw(), "CreateDescriptorHeap");
+        let mut out = std::ptr::null_mut();
+        // SAFETY: CreateDescriptorHeap's shape.
+        let heap = take(unsafe { make_heap(d.as_raw(), &heap_desc, &IID_DESCRIPTOR_HEAP, &mut out) }, out);
+        let start: unsafe extern "system" fn(*mut c_void) -> u64 = call(heap.as_raw(), "GetGPUDescriptorHandleForHeapStart");
+        // SAFETY: the method's shape.
+        let slot = unsafe { start(heap.as_raw()) };
+        let uav: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void, *const crate::xs::views::UavDesc, u64) =
+            call(d.as_raw(), "CreateUnorderedAccessView");
+        // R16_UNORM over all six slices of mip 0.
+        let view = crate::xs::views::UavDesc { format: 56, dimension: 5, view: [0, 0, 6, 0, 0, 0, 0, 0] };
+        // SAFETY: the method's shape, into the heap's descriptor.
+        unsafe { uav(d.as_raw(), depth.as_raw(), std::ptr::null_mut(), &view, slot) };
+        let back = committed(&d, D3D12_HEAP_TYPE_READBACK, &buffer(256 * 64), 0x400);
         run(&d, DIRECT, |l| {
+            let raw = l.as_raw();
+            let clear: unsafe extern "system" fn(
+                *mut c_void,
+                u64,
+                u64,
+                *mut c_void,
+                *const [f32; 4],
+                u32,
+                *const windows::Win32::Foundation::RECT,
+            ) = call(raw, "ClearUnorderedAccessViewFloat");
             transition(l, &depth, 0x10, 0x8);
-            transition(l, &depth, 0x8, 0x8);
-            let f: unsafe extern "system" fn(*mut c_void, u32, *const Barrier) -> u64 = call(l.as_raw(), "ResourceBarrier");
-            let uav = Barrier { kind: 2, flags: 0, a: depth.as_raw(), b: 0, c: 0 };
-            // SAFETY: ResourceBarrier's shape, one UAV barrier.
-            unsafe { f(l.as_raw(), 1, &uav) };
-            transition(l, &depth, 0x8, 0x10);
+            // SAFETY: the method's shape, on the heap's descriptor.
+            unsafe { clear(raw, slot, slot, depth.as_raw(), &[0.5, 0.0, 0.0, 0.0], 0, std::ptr::null()) };
+            // Out of unordered access and on to a copy in one call: the copy back lands before the second transition.
+            let both: unsafe extern "system" fn(*mut c_void, u32, *const Barrier) -> u64 = call(raw, "ResourceBarrier");
+            let moves =
+                [Barrier::transition(depth.as_raw(), 0xffff_ffff, 0x8, 0), Barrier::transition(depth.as_raw(), 0xffff_ffff, 0, 0x800)];
+            // SAFETY: ResourceBarrier's shape.
+            unsafe { both(raw, 2, moves.as_ptr()) };
+            #[repr(C)]
+            struct Location {
+                resource: *mut c_void,
+                kind: u32,
+                pad: u32,
+                footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+            }
+            let src = Location { resource: depth.as_raw(), kind: 0, pad: 0, footprint: Default::default() };
+            let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                Offset: 0,
+                Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: DXGI_FORMAT(53), Width: 64, Height: 64, Depth: 1, RowPitch: 256 },
+            };
+            let dst = Location { resource: back.as_raw(), kind: 1, pad: 0, footprint };
+            let copy: unsafe extern "system" fn(*mut c_void, *const Location, u32, u32, u32, *const Location, *const c_void) =
+                call(raw, "CopyTextureRegion");
+            // SAFETY: CopyTextureRegion's shape.
+            unsafe { copy(raw, &dst, 0, 0, 0, &src, std::ptr::null()) };
         });
+        assert!(res.shadow().is_some(), "made by its view");
+        // SAFETY: a mapped readback buffer of 64 rows of 256 bytes the GPU is done with.
+        let got = unsafe { std::slice::from_raw_parts(map(&back).cast::<u16>(), 128 * 64) };
+        assert!((0..64).all(|row| got[row * 128..row * 128 + 64].iter().all(|&v| v == 0x8000)), "{:#x?}", &got[..4]);
+
+        let packed = D3D12_RESOURCE_DESC { Format: DXGI_FORMAT(44), DepthOrArraySize: 1, ..desc };
+        let _stencil = committed(&d, D3D12_HEAP_TYPE_DEFAULT, &packed, 0x10);
+        assert!(crate::xs::failures::count(SITE, crate::xs::com::E_NOTIMPL) > before, "depth and stencil in one texture");
         crate::xs::entry::tests::assert_no_debug_errors();
     }
 
@@ -1070,6 +1134,78 @@ mod resources {
         assert!(!reserved.mapped(0), "and gives them back once none of its pages is");
         assert_eq!(reserved.bytes(), (16 + 4) * TILE);
         drop(texture);
+        crate::xs::entry::tests::assert_no_debug_errors();
+    }
+
+    /// A texture the title placed over an older one it keeps, in another layout, owns their pages: once they are written, the older one
+    /// gives its tiles back instead of taking the newer one's bytes, and takes them again, with what the pages hold
+    /// then, once it's used again or the texture used after it goes.
+    #[test]
+    fn a_texture_placed_over_an_older_one_takes_its_tiles_once_their_pages_are_written() {
+        const SIDE: u32 = 512;
+        const TILE: u64 = 0x1_0000;
+        let Some(d) = title_device() else { return };
+        let desc = D3D12_RESOURCE_DESC { Width: SIDE.into(), Height: SIDE, MipLevels: 1, Flags: D3D12_RESOURCE_FLAG_NONE, ..target(1) };
+        let size = 4 * (SIDE * SIDE) as usize;
+        let mut region = xsemu_memory::Region::reserve(None, size, xsemu_telemetry::Owner::TitleGraphics).unwrap();
+        region.commit(0, size, xsemu_memory::Protect::ReadWrite).unwrap();
+        let base = region.base();
+        let write = |b: u8| {
+            // SAFETY: the region's committed pages.
+            unsafe { std::ptr::write_bytes(base as *mut u8, b, size) };
+            xsemu_memory::watch::replaced(base, size as u64);
+        };
+        write(0x11);
+        let f: unsafe extern "system" fn(
+            *mut c_void,
+            u64,
+            *const D3D12_RESOURCE_DESC,
+            u32,
+            *const c_void,
+            *const Guid,
+            *mut *mut c_void,
+        ) -> Hresult = call(d.as_raw(), "CreatePlacedResourceX");
+        let place = |desc: &D3D12_RESOURCE_DESC| {
+            let mut out = std::ptr::null_mut();
+            // SAFETY: CreatePlacedResourceX's shape, on memory we own, in PIXEL_SHADER_RESOURCE.
+            take(unsafe { f(d.as_raw(), base, desc, 0x80, std::ptr::null(), &IID_RESOURCE, &mut out) }, out)
+        };
+        let submit = || run(&d, DIRECT, |_| {});
+        let older = place(&desc);
+        // SAFETY: one of our resources.
+        let old = unsafe { crate::xs::com::downcast::<crate::xs::resource::Resource>(older.as_raw()) }.unwrap();
+        let Some(old_tiles) = old.inner.reserved() else {
+            skip("this host's tiled resources can't leave a texture's tiles unmapped");
+            return;
+        };
+        submit();
+        assert_eq!(old_tiles.bytes(), 16 * TILE, "a 512² texture of 4 bytes a texel is 16 tiles");
+
+        let newer = place(&D3D12_RESOURCE_DESC { Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UINT, ..desc });
+        // SAFETY: one of our resources.
+        let new = unsafe { crate::xs::com::downcast::<crate::xs::resource::Resource>(newer.as_raw()) }.unwrap();
+        submit();
+        assert!(old_tiles.mapped(0), "placing a texture over it writes none of its pages");
+        assert!(new.inner.reserved().unwrap().mapped(0));
+
+        write(0x22);
+        submit();
+        assert!(!old_tiles.mapped(0), "the pages written are the newer texture's");
+        let new_tiles = new.inner.reserved().unwrap();
+        assert!(new_tiles.mapped(0));
+
+        old.inner.device.inner.fills.touch(&old.inner);
+        submit();
+        assert_eq!(old_tiles.bytes(), 16 * TILE, "used again, the older texture takes its tiles again");
+        write(0x33);
+        submit();
+        assert!(old_tiles.mapped(0));
+        assert!(!new_tiles.mapped(0), "and the pages written since are its own");
+
+        drop(older);
+        submit();
+        assert_eq!(new_tiles.bytes(), 16 * TILE, "with the texture used after it gone, its pages are the newer one's again");
+        drop(newer);
         crate::xs::entry::tests::assert_no_debug_errors();
     }
 
@@ -4866,6 +5002,16 @@ mod compute {
     /// group counts read from a title buffer by the GPU.
     #[test]
     fn an_indirect_dispatch_reads_its_group_counts_from_title_memory() {
+        indirect_dispatch_reads_its_group_counts(D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH.0 as u32);
+    }
+
+    /// The console's own dispatch argument type runs as a dispatch.
+    #[test]
+    fn the_consoles_dispatch_argument_type_dispatches() {
+        indirect_dispatch_reads_its_group_counts(crate::xs::pageables::CONSOLE_DISPATCH);
+    }
+
+    fn indirect_dispatch_reads_its_group_counts(argument_type: u32) {
         let Some(d) = title_device() else { return };
         if let Some(lacks) = host_lacks() {
             super::skip(&format!("the host can't run translated programs ({lacks})"));
@@ -4883,7 +5029,7 @@ mod compute {
         let arguments = committed(&d, D3D12_HEAP_TYPE_UPLOAD, &buffer(256), 0xAC3);
         // SAFETY: a mapped upload buffer of 256 bytes: one group, at offset 16.
         unsafe { std::ptr::copy_nonoverlapping([1u32, 1, 1].as_ptr(), map(&arguments).add(16).cast(), 3) };
-        let dispatches = super::graphics::command_signature(&d, &[[2, 0, 0, 0]], 12);
+        let dispatches = super::graphics::command_signature(&d, &[[argument_type, 0, 0, 0]], 12);
         super::resources::run(&d, DIRECT, |l| {
             let raw = l.as_raw();
             let set_signature: unsafe extern "system" fn(*mut c_void, *mut c_void) = call(raw, "SetComputeRootSignature");
@@ -5020,6 +5166,7 @@ mod compute {
         let upload = committed(&d, D3D12_HEAP_TYPE_UPLOAD, &buffer(256), 0xac3);
         let kinds = |list: &[Barrier]| {
             barriers(list.len() as u32, list.as_ptr())
+                .first()
                 .iter()
                 .map(|b| match b.Type {
                     D3D12_RESOURCE_BARRIER_TYPE_TRANSITION => {

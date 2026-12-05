@@ -255,6 +255,13 @@ fn buffers_at(sources: &crate::ir::sources::Sources<'_>, native: &NativeProgram)
     at
 }
 
+/// Whether `native` traces rays (`image_bvh_intersect_ray`, `image_bvh64_intersect_ray`), which the Core runs only with
+/// ray tracing on; a program whose code doesn't decode doesn't.
+pub fn traces_rays(native: &NativeProgram) -> bool {
+    let Ok(program) = Program::build(&native.code, native.stage, native.wave) else { return false };
+    program.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i.op, Op::ImageBvhIntersectRay | Op::ImageBvh64IntersectRay))
+}
+
 pub fn translate(native: &NativeProgram) -> std::result::Result<Translated, Refusals> {
     translate_with(native, &[], false, None, &[], None, &Known::default())
 }
@@ -1105,7 +1112,16 @@ impl<'m, 'p> Ctx<'m, 'p> {
             self.index = index;
             next += u32::from(inst.words);
             self.next = next;
-            if let Err(e) = self.inst(inst) {
+            #[cfg(any(test, feature = "testing"))]
+            let before = crate::testing::OP_COSTS_ON.load(std::sync::atomic::Ordering::Relaxed).then(|| self.b.emitted());
+            let lowered = self.inst(inst);
+            #[cfg(any(test, feature = "testing"))]
+            if let Some(before) = before {
+                let mut costs = crate::testing::OP_COSTS.lock().unwrap_or_else(|e| e.into_inner());
+                let c = costs.entry(inst.op.name()).or_default();
+                *c = (c.0 + 1, c.1 + self.b.emitted().saturating_sub(before) as u64);
+            }
+            if let Err(e) = lowered {
                 self.refused.add(e);
                 self.deferred = None;
                 self.sub = 0;

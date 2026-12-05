@@ -197,24 +197,37 @@ struct StageRecipe {
     attributes: Vec<translate::Attribute>,
     named: String,
     /// Where its V#s are read from, found on the compile pool at its first bind under `gpu.specialize_buffers`.
-    places: OnceLock<Pending<Vec<BufferPlace>>>,
+    places: OnceLock<Pending<Found>>,
+    /// Whether it traces rays ([`translate::traces_rays`]), found at its first build.
+    rays: OnceLock<bool>,
 }
 
 impl StageRecipe {
     fn new(native: Arc<NativeProgram>, params: Option<Vec<(u8, u8)>>, attributes: Vec<translate::Attribute>, named: String) -> Self {
-        StageRecipe { native, params, attributes, named, places: OnceLock::new() }
+        StageRecipe { native, params, attributes, named, places: OnceLock::new(), rays: OnceLock::new() }
     }
 
-    /// Where the program's V#s are read from ([`translate::buffer_places`]); none where it can't be built.
-    fn places(&self) -> &Pending<Vec<BufferPlace>> {
+    fn traces_rays(&self) -> bool {
+        *self.rays.get_or_init(|| translate::traces_rays(&self.native))
+    }
+
+    /// Where the program's V#s are read from ([`translate::buffer_places`]), none where it can't be built, and whether it
+    /// traces rays.
+    fn places(&self) -> &Pending<Found> {
         self.places.get_or_init(|| {
             let native = self.native.clone();
             Pending::make(Need::Bound, move || {
                 let _scope = owner_scope(Owner::GpuObjects);
-                translate::buffer_places(&native).unwrap_or_default()
+                Found { places: translate::buffer_places(&native).unwrap_or_default(), rays: translate::traces_rays(&native) }
             })
         })
     }
+}
+
+/// What a program's first bind finds on the compile pool under `gpu.specialize_buffers`.
+struct Found {
+    places: Vec<BufferPlace>,
+    rays: bool,
 }
 
 /// A translated program as a pipeline binds it.
@@ -327,12 +340,17 @@ impl PipelineState {
     }
 
     /// What a bind reads for each of the pipeline's programs, under `gpu.specialize_buffers`; `None` where it reads no
-    /// V# word. `Err` with [`compile::COMPILING`] while the places are found, as [`ready`] says.
+    /// V# word or traces rays while `gpu.raytracing` is off. `Err` with [`compile::COMPILING`] while the places are found,
+    /// as [`ready`] says.
     fn shape(&self, read: &dyn Fn(&[RootParam], &[BufferPlace]) -> Known) -> Result<Option<Shape>, Refusal> {
         let Some(recipe) = self.recipe.as_ref().filter(|_| self.specialize) else { return Ok(None) };
         let mut shape = Vec::new();
         for s in recipe.programs() {
-            shape.push(read(&s.native.layout, ready(s.places())?));
+            let found = ready(s.places())?;
+            if found.rays && !self.device.inner.raytracing {
+                return Ok(None);
+            }
+            shape.push(read(&s.native.layout, &found.places));
         }
         Ok(shape.iter().any(|k| !k.buffer_word3.is_empty()).then_some(shape))
     }
@@ -365,7 +383,9 @@ impl PipelineState {
         let pending = Pending::make(Need::Bound, move || {
             let _scope = owner_scope(Owner::GpuObjects);
             let built = build(&device, &recipe, false, &shape);
-            if let Err((hr, why)) = &built {
+            if let Err((compile::RAYS_OFF, _)) = &built {
+                rays_off();
+            } else if let Err((hr, why)) = &built {
                 STATS.late_refused.fetch_add(1, Ordering::Relaxed);
                 let site = match recipe {
                     Recipe::Compute { .. } => "a compute pipeline, built at its first bind",
@@ -378,6 +398,16 @@ impl PipelineState {
         named_when_built(&pending, &self.name);
         pending
     }
+}
+
+/// Counts a pipeline built as nothing because its programs trace rays with `gpu.raytracing` off, and says once that
+/// such pipelines are skipped.
+fn rays_off() {
+    STATS.rays_off.fetch_add(1, Ordering::Relaxed);
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        eprintln!("xsemu-core: d3d12_xs: gpu.raytracing is off: pipelines whose programs trace rays are skipped, and each draw and dispatch with one")
+    });
 }
 
 /// `pending`'s value: now under [`compile::skips`] or `Err` with [`compile::COMPILING`], counted, while it is made;
@@ -628,7 +658,13 @@ unsafe fn make(
     }
     let built = OnceLock::new();
     if !compile::is_lazy() {
-        let _ = built.set(Pending::ready(Ok(build(&device, &recipe, compile::is_async(), &[])?)));
+        let made = build(&device, &recipe, compile::is_async(), &[]);
+        match &made {
+            Err((compile::RAYS_OFF, _)) => rays_off(),
+            Err(refusal) => return Err(refusal.clone()),
+            Ok(_) => {}
+        }
+        let _ = built.set(Pending::ready(made));
     }
     let pipeline = PipelineState {
         packet: [0; 8],
@@ -673,6 +709,9 @@ fn translated(device: &Device, s: &StageRecipe, known: &Known) -> Result<Program
 /// `recipe` built on `device` for the V# words `shape` holds: each program translated and its code placed, and the host
 /// pipeline compiled, on the compile pool when `on_pool`.
 fn build(device: &ComPtr<Device>, recipe: &Recipe, on_pool: bool, shape: &[Known]) -> Result<Built, Refusal> {
+    if !device.inner.raytracing && recipe.programs().iter().any(|s| s.traces_rays()) {
+        return Err((compile::RAYS_OFF, "its programs trace rays, and gpu.raytracing is off".into()));
+    }
     match recipe {
         Recipe::Compute { program: program_recipe, threads } => {
             let mut program = translated(&device.inner, program_recipe, shape.first().unwrap_or(&Known::default()))?;
@@ -1426,6 +1465,9 @@ fn dispatch_with(p: List, site: &'static str, groups: impl FnOnce([u32; 3]) -> [
     match unsafe { (*p).inner.rec.dispatch(issue) } {
         Ok(()) => super::activity::add(super::activity::Count::Dispatch, 1),
         Err((compile::COMPILING, _)) => {}
+        Err((compile::RAYS_OFF, _)) => {
+            STATS.rays_skipped.fetch_add(1, Ordering::Relaxed);
+        }
         Err((hr, why)) => {
             super::activity::add(super::activity::Count::DispatchDropped, 1);
             failed(hr, site, || format!("p = {p:?}: {why}; the dispatch is dropped"));

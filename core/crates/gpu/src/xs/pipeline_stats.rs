@@ -67,6 +67,10 @@ pub struct Stats {
     /// which took its build that reads each V# as it runs.
     pub shapes: AtomicU64,
     pub past_shapes: AtomicU64,
+    /// Pipelines whose programs trace rays, built as nothing while `gpu.raytracing` is off, and the draws and
+    /// dispatches that bound one and were skipped.
+    pub rays_off: AtomicU64,
+    pub rays_skipped: AtomicU64,
 }
 
 pub static STATS: Stats = Stats {
@@ -81,6 +85,8 @@ pub static STATS: Stats = Stats {
     skipped: AtomicU64::new(0),
     shapes: AtomicU64::new(0),
     past_shapes: AtomicU64::new(0),
+    rays_off: AtomicU64::new(0),
+    rays_skipped: AtomicU64::new(0),
 };
 
 /// One creation call, timed from `start` until it is dropped; counted as made once `made` is called, else refused.
@@ -129,6 +135,11 @@ pub fn status() -> Vec<String> {
         format!("pipelines: translations {}", s.translations.describe()),
         format!("pipelines: driver compiles {}", s.compiles.describe()),
         format!("pipelines: compiles {}", compiles()),
+        format!(
+            "pipelines: tracing rays with gpu.raytracing off {}, their draws and dispatches skipped {}",
+            s.rays_off.load(Ordering::Relaxed),
+            s.rays_skipped.load(Ordering::Relaxed)
+        ),
         format!(
             "pipelines: builds for the V# words bound {}; binds past a pipeline's last shape {}",
             s.shapes.load(Ordering::Relaxed),

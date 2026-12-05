@@ -61,6 +61,27 @@ pub fn set_ident_nonce(n: u32) {
     IDENT_NONCE.store(n, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Whether translations tally what each console operation costs ([`take_op_costs`]).
+pub(crate) static OP_COSTS_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Per console operation: how many were lowered, and the DXIL instructions they were lowered to.
+pub(crate) static OP_COSTS: std::sync::Mutex<std::collections::BTreeMap<&'static str, (u64, u64)>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// Tallies, in every translation from now on, the DXIL instructions each console operation is lowered to (before the
+/// driver's own optimisation), or stops; the compile lever's per-operation cost.
+pub fn set_op_costs(on: bool) {
+    OP_COSTS_ON.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The tally [`set_op_costs`] keeps, emptied: each operation, how many were lowered and their instructions, most
+/// instructions first.
+pub fn take_op_costs() -> Vec<(&'static str, u64, u64)> {
+    let costs = std::mem::take(&mut *OP_COSTS.lock().unwrap_or_else(|e| e.into_inner()));
+    let mut costs: Vec<_> = costs.into_iter().map(|(op, (n, insts))| (op, n, insts)).collect();
+    costs.sort_by_key(|&(op, _, insts)| (std::cmp::Reverse(insts), op));
+    costs
+}
+
 /// The tests' layout of a linear image (swizzle mode 0): rows of `width` texels padded to 256 bytes, slices and layers
 /// to 512, as D3D12's copy footprints are. Only the tests' images are laid out this way; the console's own layouts are
 /// the gpu crate's.

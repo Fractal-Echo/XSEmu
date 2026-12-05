@@ -529,6 +529,11 @@ impl Builder<'_> {
         self.func
     }
 
+    /// Instructions the function holds so far.
+    pub fn emitted(&self) -> usize {
+        self.body.blocks.iter().map(Vec::len).sum()
+    }
+
     pub fn new_block(&mut self) -> BlockId {
         self.body.blocks.push(Vec::new());
         BlockId(self.body.blocks.len() as u32 - 1)
