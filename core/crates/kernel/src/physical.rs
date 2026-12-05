@@ -192,7 +192,7 @@ thread_local! {
 }
 
 /// [`PHYSICAL`], held.
-struct Locked(std::sync::MutexGuard<'static, Physical>);
+struct Locked(std::sync::MutexGuard<'static, Physical>, std::time::Instant, &'static std::panic::Location<'static>);
 
 impl std::ops::Deref for Locked {
     type Target = Physical;
@@ -209,17 +209,24 @@ impl std::ops::DerefMut for Locked {
 
 impl Drop for Locked {
     fn drop(&mut self) {
+        let held = self.1.elapsed().as_millis();
+        if held >= 50 {
+            eprintln!("xsemu-core: physical diag: thread {:?} held {held} ms from line {}", std::thread::current().name().unwrap_or("?"), self.2.line());
+        }
         HOLDING.set(false);
     }
 }
 
+#[track_caller]
 fn physical() -> Locked {
     let started = std::time::Instant::now();
-    let held = Locked(PHYSICAL.lock().unwrap_or_else(|e| e.into_inner()));
+    let guard = PHYSICAL.lock().unwrap_or_else(|e| e.into_inner());
     let waited = started.elapsed().as_millis();
+    let at = std::panic::Location::caller();
     if waited >= 50 {
-        eprintln!("xsemu-core: physical diag: thread {:?} waited {waited} ms", std::thread::current().name().unwrap_or("?"));
+        eprintln!("xsemu-core: physical diag: thread {:?} waited {waited} ms at line {}", std::thread::current().name().unwrap_or("?"), at.line());
     }
+    let held = Locked(guard, std::time::Instant::now(), at);
     HOLDING.set(true);
     held
 }
