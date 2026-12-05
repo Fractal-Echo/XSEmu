@@ -5,9 +5,10 @@
 //! A cut is an instruction of a block in no loop, so a wave passes it at most once; each cut dominates the next. A
 //! part runs from its cut (the program's start for the first) to the next cut or an end: a wave that reaches the next
 //! cut hands its registers on, one that reaches an end first is done, and each thread says which in the first dword
-//! it hands on (1 to go on), so the next part ends a done wave at once. With LDS, a cut sits right after an
-//! `s_barrier`, where every wave still running is, and the group's LDS goes along: each wave copies all of it, lane by
-//! lane, so it doesn't matter which waves are done. No cut has a float-mode write before it in its block. A scalar
+//! it hands on (1 to go on), so the next part ends a done wave at once. With LDS, the group's LDS goes along: a part
+//! ends with a group barrier, where every wave still running has reached the cut (a wave that ended counts as there,
+//! as the whole translation assumes for the console's own barriers), and each wave copies all of it, lane by lane, so
+//! it doesn't matter which waves are done; the next part copies it back before a group barrier. No cut has a float-mode write before it in its block. A scalar
 //! load's SGPR offset, which the translator keeps outside the registers for the image places it names, is handed on
 //! like a register when an image after the cut needs it.
 //!
@@ -157,7 +158,7 @@ fn split(
     let program = Program::build(&code, native.stage, native.wave).map_err(Refusal::Cfg)?;
     let uses_lds = program.instructions().any(|i| matches!(i.fields, Fields::Ds(_)));
     let lds_bytes = if uses_lds { native.lds_bytes.div_ceil(4) * 4 } else { 0 };
-    let (candidates, total) = candidates(&program, lds_bytes > 0);
+    let (candidates, total) = candidates(&program);
     let cuts = choose(&program.idom(), &candidates, total, pieces).ok_or(UNCUT)?;
     let host_threads = super::host_threads(super::layout(&program), super::group_threads(io)?);
     let mut saves = Vec::new();
@@ -190,7 +191,7 @@ fn weight(op: Op, fields: &Fields) -> u64 {
 }
 
 /// The places a program can be cut, each with the cost of what runs before it, cheapest first, and the whole cost.
-fn candidates(program: &Program, lds: bool) -> (Vec<(Cut, u64)>, u64) {
+fn candidates(program: &Program) -> (Vec<(Cut, u64)>, u64) {
     let n = program.blocks.len();
     let mut in_loop = vec![false; n];
     for (header, backs) in program.loops() {
@@ -230,9 +231,6 @@ fn candidates(program: &Program, lds: bool) -> (Vec<(Cut, u64)>, u64) {
             }
             if super::hwreg::accesses(block.insts[i].op) {
                 break;
-            }
-            if lds && (i == 0 || block.insts[i - 1].op != Op::SBarrier) {
-                continue;
             }
             let rest = later + block_weight[b] - before;
             out.push((Cut { block: b, index: i }, total - rest));
