@@ -259,7 +259,11 @@ pub fn start() {
             let owners: Vec<String> = xsemu_telemetry::sampler::try_latest()
                 .map(|s| s.owners.iter().filter(|r| r.bytes > 64 << 20).map(|r| format!("{} {} {}", r.owner.label(), r.domain.label(), r.bytes >> 20)).collect())
                 .unwrap_or_default();
-            eprintln!("xsemu-core: census diag: {}; {}; owners MB: {}", super::resource::diag_line(), super::compile::describe(), owners.join(", "));
+            #[cfg(windows)]
+            let census = super::resource::diag_line();
+            #[cfg(not(windows))]
+            let census = String::new();
+            eprintln!("xsemu-core: census diag: {census}; {}; owners MB: {}", super::compile::describe(), owners.join(", "));
             let slots = std::array::from_fn(|k| SLOTS[k].load(Ordering::Relaxed));
             eprintln!("xsemu-core: gpu activity: {}", descriptors_line(&slots, RAW.load(Ordering::Relaxed)));
             if let Some(l) = super::call_times::take_line() {
