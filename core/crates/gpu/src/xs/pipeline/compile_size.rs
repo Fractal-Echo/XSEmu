@@ -26,7 +26,19 @@ fn compile_size() {
                 *kinds.entry(format!("{c:?}")).or_insert(0) += 1;
             }
             if std::env::var_os("XSEMU_SIZE_CENSUS").is_some() {
-                println!("C {n} {} {:?} {:?} {} {}", native.code.len(), native.wave, xsemu_shader::translate::layout(&p), native.vgprs, kinds.keys().cloned().collect::<Vec<_>>().join("+"));
+                let threads = match &native.io {
+                    xsemu_shader::container::StageIo::Cs(io) => io.threads.iter().product::<u32>(),
+                    _ => 0,
+                };
+                println!(
+                    "C {n} {} {:?} {:?} {} {} {threads} {}",
+                    native.code.len(),
+                    native.wave,
+                    xsemu_shader::translate::layout(&p),
+                    native.vgprs,
+                    native.lds_bytes,
+                    kinds.keys().cloned().collect::<Vec<_>>().join("+")
+                );
                 continue;
             }
             println!("  wave {:?}, layout {:?}, cross {kinds:?}", native.wave, xsemu_shader::translate::layout(&p));
