@@ -97,6 +97,61 @@ pub static STATS: Stats = Stats {
     opened_logged: AtomicU64::new(0),
 };
 
+/// Writes to watched pages the fault path passed on, each an access violation the title then
+/// sees, with the newest few, and the opens that went another way than planned: kept whatever
+/// the settings, as each is rare.
+pub struct Refusals {
+    count: AtomicU64,
+    /// The newest refusals: each a page with why in its low bits ([`Refusals::WHY`]), and the
+    /// page's protection then (`u64::MAX`: none).
+    last: [AtomicU64; 4],
+    protections: [AtomicU64; 4],
+    /// Runs the OS wouldn't open in one change, opened a page alone.
+    runs_refused: AtomicU64,
+    /// Faults continued without opening anything, another fault having opened the page first:
+    /// counted while [`Stats::detail`] is on.
+    reruns: AtomicU64,
+}
+
+pub static REFUSALS: Refusals = Refusals {
+    count: AtomicU64::new(0),
+    last: [const { AtomicU64::new(0) }; 4],
+    protections: [const { AtomicU64::new(0) }; 4],
+    runs_refused: AtomicU64::new(0),
+    reruns: AtomicU64::new(0),
+};
+
+impl Refusals {
+    const WHY: [&str; 4] = ["?", "the OS refused to open it", "opened before but not writable now", "the tracker couldn't open it"];
+
+    fn note(&self, at: u64, why: u64, protection: Option<u32>) {
+        let k = (self.count.fetch_add(1, Ordering::Relaxed) % 4) as usize;
+        self.last[k].store(at | why, Ordering::Relaxed);
+        self.protections[k].store(protection.map_or(u64::MAX, u64::from), Ordering::Relaxed);
+    }
+}
+
+/// Lines for the stop notes: what the fault path refused or did another way than planned.
+pub fn status() -> Vec<String> {
+    let r = &REFUSALS;
+    let count = r.count.load(Ordering::Relaxed);
+    let mut lines = vec![format!(
+        "write tracking: {count} writes to watched pages passed on, {} runs opened a page alone, {} faults continued on a page opened first",
+        r.runs_refused.load(Ordering::Relaxed),
+        r.reruns.load(Ordering::Relaxed)
+    )];
+    for k in (count.saturating_sub(4)..count).map(|n| (n % 4) as usize) {
+        let (last, protection) = (r.last[k].load(Ordering::Relaxed), r.protections[k].load(Ordering::Relaxed));
+        let protection = if protection == u64::MAX { "none".to_owned() } else { format!("{protection:#x}") };
+        lines.push(format!(
+            "write tracking: passed on {:#x}: {}, protection {protection}",
+            last & !(P - 1),
+            Refusals::WHY[(last & 3) as usize]
+        ));
+    }
+    lines
+}
+
 /// What the OS says of a page, and what it sets.
 pub trait Os {
     /// The page's current protection, or `None` when nothing is committed there.
@@ -360,10 +415,16 @@ impl Units {
                 // Opened by another fault: the write runs again if the page is writable, unless a
                 // change of the unit began meanwhile (armed again), when it is asked again.
                 let open = unit.open.load(Ordering::Acquire) & (1 << k) != 0;
-                let writable = open && os.protection(at).is_some_and(|p| read_only(p).is_some());
+                let protection = if open { os.protection(at) } else { None };
+                let writable = protection.is_some_and(|p| read_only(p).is_some());
                 let now = unit.word.load(Ordering::Acquire);
                 if now & BUSY != 0 || now / CHANGE != w / CHANGE {
                     continue;
+                }
+                if open && !writable {
+                    REFUSALS.note(at, 2, protection);
+                } else if writable && STATS.detail.load(Ordering::Relaxed) {
+                    REFUSALS.reruns.fetch_add(1, Ordering::Relaxed);
                 }
                 return Some(writable);
             }
@@ -382,11 +443,16 @@ impl Units {
             let protection = unit.protection.load(Ordering::Relaxed);
             let first = (at & !(UNIT - 1)) + u64::from(run.trailing_zeros()) * P;
             let len = u64::from(run.count_ones()) * P;
-            let opened = if len > P && os.protect_run(first, len, protection) {
+            let whole = len > P && os.protect_run(first, len, protection);
+            if len > P && !whole {
+                REFUSALS.runs_refused.fetch_add(1, Ordering::Relaxed);
+            }
+            let opened = if whole {
                 run
             } else if os.protect(at, protection) {
                 1 << k
             } else {
+                REFUSALS.note(at, 1, os.protection(at));
                 0
             };
             let back = run & !opened;
@@ -983,6 +1049,7 @@ impl Pages {
                 } else if os.protect(at, page.protection) {
                     at..at + P
                 } else {
+                    REFUSALS.note(at, 3, os.protection(at));
                     return false;
                 };
                 if STATS.detail.load(Ordering::Relaxed) {
@@ -2241,6 +2308,14 @@ mod tests {
         p.disarm(&fake, A, 0x1000);
         p.unmapped(&fake, A, UNIT);
         assert!(p.pages.is_empty() && p.units.is_empty() && p.memory.is_empty());
+    }
+
+    #[test]
+    fn a_write_passed_on_is_named_in_the_stop_notes() {
+        REFUSALS.note(0x7_7000, 2, Some(RO));
+        let lines = status();
+        assert!(lines[0].starts_with("write tracking: "), "{lines:?}");
+        assert!(lines.iter().any(|l| l.ends_with("0x77000: opened before but not writable now, protection 0x2")), "{lines:?}");
     }
 
     #[test]
