@@ -1325,9 +1325,6 @@ impl State {
                     })
                 };
                 if form.gather {
-                    if form.lod == "l" && f(coords) != 0.0 {
-                        return err("a gather at a level other than 0, which the host doesn't gather from");
-                    }
                     let layer_at = layer.map(|k| (f(k).round_ties_even().max(0.0) as u32).min(depth - 1));
                     let corner: Vec<[Option<u32>; 2]> = (0..2)
                         .map(|d| {
