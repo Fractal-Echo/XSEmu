@@ -115,7 +115,7 @@ fn split_cost(device: &Device, native: &xsemu_shader::container::NativeProgram, 
     }
     let split =
         xsemu_shader::translate::split::translate_on_host(native, place, &known(native), pieces).map_err(|e| format!("split: {e}"))?;
-    let root = split_root(host).map_err(|e| format!("the split root signature: {e}"))?;
+    let root = crate::xs::split::split_root(host).map_err(|e| format!("the split root signature: {e}"))?;
     println!(
         "  in {pieces} parts at {:?}: {} registers handed on, {} bytes of LDS, {} host threads, {} scratch bytes a group",
         split.cuts,
@@ -147,45 +147,6 @@ fn split_cost(device: &Device, native: &xsemu_shader::container::NativeProgram, 
     Ok((total, out))
 }
 
-/// The binding contract's compute root signature with the split's scratch (`u0, space 101`) and header (`b2`).
-fn split_root(
-    device: &windows::Win32::Graphics::Direct3D12::ID3D12Device,
-) -> windows::core::Result<windows::Win32::Graphics::Direct3D12::ID3D12RootSignature> {
-    use windows::Win32::Graphics::Direct3D12::*;
-    use xsemu_shader::translate::split::{HEADER_REGISTER, SPLIT_SPACE};
-    let param = |kind, register, space| D3D12_ROOT_PARAMETER1 {
-        ParameterType: kind,
-        Anonymous: D3D12_ROOT_PARAMETER1_0 {
-            Descriptor: D3D12_ROOT_DESCRIPTOR1 { ShaderRegister: register, RegisterSpace: space, Flags: D3D12_ROOT_DESCRIPTOR_FLAG_NONE },
-        },
-        ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
-    };
-    let params = [
-        param(D3D12_ROOT_PARAMETER_TYPE_CBV, 0, 0),
-        param(D3D12_ROOT_PARAMETER_TYPE_CBV, 1, 0),
-        param(D3D12_ROOT_PARAMETER_TYPE_UAV, 0, SPLIT_SPACE),
-        param(D3D12_ROOT_PARAMETER_TYPE_CBV, HEADER_REGISTER, 0),
-    ];
-    let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
-        Version: windows::Win32::Graphics::Direct3D12::D3D_ROOT_SIGNATURE_VERSION_1_1,
-        Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
-            Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 {
-                NumParameters: params.len() as u32,
-                pParameters: params.as_ptr(),
-                Flags: D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
-                    | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED,
-                ..Default::default()
-            },
-        },
-    };
-    let mut blob: Option<windows::Win32::Graphics::Direct3D::ID3DBlob> = None;
-    // SAFETY: a valid description and out pointer; the blob holds the serialized signature.
-    unsafe {
-        D3D12SerializeVersionedRootSignature(&desc, &mut blob, None)?;
-        let blob = blob.expect("a serialized root signature");
-        device.CreateRootSignature(0, std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize()))
-    }
-}
 
 /// The process's private bytes now.
 fn private_bytes() -> u64 {
