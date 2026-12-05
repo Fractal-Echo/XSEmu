@@ -501,6 +501,25 @@ impl Recorder {
         &self,
         issue: impl FnOnce(&ID3D12GraphicsCommandList, [u32; 3]) -> super::call_times::Shape,
     ) -> Result<(), (Hresult, String)> {
+        let r = self.dispatch_bound(issue);
+        self.note_dropped(super::call_times::Kind::Dispatch, &r);
+        r
+    }
+
+    /// Under `gpu.time_calls`, a draw or dispatch of the pipeline set that didn't record, by its programs and why.
+    fn note_dropped(&self, kind: super::call_times::Kind, r: &Result<(), (Hresult, String)>) {
+        let Err((_, why)) = r else { return };
+        if !super::call_times::on() {
+            return;
+        }
+        let Some(pipeline) = self.lock().pipeline.clone() else { return };
+        super::call_times::dropped(super::call_times::Call::new(kind, pipeline.inner.programs_named().iter().copied()), why);
+    }
+
+    fn dispatch_bound(
+        &self,
+        issue: impl FnOnce(&ID3D12GraphicsCommandList, [u32; 3]) -> super::call_times::Shape,
+    ) -> Result<(), (Hresult, String)> {
         let pipeline = {
             let r = self.lock();
             if r.current.is_none() {
@@ -558,6 +577,18 @@ impl Recorder {
     /// first vertex `first_vertex`, and the draw state the segment doesn't have yet. A `mesh` draw (a mesh dispatch)
     /// takes a pipeline with a mesh program, any other draw one without.
     pub fn draw(
+        &self,
+        start_instance: u32,
+        first_vertex: i32,
+        mesh: bool,
+        issue: impl FnOnce(&ID3D12GraphicsCommandList),
+    ) -> Result<(), (Hresult, String)> {
+        let r = self.draw_bound(start_instance, first_vertex, mesh, issue);
+        self.note_dropped(if mesh { super::call_times::Kind::Mesh } else { super::call_times::Kind::Draw }, &r);
+        r
+    }
+
+    fn draw_bound(
         &self,
         start_instance: u32,
         first_vertex: i32,

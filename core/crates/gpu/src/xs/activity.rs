@@ -251,6 +251,9 @@ pub fn start() {
             if let Some(l) = super::call_times::take_line() {
                 eprintln!("xsemu-core: gpu activity: call times: {l}");
             }
+            if let Some(l) = super::call_times::take_dropped_line() {
+                eprintln!("xsemu-core: gpu activity: call times: {l}");
+            }
         }
     });
     if let Err(e) = spawned {

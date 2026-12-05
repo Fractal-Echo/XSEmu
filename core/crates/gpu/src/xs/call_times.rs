@@ -129,6 +129,50 @@ pub fn add(timed: impl IntoIterator<Item = (Call, Shape, u64, u64)>) {
     }
 }
 
+static DROPPED: Mutex<BTreeMap<(Call, String), u64>> = Mutex::new(BTreeMap::new());
+
+/// How much of a drop's reason the line keeps.
+const WHY: usize = 120;
+
+/// A draw or dispatch that didn't record (refused, skipped while its pipeline compiles, or dropped), and why.
+pub fn dropped(call: Call, why: &str) {
+    let _scope = owner_scope(Owner::GpuObjects);
+    let why: String = why.chars().take(WHY).collect();
+    *DROPPED.lock().unwrap_or_else(|e| e.into_inner()).entry((call, why)).or_default() += 1;
+}
+
+/// The log line for the calls dropped since the last one, the most dropped first, or None when there were none.
+pub fn take_dropped_line() -> Option<String> {
+    let _scope = owner_scope(Owner::GpuObjects);
+    let dropped = std::mem::take(&mut *DROPPED.lock().unwrap_or_else(|e| e.into_inner()));
+    dropped_line(dropped)
+}
+
+fn dropped_line(dropped: BTreeMap<(Call, String), u64>) -> Option<String> {
+    if dropped.is_empty() {
+        return None;
+    }
+    let total: u64 = dropped.values().sum();
+    let mut most: Vec<((Call, String), u64)> = dropped.into_iter().collect();
+    most.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    let named: Vec<String> =
+        most.iter().take(SHOWN).map(|((c, why), n)| format!("{} {} x{n} ({why})", kind_name(c.kind), programs_text(c))).collect();
+    Some(format!("{total} calls not recorded; most: {}", named.join("; ")))
+}
+
+fn kind_name(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Draw => "draw",
+        Kind::Mesh => "mesh draw",
+        Kind::Dispatch => "dispatch",
+    }
+}
+
+fn programs_text(c: &Call) -> String {
+    let programs: Vec<String> = c.programs.iter().filter(|p| p.dwords != 0).map(|p| format!("{:016x}/{}", p.id, p.dwords)).collect();
+    programs.join("+")
+}
+
 /// The log line for the calls timed since the last one, or None when there were none.
 pub fn take_line() -> Option<String> {
     let _scope = owner_scope(Owner::GpuObjects);
@@ -148,13 +192,7 @@ fn line(sums: BTreeMap<Call, Sum>) -> Option<String> {
         .iter()
         .take(SHOWN)
         .map(|(c, s)| {
-            let kind = match c.kind {
-                Kind::Draw => "draw",
-                Kind::Mesh => "mesh draw",
-                Kind::Dispatch => "dispatch",
-            };
-            let programs: Vec<String> =
-                c.programs.iter().filter(|p| p.dwords != 0).map(|p| format!("{:016x}/{}", p.id, p.dwords)).collect();
+            let kind = kind_name(c.kind);
             let groups = match s.longest_shape {
                 Shape::Draw => String::new(),
                 Shape::Groups([x, y, z]) => format!(", {x}x{y}x{z} groups"),
@@ -170,7 +208,7 @@ fn line(sums: BTreeMap<Call, Sum>) -> Option<String> {
             };
             format!(
                 "{kind} {} x{} {:.1} ms (longest {:.1} ms{groups})",
-                programs.join("+"),
+                programs_text(c),
                 s.calls,
                 s.ns as f64 / 1e6,
                 s.longest_ns as f64 / 1e6
@@ -347,6 +385,18 @@ mod tests {
     fn a_pair_never_written_is_not_counted() {
         add([(Call::new(Kind::Dispatch, [program(0x1000, 1)]), Shape::Groups([1, 1, 1]), 0, 0)]);
         assert_eq!(take_line(), None);
+    }
+
+    #[test]
+    fn the_dropped_line_names_the_most_dropped_first() {
+        let mut d = BTreeMap::new();
+        d.insert((Call::new(Kind::Dispatch, [program(0x10, 8)]), "skipped".to_string()), 3);
+        d.insert((Call::new(Kind::Draw, [program(0x20, 4), program(0x30, 6)]), "refused".to_string()), 7);
+        assert_eq!(
+            dropped_line(d).unwrap(),
+            "10 calls not recorded; most: draw 0000000000000020/4+0000000000000030/6 x7 (refused); dispatch 0000000000000010/8 x3 (skipped)"
+        );
+        assert_eq!(dropped_line(BTreeMap::new()), None);
     }
 
     #[test]
