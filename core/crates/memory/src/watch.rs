@@ -171,6 +171,22 @@ pub struct Pages {
     units: BTreeMap<u64, Vec<u64>>,
 }
 
+/// Runs at most this far apart are asked about in one call, across the pages between them: a call
+/// costs far more than the OS's look at a page of its record.
+const HULL_GAP: u64 = 16 << 20;
+
+/// `runs`, in order, joined where they are less than [`HULL_GAP`] apart.
+fn hulls(runs: Vec<std::ops::Range<u64>>) -> Vec<std::ops::Range<u64>> {
+    let mut hulls: Vec<std::ops::Range<u64>> = Vec::with_capacity(runs.len());
+    for r in runs {
+        match hulls.last_mut() {
+            Some(h) if r.start - h.end < HULL_GAP => h.end = r.end,
+            _ => hulls.push(r),
+        }
+    }
+    hulls
+}
+
 /// Runs of consecutive pages.
 fn runs(pages: &BTreeSet<u64>) -> Vec<std::ops::Range<u64>> {
     let mut runs: Vec<std::ops::Range<u64>> = Vec::new();
@@ -190,6 +206,38 @@ fn span(address: u64, len: u64) -> std::ops::Range<u64> {
 }
 
 impl Pages {
+    /// `r` trimmed to its first and last logged page, or none when it has none.
+    fn logged_within(&self, r: std::ops::Range<u64>) -> Option<std::ops::Range<u64>> {
+        if r.is_empty() {
+            return None;
+        }
+        let mut logged = self.logged.range(r);
+        let first = *logged.next()?;
+        let last = logged.next_back().copied().unwrap_or(first);
+        Some(first..last + P)
+    }
+
+    /// `r`, which the OS refused, in two: at the gap between its logged pages nearest its middle,
+    /// each side trimmed to its logged pages, or with no gap at its middle page.
+    fn split(&self, r: std::ops::Range<u64>) -> (Option<std::ops::Range<u64>>, Option<std::ops::Range<u64>>) {
+        let mid = r.start + (r.end - r.start) / P / 2 * P;
+        let mut best: Option<(u64, u64)> = None;
+        let mut before: Option<u64> = None;
+        for &at in self.logged.range(r.clone()) {
+            if let Some(b) = before
+                && at - b > P
+                && best.is_none_or(|(e, _)| (b + P).abs_diff(mid) < e.abs_diff(mid))
+            {
+                best = Some((b + P, at));
+            }
+            before = Some(at);
+        }
+        match best {
+            Some((end, start)) => (self.logged_within(r.start..end), self.logged_within(start..r.end)),
+            None => (Some(r.start..mid), Some(mid..r.end)),
+        }
+    }
+
     /// Moves the page at `at` to `to`, keeping the counts; a page written there is written until
     /// it is taken, whatever its state is later (an alias's arming can make it read-only again).
     fn set(&mut self, at: u64, to: State) {
@@ -435,23 +483,24 @@ impl Pages {
         let takes = |a: &u64| !self.held(*a) && self.pages[a].arms > 0;
         let mut taken: Vec<u64> = self.written.range(range.clone()).copied().filter(takes).collect();
         let compared: Vec<u64> = self.compared.range(range.clone()).copied().filter(takes).collect();
-        // The OS is asked one run of logged pages at a time without clearing anything, and only
-        // the pages taken have their record cleared: what it costs follows the runs and the pages
-        // written, not the pages logged. A run the OS refuses spans allocations: it is split until
-        // each piece is inside one, and kept split. A page whose record can't be read any more is
-        // written, and armed again from what it is now.
+        // The OS is asked about runs of logged pages, runs less than [`HULL_GAP`] apart asked about
+        // together across the gaps between them, without clearing anything, and only the pages taken
+        // have their record cleared: what it costs follows the calls and the pages written, not the
+        // pages logged. A range the OS refuses spans allocations: it is split at the gap nearest its
+        // middle, or within a run at its middle, until each piece is inside one, and kept split. A
+        // logged page whose record can't be read any more is written, and armed again from what it
+        // is now.
         if self.runs_stale {
-            self.logged_runs = runs(&self.logged);
+            self.logged_runs = hulls(runs(&self.logged));
             self.runs_stale = false;
         }
         let (mut reported, mut lost) = (Vec::new(), BTreeSet::new());
         let mut kept = Vec::with_capacity(self.logged_runs.len());
         for run in std::mem::take(&mut self.logged_runs) {
-            let part = run.start.max(range.start)..run.end.min(range.end);
-            if part.is_empty() {
+            let Some(part) = self.logged_within(run.start.max(range.start)..run.end.min(range.end)) else {
                 kept.push(run);
                 continue;
-            }
+            };
             let whole = part == run;
             let (mut pending, mut pieces) = (vec![part], Vec::new());
             while let Some(r) = pending.pop() {
@@ -461,12 +510,14 @@ impl Pages {
                         pieces.push(r);
                     }
                     None if r.end - r.start > P => {
-                        let mid = r.start + (r.end - r.start) / P / 2 * P;
-                        pending.push(mid..r.end);
-                        pending.push(r.start..mid);
+                        let (left, right) = self.split(r);
+                        pending.extend(right);
+                        pending.extend(left);
                     }
                     None => {
-                        lost.insert(r.start);
+                        if self.logged.contains(&r.start) {
+                            lost.insert(r.start);
+                        }
                     }
                 }
             }
@@ -1010,6 +1061,7 @@ mod tests {
         /// one allocation ends and the next begins.
         log: Option<RefCell<BTreeSet<u64>>>,
         allocation_end: u64,
+        peeks: std::cell::Cell<usize>,
     }
 
     impl Pinned {
@@ -1043,13 +1095,14 @@ mod tests {
             {
                 return None;
             }
-            let written = self.peek_log(start, len)?;
+            let written = log.borrow().range(start..end).copied().collect();
             log.borrow_mut().retain(|p| !(start..end).contains(p));
             Some(written)
         }
 
         fn peek_log(&self, start: u64, len: u64) -> Option<Vec<u64>> {
             let log = self.log.as_ref()?;
+            self.peeks.set(self.peeks.get() + 1);
             let end = start + len;
             if (start < self.allocation_end && end > self.allocation_end)
                 || (start..end).step_by(PAGE).any(|p| self.protection(p).is_none())
@@ -1093,6 +1146,24 @@ mod tests {
         assert!(!p.fault(&os, 0x2000), "a write to it never faults");
         p.disarm(&os, 0x1000, 0x4000);
         assert!(p.pages.is_empty() && p.logged.is_empty());
+    }
+
+    #[test]
+    fn logged_pages_of_one_allocation_are_asked_about_in_one_call_across_the_pages_between_them() {
+        let pages: Vec<(u64, u32)> = (1..9).map(|i| (i * 0x1000, RW)).collect();
+        let os = logging(&pages, 0x6000);
+        let mut p = Pages::default();
+        for at in [0x1000, 0x3000, 0x7000] {
+            p.arm(&os, at, 0x1000);
+        }
+        assert_eq!(p.take_all_written(&os), Vec::<u64>::new());
+        assert_eq!(p.logged_runs, [0x1000..0x4000, 0x7000..0x8000], "split at the gap where the allocations meet");
+        assert_eq!(os.peeks.get(), 3);
+        os.write(0x2000, 1);
+        os.write(0x3000, 1);
+        os.write(0x7000, 1);
+        assert_eq!(p.take_all_written(&os), [0x3000, 0x7000], "a page between them that isn't logged is never taken");
+        assert_eq!(os.peeks.get(), 5, "one call per allocation");
     }
 
     #[test]
