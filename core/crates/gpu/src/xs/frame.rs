@@ -338,7 +338,7 @@ pub unsafe fn planes(count: u32, planes: *const PlaneParams) -> Result<(u64, Vec
                 dest,
             });
         }
-        out.push(Plane { resource: keep.inner.host.clone(), source, dest, color_space: p.color_space, _keep: keep });
+        out.push(Plane { resource: keep.inner.host().clone(), source, dest, color_space: p.color_space, _keep: keep });
     }
     if noted {
         super::planes::presented(shown);
