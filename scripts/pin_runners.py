@@ -20,8 +20,9 @@ moves the pin to it when, and only when, nothing else has to change:
     the same SHA-256 as the digest,
   * the newest release is newer than the pin by version order.
 
-A runner with no Git home is built from a source archive on a mirror (install "source" with no
-commit, its assetUrl holding {tag}, such as Whiplash on files.zortos.me). Its newest release is read
+A runner with no Git home is hosted as archives on a mirror: a source archive (install "source" with
+no commit, such as Whiplash on files.zortos.me) or a release asset (install "release" with no repo,
+such as larp), its assetUrl holding {tag}. Its newest release is read
 from the index.json beside the {tag} folders, which scripts/whiplash_mirror.py writes: the newest
 version that carries the pinned archive name, with that archive's SHA-256, under the same rules.
 
@@ -165,15 +166,21 @@ def _inner_files(value) -> dict[str, str]:
     return dict(value)
 
 
+def mirror_index(values: dict) -> str:
+    """The index.json beside the {tag} folders of a runner with no Git home (a source archive with no
+    commit, or a release asset with no repo, its assetUrl holding {tag}); empty for any other runner."""
+    url = str(values.get("assetUrl") or "")
+    install = values.get("install")
+    homeless = (install == INSTALL_SOURCE and not values.get("commit")) or (install == INSTALL_RELEASE and not values.get("repo"))
+    return url[: url.index("{tag}")] + "index.json" if homeless and "{tag}" in url else ""
+
+
 def read_pins(catalog: dict) -> list[Pin]:
-    """Every runner the catalog pins to a release or a mirrored source archive."""
+    """Every runner the catalog pins to a release or a mirrored archive."""
     pins: list[Pin] = []
     for values in _runners(catalog):
-        index = ""
-        url = str(values.get("assetUrl") or "")
-        if values.get("install") == INSTALL_SOURCE and not values.get("commit") and "{tag}" in url:
-            index = url[: url.index("{tag}")] + "index.json"
-        elif values.get("install") != INSTALL_RELEASE or not values.get("repo") or values.get("replacedBy"):
+        index = mirror_index(values)
+        if not index and (values.get("install") != INSTALL_RELEASE or not values.get("repo") or values.get("replacedBy")):
             continue
         if not values.get("releaseTag") or not values.get("assetSha256"):
             continue
@@ -201,7 +208,8 @@ def unhosted(catalog: dict) -> list[str]:
     """Release runners that name no repository and no mirror index (and are not replaced): nothing can
     look for a newer release of them, so their pin only ever moves by hand."""
     return [str(values.get("id", "")) for values in _runners(catalog)
-            if values.get("install") == INSTALL_RELEASE and not values.get("repo") and not values.get("replacedBy")]
+            if values.get("install") == INSTALL_RELEASE and not values.get("repo") and not values.get("replacedBy")
+            and not mirror_index(values)]
 
 
 VERSION = re.compile(r"^[vV]?(\d+(?:\.\d+)*)(?:-([0-9A-Za-z.-]+))?$")

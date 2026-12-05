@@ -187,7 +187,9 @@ The pins move by themselves: `.github/workflows/pin-runners.yml` runs `scripts/p
 which moves a release runner's `releaseTag`, `assetName`, `assetSha256` and `fileSha256` to the
 newest release its repository publishes with a digest (asking the runner's mirrors in order when its
 own forge refuses, under the same rules), and merges the change only when nothing else in the file
-moved. A source build's commit moves by hand.
+moved. A runner with no Git home, whose release asset or source archive comes from an `assetUrl`
+holding `{tag}`, moves the same way, from the `index.json` beside its `{tag}` folders. A source
+build's commit moves by hand.
 
 ## Screenshot lever
 

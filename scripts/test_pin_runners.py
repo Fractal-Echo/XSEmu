@@ -283,6 +283,14 @@ class MirroredSource(unittest.TestCase):
         self.assertEqual(pin.repo, "")
         self.assertEqual(pin.tag, "2026.11.30")
 
+    def test_a_release_asset_with_no_repository_is_pinned_by_its_index(self):
+        hosted = {k: v for k, v in NV.items() if k != "repo"}
+        hosted["assetUrl"] = "https://files.example.org/victory/{tag}/victory.exe"
+        pins = pin_runners.read_pins(catalog(hosted, DEXNOM))
+        self.assertEqual([(p.runner_id, p.install, p.index, p.repo) for p in pins],
+                         [("victory-nvidia", "release", "https://files.example.org/victory/index.json", "")])
+        self.assertEqual(pin_runners.unhosted(catalog(hosted, DEXNOM)), [])
+
     def test_the_newest_version_that_carries_the_archive_is_taken(self):
         pin = self.pins[1]
         release = pin_runners.release_from_index(INDEX, pin.asset)
