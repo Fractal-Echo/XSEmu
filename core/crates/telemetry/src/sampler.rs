@@ -29,7 +29,8 @@ pub struct ProcessMemory {
     pub sections: u64,
     /// Private bytes in allocations outside the Core's ranges ([`crate::ranges`]).
     pub outside: u64,
-    /// The committed bytes of the process heaps among them.
+    /// The plain ones among them: all but the write-combined and uncached. The process heaps are
+    /// plain.
     pub heaps: u64,
 }
 
