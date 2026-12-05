@@ -825,6 +825,7 @@ fn with_kept(
     if let Some(blob) = pipeline_cache::load(key) {
         match create(Some(&blob)) {
             Ok(made) => {
+                xsemu_telemetry::DIAG[1].fetch_add(1, Relaxed);
                 pipeline_cache::STATS.taken.fetch_add(1, Relaxed);
                 return Ok(made);
             }
@@ -835,6 +836,7 @@ fn with_kept(
         }
     }
     let made = create(None)?;
+    xsemu_telemetry::DIAG[0].fetch_add(1, Relaxed);
     if pipeline_cache::enabled() {
         // SAFETY: a plain query on a live pipeline.
         if let Ok(blob) = unsafe { made.GetCachedBlob() } {

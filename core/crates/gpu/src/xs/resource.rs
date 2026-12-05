@@ -435,6 +435,7 @@ impl Chunks {
         };
         // SAFETY: the start of a committed allocation in this process: the section's view, or the title's allocation.
         let heap: ID3D12Heap = unsafe { d3.OpenExistingHeapFromAddress(at)? };
+        xsemu_telemetry::DIAG[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // SAFETY: a valid heap.
         let size = unsafe { heap.GetDesc() }.SizeInBytes;
         if let Some((id, start)) = window {
@@ -1228,6 +1229,7 @@ impl Resource {
         charge: Option<Charge>,
         state: u32,
     ) -> Resource {
+        xsemu_telemetry::DIAG[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let states = States::new(subresource_count(&device, &host), state);
         Resource {
             host,
@@ -1566,6 +1568,7 @@ pub fn register(r: &ComPtr<Resource>) -> bool {
 
 impl Drop for Resource {
     fn drop(&mut self) {
+        xsemu_telemetry::DIAG[2].fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
         if let Some(live) = LIVE.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             live.remove(&self.serial);
         }
