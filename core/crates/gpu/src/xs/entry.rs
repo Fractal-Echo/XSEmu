@@ -214,6 +214,12 @@ pub(crate) mod tests {
     /// than the one that caused it; the message names the call.
     static INFO: Mutex<Option<crate::debug_layer::Info>> = Mutex::new(None);
 
+    pub(crate) fn print_debug_errors() {
+        for e in INFO.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(crate::debug_layer::Info::take).unwrap_or_default() {
+            println!("  debug: {}", e.chars().take(600).collect::<String>());
+        }
+    }
+
     /// Fails the test on any error the D3D12 debug layer reported (with `XSEMU_D3D12_DEBUG`);
     /// nothing without it.
     pub(crate) fn assert_no_debug_errors() {

@@ -116,7 +116,10 @@ fn private_bytes() -> u64 {
 #[ignore = "a lever: times the host's compiles of captured pipelines"]
 fn compile_cost() {
     let Some(list) = std::env::var_os("XSEMU_COMPILE_LIST") else { return };
-    assert!(std::env::var_os("XSEMU_TEST_HARDWARE").is_some(), "the lever times the hardware adapter's driver: set XSEMU_TEST_HARDWARE");
+    assert!(
+        std::env::var_os("XSEMU_TEST_HARDWARE").is_some() || std::env::var_os("XSEMU_COST_WARP").is_some(),
+        "the lever times the hardware adapter's driver: set XSEMU_TEST_HARDWARE"
+    );
     let Some(d) = title_device() else { return };
     // SAFETY: the title's device is ours.
     let device = &unsafe { downcast::<Device>(d.as_raw()) }.expect("the title device").inner;
@@ -142,6 +145,9 @@ fn compile_cost() {
             Ok(cold) => cold,
             Err(why) => {
                 println!("#{n} refused: {}", why.chars().take(160).collect::<String>());
+                if std::env::var_os("XSEMU_D3D12_DEBUG").is_some() {
+                    crate::xs::entry::tests::print_debug_errors();
+                }
                 continue;
             }
         };

@@ -902,7 +902,7 @@ impl<'m, 'p> Ctx<'m, 'p> {
         // The host group is whole host waves (see `host_threads`): host threads past the console group run with their
         // EXEC bit clear. Console thread 64w + 32s + l is host thread 32w + l, pass s, in pairs; else host thread t.
         let flat = self.op_call("dx.op.flattenedThreadIdInGroup.i32", 96, self.t.i32, &[], RN, &[]);
-        let whole = self.layout != Layout::Halves && count % if self.layout == Layout::Pairs { 64 } else { 32 } == 0;
+        let whole = self.layout != Layout::Halves && count.is_multiple_of(if self.layout == Layout::Pairs { 64 } else { 32 });
         let count = self.i32(i64::from(count));
         if self.layout == Layout::Halves {
             let k = self.i32(32);
