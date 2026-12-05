@@ -340,14 +340,26 @@ fn def(sources: &Sources, mut block: BlockId, mut index: usize, mut reg: u8) -> 
         let s = sources.source(block, index, Reg::S(reg));
         let Source::At(b, i) = s else { return (s, reg) };
         let inst = &sources.program.blocks[b as usize].insts[i];
-        let from = match (inst.op.name(), &inst.fields) {
-            ("s_mov_b32", Fields::Sop1 { src0: Operand::Sgpr(x), .. }) => *x,
-            ("s_mov_b64", Fields::Sop1 { sdst: Operand::Sgpr(d), src0: Operand::Sgpr(x) }) => x.wrapping_add(reg.wrapping_sub(*d)),
-            _ => return (s, reg),
-        };
+        let Some(from) = copied(inst, reg) else { return (s, reg) };
         (block, index, reg) = (b, i, from);
     }
     (Source::Many, reg)
+}
+
+/// The SGPR an operand names, VCC's halves (106 and 107) among them.
+fn sgpr(o: &Operand) -> Option<u8> {
+    matches!(o, Operand::Sgpr(_) | Operand::VccLo | Operand::VccHi).then(|| o.code() as u8)
+}
+
+/// The SGPR `inst` copies into `reg`, where it is an `s_mov_b32` or `s_mov_b64` of SGPRs that writes `reg`.
+fn copied(inst: &Inst, reg: u8) -> Option<u8> {
+    let Fields::Sop1 { sdst, src0 } = &inst.fields else { return None };
+    let (d, x) = (sgpr(sdst)?, sgpr(src0)?);
+    match inst.op.name() {
+        "s_mov_b32" if d == reg => Some(x),
+        "s_mov_b64" if reg.wrapping_sub(d) < 2 => Some(x.wrapping_add(reg.wrapping_sub(d))),
+        _ => None,
+    }
 }
 
 /// The user SGPR whose value `reg` holds as instruction `index` of block `block` reads it, seen through copies: `None`
@@ -369,16 +381,32 @@ pub fn constant(sources: &Sources, block: BlockId, index: usize, first: u8, dwor
 /// The definitions [`folded`] looks through for one value at most.
 const FOLD_STEPS: u32 = 256;
 
-/// One [`folded`] query's work: the value each definition it looked through folded to, by its instruction and the
-/// register of its result, so a definition several operands reach is folded once, and the steps left.
+/// A definition: its instruction (block and index) and the register of its result.
+type Def = (BlockId, usize, u8);
+
+/// What a register or a definition folds to: a value; nothing yet, where the only way to a value leads back through
+/// copies to a definition still being folded (a loop carrying the value round unchanged); or no value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Folded {
+    Value(u32),
+    Cycle,
+    Unknown,
+}
+
+/// One [`folded`] query's work: what each definition it looked through folded to, so a definition several operands
+/// reach is folded once; the definitions being folded, each with how many non-copy instructions were being evaluated
+/// when it started; and the steps left. A definition that folds to none makes the whole query none, so what was folded
+/// while it was open, taking a loop's value for its own, is never read.
 struct Fold {
-    values: RefCell<HashMap<(BlockId, usize, u8), Option<u32>>>,
+    values: RefCell<HashMap<Def, Folded>>,
+    open: RefCell<Vec<(Def, u32)>>,
+    evaluating: Cell<u32>,
     steps: Cell<u32>,
 }
 
 impl Default for Fold {
     fn default() -> Self {
-        Fold { values: RefCell::default(), steps: Cell::new(FOLD_STEPS) }
+        Fold { values: RefCell::default(), open: RefCell::default(), evaluating: Cell::new(0), steps: Cell::new(FOLD_STEPS) }
     }
 }
 
@@ -386,16 +414,74 @@ impl Default for Fold {
 /// moves (`s_mov_b32`, `s_mov_b64`, `s_movk_i32`), `s_not_b32`, `s_brev_b32`, `s_bfm_b32`, the 32-bit bitwise, shift
 /// and arithmetic operations, and their 64-bit forms (`s_not_b64`, `s_bfm_b64`, the 64-bit bitwise operations and
 /// shifts, a register their 64-bit result's low or high half), of constants or of SGPRs that are themselves such
-/// values. Each definition it looks through is folded once and takes one of `fold`'s steps, so a value made through
-/// more than [`FOLD_STEPS`] definitions isn't one.
+/// values. Where several definitions reach it, it is the value they all fold to, a loop that copies it round aside.
+/// Each definition it looks through is folded once and takes one of `fold`'s steps, so a value made through more than
+/// [`FOLD_STEPS`] definitions isn't one.
 fn folded(sources: &Sources, block: BlockId, index: usize, reg: u8, fold: &Fold) -> Option<u32> {
-    let (Source::At(b, i), at) = def(sources, block, index, reg) else { return None };
-    if let Some(&v) = fold.values.borrow().get(&(b, i, at)) {
-        return v;
+    match fold_register(sources, block, index, reg, fold) {
+        Folded::Value(v) => Some(v),
+        _ => None,
     }
-    fold.steps.set(fold.steps.get().checked_sub(1)?);
-    let v = evaluate(sources, b, i, at, fold);
-    fold.values.borrow_mut().insert((b, i, at), v);
+}
+
+/// [`folded`]'s answer, or [`Folded::Cycle`] where it is still open.
+fn fold_register(sources: &Sources, block: BlockId, index: usize, reg: u8, fold: &Fold) -> Folded {
+    let definitions = match sources.source(block, index, Reg::S(reg)) {
+        Source::At(b, i) => return fold_definition(sources, (b, i, reg), fold),
+        Source::Entry => return Folded::Unknown,
+        Source::Many => match sources.definitions(block, index, Reg::S(reg)) {
+            Some(d) => d,
+            None => return Folded::Unknown,
+        },
+    };
+    let mut found = Folded::Cycle;
+    for d in definitions {
+        let Source::At(b, i) = d else { return Folded::Unknown };
+        match (fold_definition(sources, (b, i, reg), fold), found) {
+            (Folded::Unknown, _) => return Folded::Unknown,
+            (Folded::Cycle, _) => {}
+            (Folded::Value(v), Folded::Value(w)) if v != w => return Folded::Unknown,
+            (v, _) => found = v,
+        }
+    }
+    found
+}
+
+/// What definition `def` folds to: through a copy, what its source does; else what [`evaluate`] finds. Reaching a
+/// definition still being folded is [`Folded::Cycle`] only through copies alone; through any other instruction the
+/// value may change on each trip round the loop, so it is none.
+fn fold_definition(sources: &Sources, def: Def, fold: &Fold) -> Folded {
+    if let Some(&v) = fold.values.borrow().get(&def) {
+        if v != Folded::Cycle {
+            return v;
+        }
+        let open = fold.open.borrow().iter().find(|(d, _)| *d == def).map(|&(_, evaluating)| evaluating);
+        return match open {
+            Some(e) if e == fold.evaluating.get() => Folded::Cycle,
+            _ => Folded::Unknown,
+        };
+    }
+    let Some(left) = fold.steps.get().checked_sub(1) else { return Folded::Unknown };
+    fold.steps.set(left);
+    fold.values.borrow_mut().insert(def, Folded::Cycle);
+    fold.open.borrow_mut().push((def, fold.evaluating.get()));
+    let (b, i, at) = def;
+    let inst = &sources.program.blocks[b as usize].insts[i];
+    let v = match copied(inst, at) {
+        Some(from) => fold_register(sources, b, i, from, fold),
+        None => {
+            fold.evaluating.set(fold.evaluating.get() + 1);
+            let v = evaluate(sources, b, i, at, fold);
+            fold.evaluating.set(fold.evaluating.get() - 1);
+            v.map_or(Folded::Unknown, Folded::Value)
+        }
+    };
+    fold.open.borrow_mut().pop();
+    if v == Folded::Cycle {
+        fold.values.borrow_mut().remove(&def);
+        return if fold.open.borrow().is_empty() { Folded::Unknown } else { v };
+    }
+    fold.values.borrow_mut().insert(def, v);
     v
 }
 
@@ -407,19 +493,17 @@ fn evaluate(sources: &Sources, b: BlockId, i: usize, at: u8, fold: &Fold) -> Opt
         Operand::Int(n) => Some(i64::from(n) as u64),
         _ => None,
     };
-    let value = |o: &Operand| match *o {
-        Operand::Sgpr(x) => folded(sources, b, i, x, fold),
-        _ => wide(o).map(|v| v as u32),
+    let value = |o: &Operand| match sgpr(o) {
+        Some(x) => folded(sources, b, i, x, fold),
+        None => wide(o).map(|v| v as u32),
     };
-    let pair = |o: &Operand| match *o {
-        Operand::Sgpr(x) => {
-            Some(u64::from(folded(sources, b, i, x, fold)?) | u64::from(folded(sources, b, i, x.wrapping_add(1), fold)?) << 32)
-        }
-        _ => wide(o),
+    let pair = |o: &Operand| match sgpr(o) {
+        Some(x) => Some(u64::from(folded(sources, b, i, x, fold)?) | u64::from(folded(sources, b, i, x.wrapping_add(1), fold)?) << 32),
+        None => wide(o),
     };
-    let half = |d: &Operand, v: u64| match *d {
-        Operand::Sgpr(d) if at == d => Some(v as u32),
-        Operand::Sgpr(d) if at == d.wrapping_add(1) => Some((v >> 32) as u32),
+    let half = |d: &Operand, v: u64| match sgpr(d) {
+        Some(d) if at == d => Some(v as u32),
+        Some(d) if at == d.wrapping_add(1) => Some((v >> 32) as u32),
         _ => None,
     };
     match (inst.op.name(), &inst.fields) {
@@ -447,10 +531,7 @@ fn evaluate(sources: &Sources, b: BlockId, i: usize, at: u8, fold: &Fold) -> Opt
         }
         ("s_mov_b32", Fields::Sop1 { src0, .. }) => value(src0),
         ("s_movk_i32", Fields::Sopk { simm16, .. }) => Some(i32::from(*simm16 as i16) as u32),
-        ("s_mov_b64", Fields::Sop1 { sdst: Operand::Sgpr(d), src0 }) => {
-            let v = wide(src0)?;
-            Some(if at == *d { v as u32 } else { (v >> 32) as u32 })
-        }
+        ("s_mov_b64", Fields::Sop1 { sdst, src0 }) => half(sdst, wide(src0)?),
         ("s_not_b32", Fields::Sop1 { src0, .. }) => Some(!value(src0)?),
         ("s_brev_b32", Fields::Sop1 { src0, .. }) => Some(value(src0)?.reverse_bits()),
         (name, Fields::Sop2 { src0, src1, .. }) => {
@@ -705,6 +786,71 @@ mod tests {
         assert_eq!(constant(&p, 0, end, 24, 4), Some(vec![!0x3092, 0x8000_0000, 0x80FF_F000, 0x300]), "folded from constants");
         assert_eq!(constant(&p, 0, end, 26, 3), None, "loaded");
         assert_eq!(constant(&p, 0, end, 29, 1), None, "made from a loaded value");
+    }
+
+    #[test]
+    fn constants_in_vcc_and_carried_round_loops_by_copies_are_folded() {
+        let mut a = Asm::new();
+        a.sopk("s_movk_i32", Sgpr(104), 0x3092);
+        a.sop2("s_bfm_b32", Sgpr(105), Int(2), Int(22));
+        a.sop1("s_mov_b64", VccLo, Literal(0x1850_0000));
+        a.sopk("s_movk_i32", Sgpr(76), 0x92);
+        a.sop2("s_bfm_b32", Sgpr(77), Int(2), Int(22));
+        a.sop2("s_bfm_b64", Sgpr(78), Int(2), Int(54));
+        a.sop1("s_mov_b32", Sgpr(30), Int(0));
+        a.sop1("s_mov_b32", Sgpr(50), Int(1));
+        a.sop1("s_mov_b32", Sgpr(60), Int(0));
+        let top = a.label();
+        a.place(top);
+        a.sop1("s_mov_b64", Sgpr(88), Sgpr(76));
+        a.sop1("s_mov_b64", Sgpr(90), Sgpr(78));
+        a.sop1("s_mov_b64", Sgpr(76), Sgpr(88));
+        a.sop1("s_mov_b64", Sgpr(78), Sgpr(90));
+        a.sop2("s_add_u32", Sgpr(30), Sgpr(30), Int(1));
+        a.sop1("s_mov_b32", Sgpr(52), Int(2));
+        a.sop1("s_mov_b32", Sgpr(50), Sgpr(52));
+        a.sop2("s_add_u32", Sgpr(61), Sgpr(60), Int(1));
+        a.sop1("s_mov_b32", Sgpr(60), Sgpr(61));
+        a.branch("s_cbranch_scc0", top);
+        a.sop1("s_mov_b32", Sgpr(0), Sgpr(0));
+        let n = native(a.finish());
+        let p = Program::build(&n.code, n.stage, n.wave).unwrap();
+        let p = Sources::new(&p);
+        let last = p.program.blocks.len() as BlockId - 1;
+        let end = p.program.blocks[last as usize].insts.len();
+        assert_eq!(constant(&p, last, end, 104, 4), Some(vec![0x3092, 0xC0_0000, 0x1850_0000, 0]), "dwords in VCC");
+        assert_eq!(constant(&p, last, end, 88, 4), Some(vec![0x92, 0xC0_0000, 0, 0xC0_0000]), "copied round the loop");
+        assert_eq!(constant(&p, last, end, 76, 4), Some(vec![0x92, 0xC0_0000, 0, 0xC0_0000]), "copied back");
+        assert_eq!(constant(&p, last, end, 30, 1), None, "a counter");
+        assert_eq!(constant(&p, last, end, 60, 1), None, "a counter copied back");
+        assert_eq!(constant(&p, last, end, 50, 1), Some(vec![2]), "set in the loop, read after it");
+        assert_eq!(constant(&p, last - 1, 0, 50, 1), None, "1 on entry, 2 round the loop");
+        assert_eq!(constant(&p, last - 1, 0, 76, 2), Some(vec![0x92, 0xC0_0000]), "at the loop's top");
+        assert_eq!(constant(&p, last - 1, 0, 88, 1), None, "unset on the first trip");
+    }
+
+    #[test]
+    fn a_loop_of_copies_that_also_takes_a_loaded_value_folds_to_none() {
+        let mut a = Asm::new();
+        a.sop1("s_mov_b32", Sgpr(70), Int(7));
+        let (top, skip) = (a.label(), a.label());
+        a.place(top);
+        a.sop1("s_mov_b32", Sgpr(71), Sgpr(70));
+        a.sop2("s_add_u32", Sgpr(72), Sgpr(71), Sgpr(70));
+        a.branch("s_cbranch_scc0", skip);
+        a.smem("s_load_dword", 71, 4, 0, None);
+        a.place(skip);
+        a.sop1("s_mov_b32", Sgpr(70), Sgpr(71));
+        a.branch("s_cbranch_scc1", top);
+        a.sop1("s_mov_b32", Sgpr(0), Sgpr(0));
+        let n = native(a.finish());
+        let p = Program::build(&n.code, n.stage, n.wave).unwrap();
+        let p = Sources::new(&p);
+        let last = p.program.blocks.len() as BlockId - 1;
+        let end = p.program.blocks[last as usize].insts.len();
+        assert_eq!(constant(&p, last, end, 70, 1), None);
+        assert_eq!(constant(&p, last, end, 72, 1), None);
+        assert_eq!(constant(&p, 1, 1, 71, 1), None);
     }
 
     #[test]
