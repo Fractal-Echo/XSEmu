@@ -449,6 +449,11 @@ fn classes(sources: &Sources, readers: &Readers, at: (usize, usize), op: Op, m: 
     let found = match op {
         Op::ImageLoad | Op::ImageLoadMip if !m.d16 => used_as(sources, readers, at, m),
         Op::ImageStore if !m.d16 => stored_as(sources, at, m),
+        _ if std::env::var_os("XSEMU_COMPILE_FLOATS").is_some()
+            && (op.name().starts_with("image_sample") || op.name().starts_with("image_gather")) =>
+        {
+            Some(&CLASSES[..1])
+        }
         _ => None,
     };
     found.unwrap_or(&CLASSES)
