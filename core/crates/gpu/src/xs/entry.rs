@@ -84,6 +84,29 @@ pub fn set_title_gdk(edition: u32) {
     TITLE_GDK.store(edition, Ordering::Release);
 }
 
+/// Where an address is in the title's images, as the image's file name and the offset in it (the kernel's
+/// `title::place`), set when a title starts.
+static PLACE: std::sync::OnceLock<fn(u64) -> Option<String>> = std::sync::OnceLock::new();
+
+pub fn set_place(place: fn(u64) -> Option<String>) {
+    let _ = PLACE.set(place);
+}
+
+/// The console's system module that builds ray-tracing acceleration structures, which titles ship beside their
+/// executable and which creates its compute pipelines from programs in its own image.
+const BVH_BUILDER: &str = "xboxbvhbuilder";
+
+/// Whether `at`, a program's bytes, is in the acceleration-structure builder's image: ray-tracing work.
+pub(super) fn in_bvh_builder(at: u64) -> bool {
+    PLACE.get().and_then(|p| p(at)).is_some_and(|place| is_bvh_builder(&place))
+}
+
+/// Whether a place (`file+offset`) is in the acceleration-structure builder.
+fn is_bvh_builder(place: &str) -> bool {
+    let file = place.split('+').next().unwrap_or_default().to_ascii_lowercase();
+    file.strip_suffix(".dll").unwrap_or(&file) == BVH_BUILDER
+}
+
 /// The tables a device asked for as `iid` serves: a title that asks for `ID3D12Device11` was
 /// built with a GDK that has the markers; otherwise its GXDK edition decides.
 fn edition_for(iid: Option<&Guid>, gdk: u32) -> Edition {
@@ -297,6 +320,14 @@ pub(crate) mod tests {
         let gpu = HOST.lock().unwrap_or_else(|e| e.into_inner()).as_ref().expect("made above").gpu.clone();
         let params = CreateDeviceParams { version: 0x0002_0004, ..Default::default() };
         Some(ComPtr::new(Device::new(gpu, params, false, edition).ok()?).into())
+    }
+
+    #[test]
+    fn the_acceleration_structure_builder_is_known_by_its_file_whatever_the_case() {
+        assert!(is_bvh_builder("XboxBvhBuilder.dll+0x1a2b0"));
+        assert!(is_bvh_builder("xboxbvhbuilder+0x10"));
+        assert!(!is_bvh_builder("XboxBvhBuilderHelper.dll+0x10"));
+        assert!(!is_bvh_builder("title.exe+0x10"));
     }
 
     #[test]
