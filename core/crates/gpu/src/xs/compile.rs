@@ -5,13 +5,13 @@
 //! never holds the title's submitting thread. With `gpu.async_pipelines` off, each compile runs in its creation call.
 //!
 //! The pool has `gpu.compile_threads` threads, live: 0 is the PC's hardware threads less [`RESERVE`]. It runs the job
-//! a draw or dispatch is blocked on first, then the ones a skipped draw bound, then the ones a creation call made
-//! ahead, each kind first come first served. Beside them, [`SMALL_LANE`] threads take only jobs judged small
-//! ([`small_code`], [`small_dxil`]) and are never held by the large compiles' memory gate, so a short compile a draw
-//! needs never waits behind minutes-long ones. Plain Rust.
+//! a draw or dispatch is blocked on first, then the ones a skipped draw bound, the one skipped most for its age first,
+//! then the ones a creation call made ahead, first come first served. Beside them, [`SMALL_LANE`] threads take only
+//! jobs judged small ([`small_code`], [`small_dxil`]) and are never held by the large compiles' memory gate, so a short
+//! compile a draw needs never waits behind minutes-long ones. Plain Rust.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Instant;
 
@@ -94,11 +94,32 @@ struct Slot<T> {
     /// The most its job has been needed, as a [`Need`]: what it was submitted with, raised by [`Pending::try_get`]
     /// and [`Pending::get`] while it waits.
     need: AtomicU8,
+    wanted: Arc<Wanted>,
+}
+
+/// How much a job bound by draws and dispatches is wanted among its peers: the calls it kept from running, and its age.
+#[derive(Debug)]
+struct Wanted {
+    skips: AtomicU64,
+    since: Instant,
+}
+
+/// The time waited that counts as much as one skipped draw or dispatch, so a job nothing skips much still comes up.
+const AGING: std::time::Duration = std::time::Duration::from_millis(100);
+
+impl Wanted {
+    fn new() -> Arc<Wanted> {
+        Arc::new(Wanted { skips: AtomicU64::new(0), since: Instant::now() })
+    }
+
+    fn score(&self, now: Instant) -> u64 {
+        self.skips.load(Ordering::Relaxed) + (now.saturating_duration_since(self.since).as_millis() / AGING.as_millis()) as u64
+    }
 }
 
 impl<T> Slot<T> {
     fn new(value: OnceLock<T>, need: Need) -> Self {
-        Slot { value, then: Mutex::new(Vec::new()), need: AtomicU8::new(need as u8) }
+        Slot { value, then: Mutex::new(Vec::new()), need: AtomicU8::new(need as u8), wanted: Wanted::new() }
     }
 
     /// The job's name in the pool's queue.
@@ -137,7 +158,7 @@ impl<T: Send + Sync + 'static> Pending<T> {
             })
         };
         match pool() {
-            Some(pool) => pool.submit(slot.id(), need, small, job),
+            Some(pool) => pool.submit_wanted(slot.id(), need, small, slot.wanted.clone(), job),
             None => job(),
         }
         Pending(slot)
@@ -160,6 +181,7 @@ impl<T: Send + Sync + 'static> Pending<T> {
     pub fn try_get(&self) -> Option<&T> {
         let value = self.0.value.get();
         if value.is_none() {
+            self.0.wanted.skips.fetch_add(1, Ordering::Relaxed);
             self.need(Need::Bound);
         }
         value
@@ -199,11 +221,13 @@ struct Pool {
     target: AtomicUsize,
 }
 
+/// A job waiting, with its slot's id, whether it is judged small and how much it is wanted.
+type Queued = (usize, bool, Arc<Wanted>, Job);
+
 #[derive(Default)]
 struct Queue {
-    /// The jobs waiting, each with its slot's id and whether it is judged small, by [`Need`], each first come first
-    /// served.
-    jobs: [VecDeque<(usize, bool, Job)>; 3],
+    /// The jobs waiting by [`Need`].
+    jobs: [VecDeque<Queued>; 3],
     /// Threads running the pool, and how many should: one past it stops after its job.
     threads: usize,
     target: usize,
@@ -214,17 +238,24 @@ struct Queue {
 }
 
 impl Queue {
-    /// The most needed job, or with `small_only`, the most needed of those judged small.
+    /// The most needed job, or with `small_only`, the most needed of those judged small: of the jobs bound by draws
+    /// and dispatches, the one they skipped most for its age ([`Wanted::score`]); of the others, the first come.
     fn next(&mut self, small_only: bool) -> Option<Job> {
-        self.jobs.iter_mut().rev().find_map(|jobs| {
-            let at = jobs.iter().position(|&(_, small, _)| small || !small_only)?;
-            jobs.remove(at).map(|(_, _, job)| job)
+        let now = Instant::now();
+        self.jobs.iter_mut().enumerate().rev().find_map(|(level, jobs)| {
+            let mut takes = jobs.iter().enumerate().filter(|(_, (_, small, ..))| *small || !small_only);
+            let (at, _) = if level == Need::Bound as usize {
+                takes.max_by_key(|&(i, (_, _, wanted, _))| (wanted.score(now), std::cmp::Reverse(i)))?
+            } else {
+                takes.next()?
+            };
+            jobs.remove(at).map(|(.., job)| job)
         })
     }
 
     /// The jobs waiting judged small.
     fn small(&self) -> usize {
-        self.jobs.iter().map(|jobs| jobs.iter().filter(|&&(_, small, _)| small).count()).sum()
+        self.jobs.iter().map(|jobs| jobs.iter().filter(|(_, small, ..)| *small).count()).sum()
     }
 }
 
@@ -238,8 +269,13 @@ impl Pool {
     }
 
     /// Queues `job`; every thread is woken, since only some may take it.
+    #[cfg(test)]
     fn submit(&self, id: usize, need: Need, small: bool, job: Job) {
-        self.lock().jobs[need as usize].push_back((id, small, job));
+        self.submit_wanted(id, need, small, Wanted::new(), job);
+    }
+
+    fn submit_wanted(&self, id: usize, need: Need, small: bool, wanted: Arc<Wanted>, job: Job) {
+        self.lock().jobs[need as usize].push_back((id, small, wanted, job));
         self.ready.notify_all();
     }
 
@@ -793,6 +829,33 @@ mod tests {
         assert_eq!(pool.lock().small(), 0);
         assert!(take(false) && take(false));
         assert_eq!(*ran.lock().unwrap(), [3, 2, 1, 4]);
+    }
+
+    #[test]
+    fn of_the_jobs_draws_bound_the_one_they_skipped_most_for_its_age_runs_first() {
+        let pool = Pool::new();
+        let ran = Arc::new(Mutex::new(Vec::new()));
+        let now = Instant::now();
+        let wanted = |skips: u64, waited_ms: u64| {
+            Arc::new(Wanted { skips: AtomicU64::new(skips), since: now - std::time::Duration::from_millis(waited_ms) })
+        };
+        for (id, need, small, w) in [
+            (1, Need::Bound, true, wanted(5, 0)),
+            (2, Need::Bound, false, wanted(50, 0)),
+            (3, Need::Bound, true, wanted(0, 2_000)),
+            (4, Need::Ahead, true, wanted(1_000, 0)),
+        ] {
+            let ran = ran.clone();
+            pool.submit_wanted(id, need, small, w, Box::new(move || ran.lock().unwrap().push(id)));
+        }
+        let take = |small_only: bool| pool.lock().next(small_only).map(|job| job()).is_some();
+        assert!(take(true), "the small lane takes the small one skipped most for its age");
+        assert!(take(false) && take(false) && take(false));
+        assert_eq!(
+            *ran.lock().unwrap(),
+            [3, 2, 1, 4],
+            "the small lane took 3 (2 s waited counts 20) before 1 (5 skips); then 2 (50 skips), 1, and what was made ahead last"
+        );
     }
 
     #[test]
