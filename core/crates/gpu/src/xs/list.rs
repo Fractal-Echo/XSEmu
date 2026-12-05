@@ -134,6 +134,10 @@ impl Recorder {
         *r = Recording::default();
         match Segment::open(&self.device, self.kind, &allocator.inner.host) {
             Ok(s) => {
+                if super::probe::target().is_some() {
+                    let gpu = &self.device.inner.gpu.device;
+                    allocator.inner.probes.lock().unwrap_or_else(|e| e.into_inner()).read(gpu, s.list(), super::probe::What::Start);
+                }
                 r.current = Some(s);
                 r.allocator = Some(allocator);
                 r.pipeline = pipeline;
@@ -352,6 +356,17 @@ impl Recorder {
     /// command on a closed list is on the console).
     pub fn record<R>(&self, f: impl FnOnce(&ID3D12GraphicsCommandList) -> R) -> Option<R> {
         self.lock().current.as_ref().map(|s| f(s.list()))
+    }
+
+    /// Under `gpu.probe`, records a read of the watched dword after `op`, which the list just recorded.
+    pub fn probe(&self, op: &'static str) {
+        if super::probe::target().is_none() {
+            return;
+        }
+        let _scope = owner_scope(Owner::GpuObjects);
+        let r = self.lock();
+        let (Some(s), Some(a)) = (r.current.as_ref(), r.allocator.as_ref()) else { return };
+        a.inner.probes.lock().unwrap_or_else(|e| e.into_inner()).read(&self.device.inner.gpu.device, s.list(), super::probe::What::Op(op));
     }
 
     /// Records the UAV clear `views` with `f`: its own descriptors and the resource they view, which the list's
@@ -582,6 +597,7 @@ impl Recorder {
         let call = super::call_times::Call::new(super::call_times::Kind::Dispatch, [program.code.program]);
         let gpu = &self.device.inner.gpu.device;
         allocator.inner.calls.lock().unwrap_or_else(|e| e.into_inner()).around(gpu, l, call, || issue(l, *threads));
+        allocator.inner.probes.lock().unwrap_or_else(|e| e.into_inner()).read(gpu, l, super::probe::What::Call(call));
         Ok(())
     }
 
@@ -701,6 +717,7 @@ impl Recorder {
             issue(l);
             super::call_times::Shape::Draw
         });
+        allocator.inner.probes.lock().unwrap_or_else(|e| e.into_inner()).read(gpu, l, super::probe::What::Call(call));
         Ok(())
     }
 }

@@ -168,6 +168,11 @@ fn kind_name(kind: Kind) -> &'static str {
     }
 }
 
+/// A call as the logs name it: its kind and programs.
+pub fn call_text(c: &Call) -> String {
+    format!("{} {}", kind_name(c.kind), programs_text(c))
+}
+
 fn programs_text(c: &Call) -> String {
     let programs: Vec<String> = c.programs.iter().filter(|p| p.dwords != 0).map(|p| format!("{:016x}/{}", p.id, p.dwords)).collect();
     programs.join("+")
@@ -188,6 +193,12 @@ fn line(sums: BTreeMap<Call, Sum>) -> Option<String> {
     let ns: u64 = sums.values().map(|s| s.ns).sum();
     let mut most: Vec<(Call, Sum)> = sums.into_iter().collect();
     most.sort_by(|a, b| b.1.ns.cmp(&a.1.ns).then(a.0.cmp(&b.0)));
+    if let Some(args) = most.iter().find_map(|(_, s)| match s.longest_shape {
+        Shape::Indirect { args, .. } => Some(args),
+        _ => None,
+    }) {
+        super::probe::follow(args);
+    }
     let named: Vec<String> = most
         .iter()
         .take(SHOWN)

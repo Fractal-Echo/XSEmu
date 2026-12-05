@@ -58,6 +58,7 @@ mod pipeline;
 pub mod pipeline_cache;
 pub mod pipeline_stats;
 pub mod planes;
+pub mod probe;
 #[cfg(windows)]
 mod queue;
 pub mod rawviews;

@@ -397,6 +397,8 @@ pub struct Allocator {
     stamps: Mutex<Stamps>,
     /// Its lists' draws and dispatches timed under `gpu.time_calls`, read at each reset.
     pub calls: Mutex<super::call_times::Timed>,
+    /// Its lists' reads of the dword `gpu.probe` watches, read at each reset.
+    pub probes: Mutex<super::probe::Probes>,
     /// What its lists' `AllocateFromCommandAllocatorX` hands out.
     blocks: Mutex<Blocks>,
     /// Descriptor tables outside the shader-visible heaps its lists bound: the newest by address and kind, and the
@@ -494,6 +496,7 @@ impl Allocator {
             gather: Mutex::default(),
             stamps: Mutex::default(),
             calls: Mutex::default(),
+            probes: Mutex::default(),
             blocks: Mutex::default(),
             loose: Mutex::default(),
             clears: Mutex::default(),
@@ -648,6 +651,11 @@ unsafe extern "system" fn reset(p: This) -> Hresult {
                 unsafe { (*p).inner.stamps.lock().unwrap_or_else(|e| e.into_inner()).used = 0 };
                 // SAFETY: as above.
                 unsafe { (*p).inner.calls.lock().unwrap_or_else(|e| e.into_inner()).harvest() };
+                // SAFETY: as above.
+                unsafe {
+                    let kind = format!("{:?}", (*p).inner.kind);
+                    (*p).inner.probes.lock().unwrap_or_else(|e| e.into_inner()).harvest(&kind)
+                };
                 // SAFETY: as above.
                 unsafe { (*p).inner.blocks.lock().unwrap_or_else(|e| e.into_inner()).rewind() };
                 S_OK
