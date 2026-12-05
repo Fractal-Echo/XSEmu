@@ -19,6 +19,7 @@ use super::pipeline_stats::STATS;
 
 static ASYNC: AtomicBool = AtomicBool::new(false);
 static SKIP: AtomicBool = AtomicBool::new(true);
+static WAIT_COMPUTE: AtomicBool = AtomicBool::new(false);
 static LAZY: AtomicBool = AtomicBool::new(false);
 static SPECIALIZE: AtomicBool = AtomicBool::new(true);
 
@@ -58,6 +59,17 @@ pub fn set_skip(on: bool) {
 
 pub fn skips() -> bool {
     SKIP.load(Ordering::Relaxed)
+}
+
+/// Under [`skips`], dispatches still wait for their pipeline from now on (`gpu.wait_for_compute`), its compile going
+/// first: a skipped dispatch loses what later work in the submit reads (records, counters, indirect arguments), a
+/// skipped draw only pixels.
+pub fn set_wait_compute(on: bool) {
+    WAIT_COMPUTE.store(on, Ordering::Relaxed);
+}
+
+pub fn waits_compute() -> bool {
+    WAIT_COMPUTE.load(Ordering::Relaxed)
 }
 
 /// Compiles on the pool from now on, or in each creation call.
