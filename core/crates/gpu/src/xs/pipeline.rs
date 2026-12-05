@@ -334,6 +334,15 @@ impl PipelineState {
         self.named.get_or_init(|| named)
     }
 
+    /// Whether one of its programs traces rays, or comes from the acceleration-structure builder, worked out once each.
+    fn traces_rays(&self) -> bool {
+        match &self.recipe {
+            Some(Recipe::Compute { program, .. }) => program.traces_rays(),
+            Some(Recipe::Graphics(r)) => r.stages.programs.iter().any(|(_, s)| s.traces_rays()),
+            None => false,
+        }
+    }
+
     /// What each of its root signature's parameters spans as a descriptor table; nothing without one.
     pub fn table_spans(&self) -> &[Option<TableSpan>] {
         self.root_signature.as_ref().map_or(&[], |r| &r.inner.tables)
@@ -360,6 +369,12 @@ impl PipelineState {
             if let Some(built) = self.built.get() {
                 named_when_built(built, &self.name);
             }
+        }
+        if !self.device.inner.raytracing && self.traces_rays() {
+            if first {
+                rays_off();
+            }
+            return Err((compile::RAYS_OFF, "its programs trace rays, and gpu.raytracing is off".into()));
         }
         let built = match self.shape(read)? {
             Some(shape) => self.variant(shape),
