@@ -305,6 +305,13 @@ impl Recorder {
         for t in &r.transitions {
             t.apply();
         }
+        if !r.known.is_empty() && !self.device.inner.unapplied_remaps.wait(super::labels::LIMIT) {
+            super::failures::failed(
+                E_FAIL,
+                "ExecuteCommandLists (a queued page remap wasn't applied in time; known runs checked against the mapping before it)",
+                || format!("{:?}", super::labels::LIMIT),
+            );
+        }
         self.device.inner.bindless.recheck(&mut r.known);
         if r.current.is_none() {
             return Ok(Batch::Closed(r.closed.clone()));

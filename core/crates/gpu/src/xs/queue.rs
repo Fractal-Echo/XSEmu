@@ -306,15 +306,18 @@ fn run(host: &ID3D12CommandQueue, timer: &mut Option<Timer>, idle: &mut Idle, op
             if r.state.load(Ordering::Acquire) == CANCELLED {
                 return;
             }
-            let drained = idle.wait(host);
             let Some(done) = &r.done else {
-                if !drained {
-                    failures::failed(E_FAIL, r.site, || {
-                        format!(
-                            "the queue's work before the remap didn't finish in {:?}; remapped anyway, the queue runs on",
-                            labels::LIMIT
-                        )
-                    });
+                let _applied = Applied(&r.device);
+                let mut said = false;
+                while !idle.wait(host) {
+                    if crate::removed::check(&idle.device) {
+                        return;
+                    }
+                    if !std::mem::replace(&mut said, true) {
+                        failures::failed(E_FAIL, r.site, || {
+                            format!("the queue's work before the remap didn't finish in {:?}; the remap waits for it", labels::LIMIT)
+                        });
+                    }
                 }
                 match apply(&r) {
                     Remapped::Refused(RemapError::Unavailable) => {
@@ -325,7 +328,7 @@ fn run(host: &ID3D12CommandQueue, timer: &mut Option<Timer>, idle: &mut Idle, op
                 };
                 return;
             };
-            if !drained {
+            if !idle.wait(host) {
                 let _ = done.send(Remapped::Busy);
                 return;
             }
@@ -334,6 +337,15 @@ fn run(host: &ID3D12CommandQueue, timer: &mut Option<Timer>, idle: &mut Idle, op
             }
             let _ = done.send(apply(&r));
         }
+    }
+}
+
+/// Counts a queued remap as applied, or dropped, when it goes.
+struct Applied<'a>(&'a ComPtr<Device>);
+
+impl Drop for Applied<'_> {
+    fn drop(&mut self) {
+        self.0.inner.unapplied_remaps.done();
     }
 }
 
@@ -607,6 +619,7 @@ fn remap(q: &Queue, site: &'static str, batches: &[(u64, Vec<Range>)], pool: u64
     let remap = *q.device.inner.remap.lock().unwrap_or_else(|e| e.into_inner());
     let state = Arc::new(AtomicU8::new(PENDING));
     if q.device.inner.queued_remaps.load(Ordering::Relaxed) {
+        q.device.inner.unapplied_remaps.add();
         q.send(Op::Remap(Remapping { remaps, remap, device: q.device.clone(), state, done: None, site }));
         return S_OK;
     }
