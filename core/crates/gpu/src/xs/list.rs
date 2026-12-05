@@ -354,6 +354,23 @@ impl Recorder {
         self.lock().current.as_ref().map(|s| f(s.list()))
     }
 
+    /// Under `gpu.probe`, records a read of the watched dword after `op`, which the list just recorded.
+    pub fn probe(&self, op: &'static str) {
+        if super::probe::target().is_none() {
+            return;
+        }
+        let _scope = owner_scope(Owner::GpuObjects);
+        let r = self.lock();
+        let (Some(s), Some(a)) = (r.current.as_ref(), r.allocator.as_ref()) else { return };
+        let dma = a.inner.kind == super::allocator::Kind::Dma;
+        a.inner.probes.lock().unwrap_or_else(|e| e.into_inner()).after(
+            &self.device.inner.gpu.device,
+            s.list(),
+            dma,
+            super::probe::What::Op(op),
+        );
+    }
+
     /// Records the UAV clear `views` with `f`: its own descriptors and the resource they view, which the list's
     /// allocator then holds until its reset; with no recording list, gives the descriptors straight back. Whether it
     /// was recorded.
@@ -582,6 +599,12 @@ impl Recorder {
         let call = super::call_times::Call::new(super::call_times::Kind::Dispatch, [program.code.program]);
         let gpu = &self.device.inner.gpu.device;
         allocator.inner.calls.lock().unwrap_or_else(|e| e.into_inner()).around(gpu, l, call, || issue(l, *threads));
+        allocator.inner.probes.lock().unwrap_or_else(|e| e.into_inner()).after(
+            gpu,
+            l,
+            allocator.inner.kind == super::allocator::Kind::Dma,
+            super::probe::What::Call(call),
+        );
         Ok(())
     }
 
@@ -701,6 +724,12 @@ impl Recorder {
             issue(l);
             super::call_times::Shape::Draw
         });
+        allocator.inner.probes.lock().unwrap_or_else(|e| e.into_inner()).after(
+            gpu,
+            l,
+            allocator.inner.kind == super::allocator::Kind::Dma,
+            super::probe::What::Call(call),
+        );
         Ok(())
     }
 }

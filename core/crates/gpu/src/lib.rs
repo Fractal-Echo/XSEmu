@@ -67,6 +67,14 @@ pub const SETTINGS: &[Def] = &[
         apply: Apply::Restart,
     },
     Def {
+        id: "gpu.probe",
+        group: "GPU",
+        label: "Watch one dword of title memory",
+        help: "Diagnostics: read one dword of title memory back after every draw, dispatch, copy, UAV clear, query resolve and immediate write, on every queue, and with gpu.activity on log every 10 seconds how often it went up and down and after which calls. 0 is off, 1 follows the arguments of the indirect dispatch that took the most GPU time (with gpu.time_calls), anything else is the dword's title GPU address. Costs a global barrier and a copy a call.",
+        kind: Kind::Int { min: 0, max: 1 << 47, default: 0, unit: "" },
+        apply: Apply::Restart,
+    },
+    Def {
         id: "gpu.capture_shaders",
         group: "GPU",
         label: "Capture shaders",

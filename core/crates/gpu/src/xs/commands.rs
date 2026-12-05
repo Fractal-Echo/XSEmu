@@ -492,6 +492,7 @@ unsafe extern "system" fn clear_uav_uint(
     if !recorded {
         failures::failed(E_NOTIMPL, "ClearUnorderedAccessViewUint", || format!("view at {gpu:#x}: no recording list; skipped"));
     }
+    rec(p).probe("ClearUnorderedAccessViewUint");
 }
 
 /// `ClearUnorderedAccessViewFloat`, as [`clear_uav_uint`].
@@ -517,6 +518,7 @@ unsafe extern "system" fn clear_uav_float(
     if !recorded {
         failures::failed(E_NOTIMPL, "ClearUnorderedAccessViewFloat", || format!("view at {gpu:#x}: no recording list; skipped"));
     }
+    rec(p).probe("ClearUnorderedAccessViewFloat");
 }
 
 unsafe extern "system" fn clear_dsv(
@@ -553,6 +555,7 @@ unsafe extern "system" fn copy_buffer_region<T: List>(
             unsafe { l.CopyBufferRegion(d, *d_at, s, *s_at, *n) };
         }
     });
+    rec(p).probe("CopyBufferRegion");
 }
 
 /// The console's copy location: the PC's layout, its resource the console's object.
@@ -651,6 +654,7 @@ unsafe extern "system" fn copy_texture_region<T: List>(
     let (Some(d), Some(s)) = (location(dst), location(src)) else { return };
     // SAFETY: live host resources; the title's box, or null.
     rec(p).record(|l| unsafe { l.CopyTextureRegion(&d, x, y, z, &s, (!area.is_null()).then_some(area)) });
+    rec(p).probe("CopyTextureRegion");
 }
 
 /// Whether a copy between `d` and `s` is one the host can't make, logged at `site`: a texture stored in another
@@ -694,6 +698,7 @@ unsafe extern "system" fn copy_resource<T: List>(p: *mut Com<T>, dst: *mut c_voi
     if d_at == 0 && s_at == 0 && dr.whole() && sr.whole() {
         // SAFETY: live host resources.
         rec(p).record(|l| unsafe { l.CopyResource(d, s) });
+        rec(p).probe("CopyResource");
         return;
     }
     let copies = buffer_copies(dr, 0, sr, 0, dr.desc.Width);
@@ -703,6 +708,7 @@ unsafe extern "system" fn copy_resource<T: List>(p: *mut Com<T>, dst: *mut c_voi
             unsafe { l.CopyBufferRegion(d, *d_at, s, *s_at, *n) };
         }
     });
+    rec(p).probe("CopyResource");
 }
 
 unsafe extern "system" fn copy_resource_x(p: *mut Com<GraphicsList>, dst: *mut c_void, src: *mut c_void, _flags: u32) {
@@ -821,6 +827,7 @@ unsafe extern "system" fn resolve_query_data<T: List>(
     let Some((d, d_at, _)) = pieces.into_iter().next() else { return };
     // SAFETY: a live host query heap and buffer.
     rec(p).record(|l| unsafe { l.ResolveQueryData(h, host, first, count, &d, d_at) });
+    rec(p).probe("ResolveQueryData");
 }
 
 /// `SetPredication(buffer, offset, op)`: draws and dispatches skip while the 64-bit value there is
@@ -913,6 +920,7 @@ fn write_value<T: List>(p: *mut Com<T>, site: &'static str, address: u64, value:
         // SAFETY: parameters and modes of `n` entries, alive for the call.
         unsafe { l2.WriteBufferImmediate(n, params.as_ptr(), Some(modes.as_ptr())) };
     });
+    rec.probe(site);
 }
 
 /// `Write32BitValueBottomOfPipeX(address, value, flush, flags)`: after all the work before it.
