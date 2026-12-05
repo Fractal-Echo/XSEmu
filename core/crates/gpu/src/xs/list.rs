@@ -321,7 +321,7 @@ impl Recorder {
             if !check.holds(|at| bindless.heap_word(at)) && !pipeline.inner.volatile_changed.swap(true, Ordering::Relaxed) {
                 super::failures::failed(
                     E_NOTIMPL,
-                    "ExecuteCommandLists (a V# in a volatile table changed after a draw or dispatch built for it was recorded; its pipeline reads volatile V#s as it runs from now on)",
+                    "ExecuteCommandLists (a V# in a volatile table changed after a draw or dispatch built for it was recorded; that work reaches nothing through it, and its pipeline reads volatile V#s as it runs from now on)",
                     || format!("{:#x}", check.at),
                 );
             }
@@ -594,6 +594,7 @@ impl Recorder {
         };
         let Some(pipeline) = pipeline else { return Err((E_INVALIDARG, "no pipeline is set".into())) };
         let pso = &pipeline.inner;
+        let _scope = owner_scope(Owner::GpuObjects);
         let (runs, words) = (RefCell::new(Vec::new()), RefCell::new(Vec::new()));
         let (programs, host) = pso.bind(&|layout, places, pairs| self.known(true, pso, layout, places, pairs, &runs, &words))?;
         let Programs::Compute { program, threads } = programs else {

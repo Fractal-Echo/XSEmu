@@ -1017,9 +1017,16 @@ fn buffers_read_from_a_table_translate_for_the_words_a_bind_read() {
     assert_eq!(known.buffer_word3.len(), 5, "{known:?}");
     assert_eq!(known.buffer_runs.iter().map(|(_, k)| *k).collect::<Vec<_>>(), [0, 1, 2], "the raw V#s: {known:?}");
     let generic = crate::translate::translate_dumping(&native, &case.dump).unwrap();
-    let words = Known { buffer_runs: Vec::new(), ..known.clone() };
-    let words = crate::translate::translate_dumping_known(&native, &case.dump, &words).unwrap();
+    let words = crate::translate::translate_dumping_known(&native, &case.dump, &words_known(&known)).unwrap();
     let specialized = case.translate().unwrap();
+    let guarded = Known { buffer_guarded: known.buffer_word3.iter().map(|&(p, _)| p).collect(), ..words_known(&known) };
+    let guarded = crate::translate::translate_dumping_known(&native, &case.dump, &guarded).unwrap();
+    assert!(
+        guarded.container.len() * 10 < generic.container.len() * 9,
+        "guarded words stay specialized: {} bytes, {} generic",
+        guarded.container.len(),
+        generic.container.len()
+    );
     eprintln!(
         "{} bytes of DXIL specialized with known runs, {} with words alone, {} generic",
         specialized.container.len(),
@@ -1033,6 +1040,10 @@ fn buffers_read_from_a_table_translate_for_the_words_a_bind_read() {
         specialized.container.len(),
         generic.container.len()
     );
+}
+
+fn words_known(known: &Known) -> Known {
+    Known { buffer_runs: Vec::new(), ..known.clone() }
 }
 
 /// The per-operation tally counts each lowered operation and the instructions it became.

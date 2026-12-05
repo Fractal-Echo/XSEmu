@@ -30,7 +30,7 @@ impl Ctx<'_, '_> {
         if slot == SCC || slot == super::pixel::VALID { self.t.i1 } else { self.t.i32 }
     }
 
-    fn read(&mut self, slot: Slot, block: usize) -> Value {
+    pub(super) fn read(&mut self, slot: Slot, block: usize) -> Value {
         let mut chain = Vec::new();
         let mut at = block;
         let v = loop {

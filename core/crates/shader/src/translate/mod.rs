@@ -47,7 +47,7 @@ mod vertex;
 
 pub use rect::{quad_gs, rect_gs};
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::container::native::{ExportFormat, RootType};
 use crate::container::{HwStage, NativeProgram, StageIo, Wave};
@@ -219,12 +219,18 @@ pub struct BufferPlace {
 /// (its known word 3 says OOB_SELECT 3 and it has no index, or OOB_SELECT 0 and no SGPR offset) reads the entry's
 /// views instead of the directory.
 ///
+/// `buffer_guarded` names the places whose V# the binder read from a volatile table, which the title may change until
+/// the list runs: an access there checks the V#'s word 3 as it runs against the one the build was written for, and
+/// where they differ reaches nothing (its range taken as empty), as a draw whose build isn't ready is dropped. A
+/// guarded place takes no known run.
+///
 /// `images_apart` says the binder found every pair of [`image_pairs`] at two different descriptors, so an image read
 /// beside a store reads its own view and the write view's copy of it (software filtering for a sample) isn't written.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Known {
     pub buffer_word3: Vec<(BufferPlace, u32)>,
     pub buffer_runs: Vec<(BufferPlace, u8)>,
+    pub buffer_guarded: Vec<BufferPlace>,
     pub images_apart: bool,
 }
 
@@ -412,8 +418,11 @@ fn translate_with(
         .collect();
     let known_runs: HashMap<(usize, usize), u8> = buffers_at(&sources, native)
         .into_iter()
+        .filter(|(_, place)| !known.buffer_guarded.contains(place))
         .filter_map(|(at, place)| known.buffer_runs.iter().find(|(p, _)| *p == place).map(|&(_, k)| (at, k)))
         .collect();
+    let guarded: HashSet<(usize, usize)> =
+        buffers_at(&sources, native).into_iter().filter(|(_, place)| known.buffer_guarded.contains(place)).map(|(at, _)| at).collect();
     constant_tables.sort_unstable_by_key(|t| t.entry);
     let sampler_slots = images.values().flat_map(|b| match &b.sampler {
         Some(images::SamplerAt::Heap(place)) => place.slots(),
@@ -440,6 +449,7 @@ fn translate_with(
         cx.dump = dump.to_vec();
         cx.known_word3 = known_word3;
         cx.known_runs = known_runs;
+        cx.guarded = guarded;
         #[cfg(any(test, feature = "testing"))]
         {
             cx.lowered = crate::testing::accesses::tallying().then(Vec::new);
@@ -753,6 +763,10 @@ pub(crate) struct Ctx<'m, 'p> {
     known: Option<(Slot, u32)>,
     /// The `Bindings::known_runs` entry of each buffer access (block, instruction) whose V#'s range is in one run.
     known_runs: HashMap<(usize, usize), u8>,
+    /// The buffer accesses (block, instruction) whose known word 3 is checked as the program runs ([`Known::buffer_guarded`]).
+    guarded: HashSet<(usize, usize)>,
+    /// Whether the current buffer access is one of them.
+    guard: bool,
     /// The known run the current buffer access reads instead of the directory.
     pub(super) known_run: Option<u8>,
     pub b: Builder<'m>,
@@ -889,6 +903,8 @@ impl<'m, 'p> Ctx<'m, 'p> {
             known_word3: HashMap::new(),
             known: None,
             known_runs: HashMap::new(),
+            guarded: HashSet::new(),
+            guard: false,
             known_run: None,
             memory: None,
             dump: Vec::new(),
@@ -1302,6 +1318,7 @@ impl<'m, 'p> Ctx<'m, 'p> {
             Fields::Buf(b) if matches!(inst.op.format(), Format::Mubuf | Format::Mtbuf) => {
                 let word3 = self.known_word3.get(&(self.cur, self.index)).copied();
                 self.known = word3.map(|w| (Slot::from(b.srsrc) + 3, w));
+                self.guard = word3.is_some() && self.guarded.contains(&(self.cur, self.index));
                 let bounded = |w: u32| match w >> 28 & 3 {
                     3 => !b.idxen,
                     0 => matches!(b.soffset, Operand::Null | Operand::Int(0)),
@@ -1311,6 +1328,7 @@ impl<'m, 'p> Ctx<'m, 'p> {
                 let lowered = self.per_lane(|cx| memory::buffer(cx, inst.op, b));
                 self.known = None;
                 self.known_run = None;
+                self.guard = false;
                 lowered
             }
             Fields::Flat(f) if inst.op.format() == Format::Global => self.per_lane(|cx| memory::global(cx, inst.op, f)),
