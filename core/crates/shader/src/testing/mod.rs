@@ -114,6 +114,12 @@ pub(crate) fn tally_kinds(m: &crate::dxil::Module, body: &crate::dxil::module::B
     *k.entry(format!("{when}blocks")).or_default() += body.blocks.len() as u64;
 }
 
+pub(crate) static INSTANCES: std::sync::Mutex<Vec<(String, u64)>> = std::sync::Mutex::new(Vec::new());
+
+pub fn take_instances() -> Vec<(String, u64)> {
+    std::mem::take(&mut *INSTANCES.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
 pub fn take_kinds() -> Vec<(String, u64)> {
     let k = std::mem::take(&mut *KINDS.lock().unwrap_or_else(|e| e.into_inner()));
     let mut v: Vec<_> = k.into_iter().collect();

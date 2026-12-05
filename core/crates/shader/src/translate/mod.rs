@@ -1136,7 +1136,11 @@ impl<'m, 'p> Ctx<'m, 'p> {
             if let Some(before) = before {
                 let mut costs = crate::testing::OP_COSTS.lock().unwrap_or_else(|e| e.into_inner());
                 let c = costs.entry(inst.op.name()).or_default();
-                *c = (c.0 + 1, c.1 + self.b.emitted().saturating_sub(before) as u64);
+                let cost = self.b.emitted().saturating_sub(before) as u64;
+                *c = (c.0 + 1, c.1 + cost);
+                if cost >= 300 {
+                    crate::testing::INSTANCES.lock().unwrap_or_else(|e| e.into_inner()).push((format!("b{i}:{index} {inst}"), cost));
+                }
             }
             if let Err(e) = lowered {
                 self.refused.add(e);

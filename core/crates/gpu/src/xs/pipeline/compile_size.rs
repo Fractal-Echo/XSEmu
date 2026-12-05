@@ -10,9 +10,13 @@ use xsemu_shader::translate::Known;
 fn compile_size() {
     let Some(list) = std::env::var_os("XSEMU_COMPILE_LIST") else { return };
     let big: usize = std::env::var("XSEMU_SIZE_KIB").ok().and_then(|n| n.parse().ok()).unwrap_or(150) * 1024;
+    let only: Vec<usize> = std::env::var("XSEMU_SIZE_ONLY").unwrap_or_default().split(',').filter_map(|n| n.trim().parse().ok()).collect();
     let list = std::fs::read_to_string(list).expect("the list");
     let mut sizes = Vec::new();
     for (n, path) in list.lines().filter(|l| !l.trim().is_empty()).enumerate() {
+        if !only.is_empty() && !only.contains(&n) {
+            continue;
+        }
         let Ok(file) = std::fs::read(path.trim()) else { continue };
         let Ok(Pipeline::Compute { registers, metadata, code }) = Pipeline::decode(&file) else { continue };
         let Ok(native) = serialized::compute(registers, metadata, code) else { continue };
@@ -20,11 +24,13 @@ fn compile_size() {
         xsemu_shader::testing::set_op_costs(true);
         let _ = xsemu_shader::testing::take_op_costs();
         let _ = xsemu_shader::testing::take_kinds();
+        let _ = xsemu_shader::testing::take_instances();
         let place = &mut |_: &[u32; 4]| Some(0u32);
         let t = xsemu_shader::cache::translate(&native, None, &[], place, &Known::default());
         xsemu_shader::testing::set_op_costs(false);
         let ops = xsemu_shader::testing::take_op_costs();
         let kinds = xsemu_shader::testing::take_kinds();
+        let instances = xsemu_shader::testing::take_instances();
         let Ok(t) = t else { continue };
         let total = |pre: bool| -> u64 {
             kinds
@@ -58,6 +64,9 @@ fn compile_size() {
             }
             for (k, c) in kinds.iter().filter(|k| k.0.starts_with("pre ")).take(12) {
                 println!("  kind {k}: {c}");
+            }
+            for (text, c) in instances.iter().take(60) {
+                println!("  inst {c}: {text}");
             }
         }
     }
