@@ -1760,13 +1760,13 @@ pub const BACKING_NAMES: [&str; 12] = [
 pub static DIAG_MADE: AtomicI64 = AtomicI64::new(0);
 pub static DIAG_OWN: AtomicI64 = AtomicI64::new(0);
 pub static DIAG_LAZY: AtomicI64 = AtomicI64::new(0);
-pub fn diag_refs() -> [u64; 4] {
-    let mut out = [0u64; 4];
+pub fn diag_refs() -> [u64; 5] {
+    let mut out = [0u64; 5];
     if let Some(live) = LIVE.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
         for &p in live.values() {
             // SAFETY: a live object's header (diagnostics); its drop removes it from LIVE under this lock first.
             let refs = unsafe { (*((p + 12) as *const AtomicU32)).load(Ordering::Relaxed) };
-            out[(refs.max(1) as usize - 1).min(3)] += 1;
+            out[(refs as usize).min(4)] += 1;
         }
     }
     out
