@@ -723,7 +723,8 @@ pub(super) fn lower(cx: &mut Ctx<'_, '_>, op: Op, m: &Mimg) -> Result<()> {
                         let filter = Filter::read(cx, m.ssamp);
                         let against = reference.filter(|_| compared).map(|r| Against::read(cx, m, r));
                         let mip = gather_mip(cx, view, address[coords]);
-                        gathered_loaded(cx, view, &filter, at, m.dim, channel, Texels::Level(mip), against.as_ref(), float)
+                        let word3 = cx.get(Slot::from(m.srsrc) + 3);
+                        gathered_loaded(cx, view, &filter, at, m.dim, channel, Texels::Level(mip, word3), against.as_ref(), float)
                     }
                     (true, true) => never_or_compared(cx, m.ssamp, |cx| gathered(cx, view, sampler, at, offsets, channel, reference, true)),
                     (false, _) => gathered(cx, view, sampler, at, offsets, channel, None, float),
@@ -1337,11 +1338,12 @@ fn texture_load(cx: &mut Ctx<'_, '_>, view: Value, mip: Value, at: &[Value], flo
 }
 
 /// Where [`gathered_loaded`] loads its texels from: a write view, whose one level holds the channels in the console's
-/// order (DST_SEL in T# word 3 picks them), or level `mip` of a read view, whose channels the view already orders.
+/// order (DST_SEL in T# word 3 picks them, of a texel or the border colour), or level `mip` of a read view, whose
+/// channels the view already orders, so DST_SEL (in the T# word 3 given) picks the border colour's alone.
 #[derive(Clone, Copy)]
 enum Texels {
     Written(Value),
-    Level(Value),
+    Level(Value, Value),
 }
 
 /// Why a gather at a level other than 0 is refused: a cube's, one with texel offsets, or one from an image a store may
@@ -1418,7 +1420,7 @@ fn gathered_loaded(
     let undef = cx.b.module.undef(cx.t.i32);
     let mip = match texels {
         Texels::Written(_) => undef,
-        Texels::Level(mip) => mip,
+        Texels::Level(mip, _) => mip,
     };
     let taps = taps(cx, view, f, true, c, dim, mip);
     let border: Vec<Value> = border_colour(cx, f)
@@ -1430,13 +1432,21 @@ fn gathered_loaded(
         .map(|(at, inside, _)| {
             let at: Vec<Value> = (0..3).map(|i| at.get(i).copied().unwrap_or(undef)).collect();
             let texel = texture_load(cx, view, mip, &at, float);
-            let texel: Vec<Value> = match inside {
-                Some(inside) => texel.iter().zip(&border).map(|(&t, &b)| cx.b.select(*inside, t, b)).collect(),
-                None => texel,
-            };
             match texels {
-                Texels::Written(word3) => select(cx, word3, channel, &texel, float),
-                Texels::Level(_) => texel[channel as usize],
+                Texels::Written(word3) => {
+                    let texel: Vec<Value> = match inside {
+                        Some(inside) => texel.iter().zip(&border).map(|(&t, &b)| cx.b.select(*inside, t, b)).collect(),
+                        None => texel,
+                    };
+                    select(cx, word3, channel, &texel, float)
+                }
+                Texels::Level(_, word3) => match inside {
+                    Some(inside) => {
+                        let border = select(cx, word3, channel, &border, float);
+                        cx.b.select(*inside, texel[channel as usize], border)
+                    }
+                    None => texel[channel as usize],
+                },
             }
         })
         .collect();
