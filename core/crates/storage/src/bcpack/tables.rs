@@ -38,6 +38,14 @@ pub(crate) struct Model {
     pub(crate) freq: [u32; BUCKETS],
     /// Cumulative frequency where each bucket begins; `SCALE` for buckets the model lacks.
     pub(crate) start: [u32; BUCKETS],
+    /// `ceil(2^32 / freq)` per bucket after the first, so a slot's offset in its bucket is a
+    /// multiply and a shift, exact for the 16-bit slots and frequencies; 0 for bucket 0 and the
+    /// buckets the model lacks.
+    pub(crate) reciprocal: [u64; BUCKETS],
+    /// The frequency and first slot of each bucket's symbols: slot 0 belongs to no symbol, so
+    /// symbol 0 owns slots `1 .. freq[0]`.
+    pub(crate) symbol_freq: [u32; BUCKETS],
+    pub(crate) symbol_start: [u32; BUCKETS],
 }
 
 pub struct Tables {
@@ -99,6 +107,11 @@ impl Tables {
                     return Err(Error::TableModel(index));
                 }
                 model.start[b] = total;
+                if b > 0 {
+                    model.reciprocal[b] = (1u64 << 32).div_ceil(u64::from(model.freq[b]));
+                }
+                (model.symbol_freq[b], model.symbol_start[b]) =
+                    if b == 0 { (model.freq[0].wrapping_sub(1), 1) } else { (model.freq[b], total) };
                 total += model.freq[b] << b.saturating_sub(1);
             }
             if total != SCALE {

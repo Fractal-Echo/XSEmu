@@ -27,20 +27,16 @@ const STUCK_ROUNDS: u32 = 4;
 
 impl Model {
     /// Decodes one symbol from `state`, returning it and the next state.
-    fn decode(&self, state: u32) -> (u8, u32) {
+    pub(crate) fn decode(&self, state: u32) -> (u8, u32) {
         let slot = state & (SCALE - 1);
-        let bucket = self.start[1..].iter().take_while(|&&s| s <= slot).count();
-        let (symbol, freq, cumulative) = match bucket {
-            // Slot 0 belongs to no symbol: symbol 0 owns slots 1 .. freq[0].
-            0 => (0, self.freq[0].wrapping_sub(1), 1),
-            b => {
-                let freq = self.freq[b];
-                let offset = (slot - self.start[b]) / freq;
-                ((1 << (b - 1)) + offset, freq, self.start[b] + offset * freq)
-            }
-        };
+        // The starts rise and the missing buckets start at SCALE, past every slot.
+        let b: usize = self.start[1..].iter().map(|&s| usize::from(s <= slot)).sum();
+        // Bucket 0's reciprocal is 0, so its offset is 0 whatever the slot.
+        let offset = ((u64::from(slot.wrapping_sub(self.start[b])) * self.reciprocal[b]) >> 32) as u32;
+        let freq = self.symbol_freq[b];
+        let cumulative = self.symbol_start[b].wrapping_add(offset.wrapping_mul(freq));
         let next = (state >> 16).wrapping_mul(freq).wrapping_sub(cumulative).wrapping_add(slot);
-        (symbol as u8, next)
+        (((1u32 << b >> 1) + offset) as u8, next)
     }
 }
 
@@ -67,8 +63,6 @@ struct Lane {
     wants_byte: bool,
     byte: Option<u8>,
     symbol: Option<u8>,
-    /// Skips its next step: it was refused a byte or its symbol is ahead of the block.
-    held: bool,
     /// Symbols it has still to give for the whole stream.
     budget: usize,
     /// Zero bytes put back at the end of a fragment that clears its state (at most 2).
@@ -93,16 +87,14 @@ impl Lane {
             self.read_framing(b);
             return;
         }
-        let mut state = self.state;
-        if state < STATE_FLOOR
-            && let Some(b) = self.byte.take()
-        {
-            self.remaining = self.remaining.wrapping_sub(1);
-            state = state << 8 | u32::from(b);
-        }
+        // Taking the byte is as likely as not, so it is selected rather than branched on.
+        let take = (self.state < STATE_FLOOR) & self.byte.is_some();
+        let mut state = if take { self.state << 8 | u32::from(self.byte.unwrap_or(0)) } else { self.state };
+        self.remaining = self.remaining.wrapping_sub(u32::from(take));
+        self.byte = self.byte.filter(|_| !take);
         // A fragment that clears its state may leave out up to two zero bytes at its end; they
         // are put back here, not taken from the input, which is the next lane's.
-        if self.clear_state && self.remaining == 0 {
+        if self.remaining == 0 && self.clear_state {
             while state != 0 && state < STATE_FLOOR && self.zeros < 2 {
                 state <<= 8;
                 self.zeros += 1;
@@ -176,39 +168,58 @@ pub(crate) fn decode(
     for (lane, &w) in lanes.iter_mut().zip(widths) {
         *lane = Lane::new(w, blocks * per);
     }
-    let all_delivered = (1u32 << widths.len()) - 1;
+    let all = (1u32 << widths.len()) - 1;
+    // The lanes as bits: held this round, asking for a byte, holding a decoded symbol, and
+    // delivered for the current block.
+    let mut held = 0u32;
+    let mut wants = all;
+    let mut decoded = 0u32;
     let mut delivered = 0u32;
     let mut stuck = 0;
     for symbol_index in 0..blocks * per {
         let at = symbol_index / per * record + symbol_index % per;
-        while delivered != all_delivered {
-            let mut taken = 0;
-            let mut progressed = false;
-            for (j, lane) in lanes.iter_mut().enumerate() {
+        while delivered != all {
+            let mut stepping = all & !held;
+            while stepping != 0 {
+                let j = stepping.trailing_zeros() as usize;
+                stepping &= stepping - 1;
+                let lane = &mut lanes[j];
+                lane.step(&tables.models[..]);
                 let bit = 1 << j;
-                let refused = taken >= BYTES_PER_ROUND;
-                if !lane.held {
-                    lane.step(&tables.models[..]);
-                }
-                let ahead = lane.symbol.is_some() && delivered & bit != 0;
-                if lane.wants_byte
-                    && !ahead
-                    && !refused
-                    && let Some(b) = next_byte(j)
-                {
-                    lane.byte = Some(b);
+                wants = if lane.wants_byte { wants | bit } else { wants & !bit };
+                decoded = if lane.symbol.is_some() { decoded | bit } else { decoded & !bit };
+            }
+            // In lane order, the lanes that ask and aren't ahead take a byte each, at most
+            // BYTES_PER_ROUND; every lane after the one that took the last is refused.
+            let ahead = decoded & delivered;
+            let mut asking = wants & !ahead;
+            let mut taken = 0;
+            let mut refused = 0u32;
+            while asking != 0 {
+                let j = asking.trailing_zeros() as usize;
+                asking &= asking - 1;
+                if let Some(b) = next_byte(j) {
+                    lanes[j].byte = Some(b);
                     taken += 1;
-                }
-                lane.held = (lane.wants_byte && refused) || ahead;
-                if !lane.held
-                    && let Some(s) = lane.symbol.take()
-                {
-                    records[at + j * per] = s;
-                    delivered |= bit;
-                    progressed = true;
+                    if taken == BYTES_PER_ROUND {
+                        refused = all & !((2u32 << j) - 1);
+                        break;
+                    }
                 }
             }
-            if delivered == all_delivered {
+            held = (wants & refused) | ahead;
+            let mut giving = decoded & !held;
+            let progressed = giving != 0;
+            while giving != 0 {
+                let j = giving.trailing_zeros() as usize;
+                giving &= giving - 1;
+                if let Some(s) = lanes[j].symbol.take() {
+                    records[at + j * per] = s;
+                }
+            }
+            delivered |= decoded & !held;
+            decoded &= held;
+            if delivered == all {
                 break;
             }
             stuck = if taken > 0 || progressed { 0 } else { stuck + 1 };

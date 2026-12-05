@@ -40,14 +40,44 @@ pub(crate) fn back_references(record: &[u8], split: bool) -> (usize, usize) {
     (usize::from(index.wrapping_add(diff)), usize::from(index))
 }
 
+/// Each byte's bits spread onto the even bits of 16.
+const SPREAD: [u16; 256] = {
+    let mut t = [0u16; 256];
+    let mut v = 0;
+    while v < 256 {
+        let mut k = 0;
+        while k < 8 {
+            t[v] |= ((v as u16 >> k) & 1) << (2 * k);
+            k += 1;
+        }
+        v += 1;
+    }
+    t
+};
+
+/// Each byte's even bits gathered into its low nibble.
+const GATHER: [u8; 256] = {
+    let mut t = [0u8; 256];
+    let mut v = 0;
+    while v < 256 {
+        let mut k = 0;
+        while k < 4 {
+            t[v] |= ((v as u8 >> (2 * k)) & 1) << k;
+            k += 1;
+        }
+        v += 1;
+    }
+    t
+};
+
 /// Merges two 4-bit values bit by bit, `even` on the even bits.
 fn interleave4(even: u8, odd: u8) -> u8 {
-    (0..4).fold(0, |acc, k| acc | (even >> k & 1) << (2 * k) | (odd >> k & 1) << (2 * k + 1))
+    (SPREAD[usize::from(even & 15)] | SPREAD[usize::from(odd & 15)] << 1) as u8
 }
 
 /// Merges two bytes bit by bit into 16 bits, `even` on the even bits.
 pub(crate) fn interleave8(even: u8, odd: u8) -> u16 {
-    (0..8).fold(0, |acc, k| acc | u16::from(even >> k & 1) << (2 * k) | u16::from(odd >> k & 1) << (2 * k + 1))
+    SPREAD[usize::from(even)] | SPREAD[usize::from(odd)] << 1
 }
 
 /// Zigzag (0, -1, 1, -2, …) decoded modulo `2^bits`.
@@ -64,7 +94,7 @@ pub(crate) fn unzigzag16(v: u16) -> u16 {
 /// A byte as two zigzag-coded 4-bit index residuals, one on its even bits and one on its odd
 /// bits. `odd_first` gives the odd one first.
 pub(crate) fn index_pair(b: u8, odd_first: bool) -> [i16; 2] {
-    let gather = |v: u8| (0..4).fold(0u8, |acc, k| acc | (v >> (2 * k) & 1) << k);
+    let gather = |v: u8| GATHER[usize::from(v)];
     let unzig = |u: u8| i16::from(u >> 1) ^ -i16::from(u & 1);
     let (even, odd) = (unzig(gather(b)), unzig(gather(b >> 1)));
     if odd_first { [odd, even] } else { [even, odd] }
@@ -97,5 +127,24 @@ impl BitWriter {
 
     pub(crate) fn finish(self, out: &mut [u8]) {
         out.copy_from_slice(&self.bits.to_le_bytes());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_bit_tables_merge_and_gather_as_the_bit_loops_do() {
+        for even in 0..=255u8 {
+            let gathered = (0..4).fold(0u8, |acc, k| acc | (even >> (2 * k) & 1) << k);
+            assert_eq!(GATHER[usize::from(even)], gathered);
+            for odd in 0..=255u8 {
+                let merged = (0..8).fold(0, |acc, k| acc | u16::from(even >> k & 1) << (2 * k) | u16::from(odd >> k & 1) << (2 * k + 1));
+                assert_eq!(interleave8(even, odd), merged);
+                let merged4 = (0..4).fold(0, |acc, k| acc | (even >> k & 1) << (2 * k) | (odd >> k & 1) << (2 * k + 1));
+                assert_eq!(interleave4(even, odd), merged4);
+            }
+        }
     }
 }

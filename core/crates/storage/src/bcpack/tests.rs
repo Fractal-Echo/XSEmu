@@ -424,3 +424,70 @@ fn work_waits_for_the_tables_on_their_way() {
     when_ready(count(&ran));
     assert_eq!(ran.load(Ordering::SeqCst), 3, "run at once after");
 }
+
+/// Unpacking speed per format over 4,096 random blocks, in MB/s of output, with the lanes' share:
+/// `XSEMU_BCPACK_TABLES=<file> cargo test --release -p xsemu-storage -- --ignored --nocapture unpack_speed`.
+#[test]
+#[ignore = "a benchmark; needs XSEMU_BCPACK_TABLES"]
+fn unpack_speed() {
+    let t = real_tables().unwrap_or_else(|| Tables::parse(&synthetic_tables(3, false)).unwrap());
+    let mut rng = Rng(17);
+    for format in FORMATS {
+        let blocks = 4096;
+        let records = random_records(&t, format, blocks, &mut rng);
+        let src = pack(&t, format, &records, rng.next());
+        let mut dst = vec![0u8; blocks * format.block_bytes()];
+        let rounds = 40;
+        let start = std::time::Instant::now();
+        for _ in 0..rounds {
+            decode(mode_of(format), &src, &mut dst, &t).unwrap();
+        }
+        let all = start.elapsed().as_secs_f64();
+        let mut recs = vec![0u8; blocks * format.record_len()];
+        let start = std::time::Instant::now();
+        for _ in 0..rounds {
+            let mut input = src.iter().copied();
+            lanes::decode(&t, format, blocks, |_| input.next(), &mut recs).unwrap();
+        }
+        let lanes = start.elapsed().as_secs_f64();
+        let mb = (rounds * dst.len()) as f64 / 1e6;
+        eprintln!(
+            "{format:?}: {:.1} MB/s, {:.3} ms per 64 KiB, lanes {:.0}%, {:.1} ns a block",
+            mb / all,
+            all / (mb / 0.065_536) * 1e3,
+            lanes / all * 100.0,
+            all / (rounds * blocks) as f64 * 1e9
+        );
+    }
+}
+
+/// The division the decoder's reciprocals stand for, as the format defines a symbol's slots.
+fn reference_decode(model: &Model, state: u32) -> (u8, u32) {
+    let slot = state & (SCALE - 1);
+    let bucket = model.start[1..].iter().take_while(|&&s| s <= slot).count();
+    let (symbol, freq, cumulative) = match bucket {
+        0 => (0, model.freq[0].wrapping_sub(1), 1),
+        b => {
+            let freq = model.freq[b];
+            let offset = (slot - model.start[b]) / freq;
+            ((1 << (b - 1)) + offset, freq, model.start[b] + offset * freq)
+        }
+    };
+    (symbol as u8, (state >> 16).wrapping_mul(freq).wrapping_sub(cumulative).wrapping_add(slot))
+}
+
+#[test]
+fn every_slot_of_every_model_decodes_as_the_division_does() {
+    let mut tables = vec![Tables::parse(&synthetic_tables(1, true)).unwrap(), Tables::parse(&synthetic_tables(7, false)).unwrap()];
+    tables.extend(real_tables());
+    for t in &tables {
+        for model in t.models.iter() {
+            for slot in 0..SCALE {
+                for high in [1u32 << 24, 0xffff_0000] {
+                    let state = high | slot;
+                    assert_eq!(model.decode(state), reference_decode(model, state), "slot {slot}");
+                }
+            }
+        }
+    }
+}
