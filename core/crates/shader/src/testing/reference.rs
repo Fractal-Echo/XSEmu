@@ -799,7 +799,7 @@ impl State {
                         "s_cbranch_vccnz" => self.mask(VCC) != 0,
                         "s_cbranch_execz" => self.exec() == 0,
                         "s_cbranch_execnz" => self.exec() != 0,
-                        "s_nop" | "s_waitcnt" | "s_sleep" | "s_setprio" | "s_clause" => false,
+                        "s_nop" | "s_waitcnt" | "s_waitcnt_depctr" | "s_sleep" | "s_setprio" | "s_clause" | "s_inst_prefetch" => false,
                         "s_denorm_mode" => self.set_mode(name, 0xF0, u32::from(*simm16 & 0xF) << 4)?,
                         "s_round_mode" => self.set_mode(name, 0xF, u32::from(*simm16 & 0xF))?,
                         _ => return err(missing(name)),

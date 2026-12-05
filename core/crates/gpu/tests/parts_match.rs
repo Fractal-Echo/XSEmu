@@ -26,7 +26,7 @@ use xsemu_shader::binding::CODE_ADDRESS_DWORD;
 use xsemu_shader::container::{NativeProgram, StageIo};
 use xsemu_shader::ir::Program;
 use xsemu_shader::ir::effects::{Reg, effects};
-use xsemu_shader::isa::Operand;
+use xsemu_shader::isa::{Operand, decode};
 use xsemu_shader::testing::{CODE_ADDRESS, reference};
 use xsemu_shader::translate::split::{Split, translate_dumping};
 use xsemu_shader::translate::{Known, translate_dumping_known};
@@ -141,6 +141,17 @@ fn differ(got: &[u32], want: &[Option<u32>], ulps: u32) -> (usize, usize) {
     (pairs().count() + short, pairs().filter(|&(x, y)| far(x, y)).count() + short)
 }
 
+/// Each operation `code` holds, once, with its count.
+fn operations(code: &[u32]) -> String {
+    let mut seen = std::collections::BTreeMap::new();
+    let mut at = 0;
+    while let Ok(inst) = decode(code, at) {
+        *seen.entry(inst.op.name()).or_insert(0) += 1;
+        at += inst.words.max(1) as usize;
+    }
+    seen.iter().map(|(op, n)| format!("{op} {n}")).collect::<Vec<_>>().join(", ")
+}
+
 fn words(bytes: &[u8]) -> Vec<u32> {
     bytes.as_chunks::<4>().0.iter().map(|w| u32::from_le_bytes(*w)).collect()
 }
@@ -194,6 +205,7 @@ fn captured_programs_in_parts_compute_what_the_whole_does() {
             Ok(ran) => ran,
             Err(e) => {
                 println!("{name}: the reference interpreter refused it: {e}");
+                println!("  its operations: {}", operations(&native.code));
                 unchecked += 1;
                 continue;
             }
