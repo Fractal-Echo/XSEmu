@@ -1511,23 +1511,37 @@ fn images_that_arent_heap_indexed_or_taken_are_refused_by_name() {
             "{zero:?}"
         );
     }
-    let deeper = "image_gather4_l with a gather at a level other than 0";
-    assert_eq!(refusal(&|a| gather(a, "image_gather4_l", 8, 0x1, 1)), deeper);
-    assert_eq!(
-        refusal(&|a| {
-            at_level(a, Operand::Float(crate::isa::InlineFloat::One));
-            gather(a, "image_gather4_l", 8, 0x1, 1);
-        }),
-        deeper
-    );
+    assert_eq!(refusal(&|a| gather(a, "image_gather4_l", 8, 0x1, 1)), "translated", "a level the program reads");
+    for name in ["image_gather4_l", "image_gather4_c_l"] {
+        assert_eq!(
+            refusal(&|a| {
+                at_level(a, Operand::Float(crate::isa::InlineFloat::One));
+                gather(a, name, 8, 0x1, 1);
+            }),
+            "translated",
+            "{name} at level 1"
+        );
+    }
     assert_eq!(
         refusal(&|a| {
             at_level(a, Operand::Int(0));
             a.sop1("s_mov_b32", Operand::ExecLo, Operand::Int(1));
             gather(a, "image_gather4_l", 8, 0x1, 1);
         }),
-        deeper,
+        "translated",
         "a level written under another EXEC"
+    );
+    let deeper = |name: &str| {
+        format!("{name} with a gather at a level other than 0 of a cube, with texel offsets or from an image a store may reach")
+    };
+    assert_eq!(refusal(&|a| gather(a, "image_gather4_l_o", 8, 0x1, 1)), deeper("image_gather4_l_o"));
+    assert_eq!(
+        refusal(&|a| {
+            a.image("image_store", 4, 0, 8, 0, 0x1, 1);
+            gather(a, "image_gather4_l", 16, 0x1, 1);
+        }),
+        deeper("image_gather4_l"),
+        "beside a store"
     );
     assert_eq!(refusal(&|a| gather(a, "image_gather4", 8, 0x1, 1)), "image_gather4 with a gather at a level from derivatives or a bias");
     assert_eq!(refusal(&|a| gather(a, "image_gather4_c_lz_o", 8, 0x1, 3)), "image_gather4_c_lz_o with a cube or multisampled image");
