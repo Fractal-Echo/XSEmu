@@ -27,8 +27,7 @@ pub(super) fn lower(cx: &mut Ctx<'_, '_>, op: Op, v: &Valu) -> Result<()> {
         }
         let (x, write) = super::dpp::source(cx, source(cx, v, 0)?, dpp)?;
         if let Some(w) = write {
-            let a = cx.active();
-            cx.active = Some(cx.b.bin(BinOp::And, a, w));
+            cx.narrow(w);
         }
         cx.dpp = Some(x);
         let r = plain(cx, op, v);

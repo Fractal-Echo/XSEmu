@@ -128,6 +128,39 @@ fn branches_through_first_lane() -> (usize, usize) {
     })
 }
 
+/// How many selects main of the last program translated has.
+fn selects() -> usize {
+    LAST.with(|last| {
+        let last = last.borrow();
+        let (m, main) = last.as_ref().expect("a program was translated");
+        let body = m.function(*main).body.as_ref().expect("main has a body");
+        body.blocks.iter().flatten().filter(|&&id| matches!(body.op(id), crate::dxil::Op::Select { .. })).count()
+    })
+}
+
+/// A vector write where EXEC is the launch mask writes without a select: from the start, not inside an
+/// `s_and_saveexec` region, and again once the region's saved mask is back.
+#[test]
+fn writes_where_exec_is_whole_leave_out_the_select() {
+    use Op::*;
+    use Operand::*;
+    let writes = |d: u8| [vop(VAddNcU32, ValuEnc::Vop2, d, &[Int(3), Vgpr(0)]), vop(VMulLoU32, ValuEnc::Vop3, d + 1, &[Vgpr(d), Vgpr(0)])];
+    let region = || [vop(VCmpGtU32, ValuEnc::Vopc, 0, &[Int(16), Vgpr(0)]), sop1(SAndSaveexecB32, Sgpr(6), VccLo)];
+    let selects_of = |items: Vec<Item>| {
+        let mut items = items;
+        items.push(Item::I(sopp(SEndpgm, 0)));
+        let t = translate_dumping(&cs(assemble(items), 0), &[Vgpr(1), Vgpr(2), Vgpr(3), Vgpr(4)]).unwrap();
+        check("exec-whole", &t);
+        selects()
+    };
+    assert_eq!(selects_of(writes(1).into_iter().collect()), 0);
+    assert_eq!(selects_of(region().into_iter().chain(writes(1)).collect()), 2);
+    for restore in [sop1(SMovB32, ExecLo, Sgpr(6)), sop2(SOrB32, ExecLo, ExecLo, Sgpr(6))] {
+        let restored: Vec<Item> = region().into_iter().chain(writes(1)).chain([restore]).chain(writes(3)).collect();
+        assert_eq!(selects_of(restored), 2);
+    }
+}
+
 /// Where the float mode flushes fp32 denormals, a subnormal constant reaches an operation as a zero of its sign: the
 /// host's compiler may fold an operation of constants without the mode.
 #[test]

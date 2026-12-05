@@ -49,6 +49,20 @@ fn the_reference_starts_partial_waves_without_the_missing_threads() {
     }
 }
 
+#[test]
+fn the_reference_runs_a_whole_wave_section_in_the_lanes_past_the_group() {
+    for case in cases().into_iter().filter(|c| c.name.starts_with("section-partial")) {
+        for t in 0..case.threads {
+            let v3 = match t {
+                _ if t % 16 == 15 => 0,
+                _ if t + 1 >= case.threads => 0xDEAD,
+                _ => t + 2,
+            };
+            assert_eq!(dump_of(&case, 1, t), vec![t + 1, v3, v3.wrapping_add(t + 1)], "{} {t}", case.name);
+        }
+    }
+}
+
 /// Every case of the suite runs in the reference, translates, passes the validator where one is set up, and takes the
 /// layout its kind is for.
 #[test]
