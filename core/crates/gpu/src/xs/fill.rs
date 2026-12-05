@@ -435,7 +435,13 @@ impl Host {
         between_plan_and_untile(plans.iter().map(|(r, ..)| r.inner.address));
         let untiling = std::time::Instant::now();
         for (r, _, surface, footprints) in &plans {
-            let copy = readable_copy(r.inner.address, surface.size());
+            let whole = 0..surface.size();
+            let volume = r.inner.desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+            let spans: Vec<Range<u64>> = footprints
+                .iter()
+                .map(|(_, _, rows)| if volume { None } else { span(surface, rows.slice, rows.mip) }.unwrap_or(whole.clone()))
+                .collect();
+            let copy = readable_spans(r.inner.address, surface.size(), spans);
             for (_, _, rows) in footprints {
                 if !untile::untile(surface, &copy, rows, out) {
                     failures::failed(E_INVALIDARG, SITE, || format!("texture at {:#x}, {rows:?}", r.inner.address));
@@ -617,29 +623,45 @@ fn between_plan_and_untile(mut addresses: impl Iterator<Item = u64>) {
     }
 }
 
-/// The `len` bytes at `address`, with zeros for the pages the Core can't read (not committed, or
-/// not readable to the host); once they are, write tracking sees them as written and the texture
-/// is filled again. Copied by calls that fail instead of faulting, since the title's other threads
-/// can unmap a texture's pages while its fill is planned and untiled: one call for the whole
-/// range, else a call a page.
-fn readable_copy(address: u64, len: u64) -> Vec<u8> {
+/// The `len` bytes at `address`, read only in their `spans` (offsets from `address`; the subresources a fill untiles
+/// read nothing outside their own bytes), with zeros elsewhere and for the pages the Core can't read (not committed, or
+/// not readable to the host); once they are, write tracking sees them as written and the texture is filled again.
+/// Copied by calls that fail instead of faulting, since the title's other threads can unmap a texture's pages while its
+/// fill is planned and untiled: one call a span, else a call a page.
+fn readable_spans(address: u64, len: u64, mut spans: Vec<Range<u64>>) -> Vec<u8> {
     let mut bytes = vec![0_u8; len as usize];
-    // SAFETY: copies `len` bytes of this process into `bytes`, which holds that many; the call
-    // fails instead of faulting where a page can't be read.
-    if unsafe { ReadProcessMemory(GetCurrentProcess(), address as *const c_void, bytes.as_mut_ptr().cast(), bytes.len(), None) }.is_ok() {
-        return bytes;
+    spans.sort_unstable_by_key(|s| s.start);
+    let mut merged: Vec<Range<u64>> = Vec::with_capacity(spans.len());
+    for s in spans.into_iter().map(|s| s.start.min(len)..s.end.min(len)).filter(|s| !s.is_empty()) {
+        match merged.last_mut() {
+            Some(last) if s.start <= last.end => last.end = last.end.max(s.end),
+            _ => merged.push(s),
+        }
     }
-    bytes.fill(0);
-    let mut at = address;
-    while at < address + len {
-        let next = ((at & !(PAGE - 1)) + PAGE).min(address + len);
-        let into = &mut bytes[(at - address) as usize..(next - address) as usize];
-        // SAFETY: copies part of one page of this process into `into`, which holds that many
-        // bytes; the call fails instead of faulting where the page can't be read.
-        let _ = unsafe { ReadProcessMemory(GetCurrentProcess(), at as *const c_void, into.as_mut_ptr().cast(), into.len(), None) };
-        at = next;
+    for span in merged {
+        read_into(address + span.start, &mut bytes[span.start as usize..span.end as usize]);
     }
     bytes
+}
+
+/// Copies the bytes at `address` into `into`, leaving zeros where a page can't be read.
+fn read_into(address: u64, into: &mut [u8]) {
+    // SAFETY: copies `into.len()` bytes of this process into `into`; the call fails instead of faulting where a page
+    // can't be read.
+    if unsafe { ReadProcessMemory(GetCurrentProcess(), address as *const c_void, into.as_mut_ptr().cast(), into.len(), None) }.is_ok() {
+        return;
+    }
+    into.fill(0);
+    let end = address + into.len() as u64;
+    let mut at = address;
+    while at < end {
+        let next = ((at & !(PAGE - 1)) + PAGE).min(end);
+        let part = &mut into[(at - address) as usize..(next - address) as usize];
+        // SAFETY: copies part of one page of this process into `part`, which holds that many bytes; the call fails
+        // instead of faulting where the page can't be read.
+        let _ = unsafe { ReadProcessMemory(GetCurrentProcess(), at as *const c_void, part.as_mut_ptr().cast(), part.len(), None) };
+        at = next;
+    }
 }
 
 /// The bytes of the resource mip `mip` of `slice` sits in: its own, or for a mip in the packed tail
@@ -831,12 +853,25 @@ mod tests {
             unsafe { std::ptr::write_bytes(m.at(p) as *mut u8, p as u8 + 1, PAGE as usize) };
         }
         m.protect(1, PAGE_NOACCESS);
-        let copy = readable_copy(m.at(0) + 0x800, 4 * PAGE - 0x1000);
+        let len = 4 * PAGE - 0x1000;
+        let copy = readable_spans(m.at(0) + 0x800, len, std::iter::once(0..len).collect());
         assert_eq!(copy.len(), 4 * PAGE as usize - 0x1000);
         let page = |p: u64| &copy[(p * PAGE).saturating_sub(0x800) as usize..((p + 1) * PAGE - 0x800).min(copy.len() as u64) as usize];
         assert!(page(0).iter().all(|&b| b == 1), "the readable bytes as they are");
         assert!(page(1).iter().all(|&b| b == 0), "a no-access page as zeros");
         assert!(page(2).iter().all(|&b| b == 3));
         assert!(page(3).iter().all(|&b| b == 0), "and a page only reserved");
+    }
+
+    #[test]
+    fn a_copy_of_some_spans_of_title_memory_reads_only_those() {
+        let m = Pages::new(3, 3);
+        // SAFETY: committed read-write pages of ours.
+        unsafe { std::ptr::write_bytes(m.at(0) as *mut u8, 7, 3 * PAGE as usize) };
+        let copy = readable_spans(m.at(0), 3 * PAGE, vec![0x180..0x300, 0x100..0x200, 2 * PAGE..2 * PAGE + 16, 3 * PAGE..4 * PAGE]);
+        assert_eq!(copy.len(), 3 * PAGE as usize);
+        let read: Vec<usize> = (0..copy.len()).filter(|&i| copy[i] == 7).collect();
+        let want: Vec<usize> = (0x100..0x300).chain(2 * PAGE as usize..2 * PAGE as usize + 16).collect();
+        assert_eq!(read, want, "the spans, merged where they overlap, and nothing past the end");
     }
 }
