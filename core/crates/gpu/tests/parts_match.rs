@@ -289,6 +289,14 @@ fn captured_programs_in_parts_compute_what_the_whole_does() {
                 operations(&native.code).1,
                 want.dump.len()
             );
+            if std::env::var_os("XSEMU_PARTS_HEAD").is_some() {
+                let mut at = 0;
+                for _ in 0..48 {
+                    let Ok(inst) = decode(&native.code, at) else { break };
+                    println!("    {at:5}: {inst}");
+                    at += inst.words.max(1) as usize;
+                }
+            }
             (want.dump, memory)
         });
         let whole = translate_dumping_known(&native, &dump, &Known::default());
