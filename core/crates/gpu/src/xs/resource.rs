@@ -129,6 +129,8 @@ impl Drop for SectionView {
 
 impl Drop for Chunk {
     fn drop(&mut self) {
+        xsemu_telemetry::DIAG[3].fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        xsemu_telemetry::DIAG[4].fetch_sub(self.size as i64, std::sync::atomic::Ordering::Relaxed);
         if let Some(b) = self.bound.lock().unwrap_or_else(|e| e.into_inner()).take() {
             self.bindless.unmap(b);
         }
@@ -438,6 +440,7 @@ impl Chunks {
         xsemu_telemetry::DIAG[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // SAFETY: a valid heap.
         let size = unsafe { heap.GetDesc() }.SizeInBytes;
+        xsemu_telemetry::DIAG[4].fetch_add(size as i64, std::sync::atomic::Ordering::Relaxed);
         if let Some((id, start)) = window {
             let raw = whole_chunk(device, &heap, size)?;
             let views = bindless

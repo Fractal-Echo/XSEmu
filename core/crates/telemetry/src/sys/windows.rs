@@ -568,11 +568,12 @@ fn diag_heaps(summaries: &[(usize, HANDLE, u64, u64)]) {
     const MB: f64 = 1048576.0;
     let d: Vec<i64> = crate::DIAG.iter().map(|a| a.load(std::sync::atomic::Ordering::Relaxed)).collect();
     let mut line = format!(
-        "heaps diag: host pipelines compiled {} from cache {}; console resources live {}; heaps opened {}; core live {:.1} MB;",
+        "heaps diag: host pipelines compiled {} from cache {}; console resources live {}; heaps open {} ({:.0} MB); core live {:.1} MB;",
         d[0],
         d[1],
         d[2],
         d[3],
+        d[4] as f64 / MB,
         crate::alloc::heap_bytes() as f64 / MB
     );
     for &(i, _, allocated, committed) in summaries {
@@ -584,6 +585,7 @@ fn diag_heaps(summaries: &[(usize, HANDLE, u64, u64)]) {
     let Some(&(i, h, _, _)) = summaries.iter().max_by_key(|s| s.3) else { return };
     let mut buckets = [(0u64, 0u64); 32];
     let mut free = (0u64, 0u64);
+    let mut dxbc = (0u64, 0u64);
     let mut sizes = std::collections::BTreeMap::new();
     let mut small = std::collections::BTreeMap::new();
     let mut samples: Vec<(u64, Vec<u8>)> = Vec::new();
@@ -601,6 +603,13 @@ fn diag_heaps(summaries: &[(usize, HANDLE, u64, u64)]) {
                 let b = (64 - size.max(1).leading_zeros() as usize).min(31);
                 buckets[b].0 += 1;
                 buckets[b].1 += size;
+                if size >= 4096 {
+                    let head = std::slice::from_raw_parts(e.lpData as *const u8, 20);
+                    if &head[..4] == b"DXBC" || &head[16..20] == b"DXBC" {
+                        dxbc.0 += 1;
+                        dxbc.1 += size;
+                    }
+                }
                 if size >= 512 << 10 && size < 2 << 20 {
                     *sizes.entry(size).or_insert(0u64) += 1;
                     if samples.len() < 6 && sizes[&size] % 97 == 1 {
@@ -636,7 +645,13 @@ fn diag_heaps(summaries: &[(usize, HANDLE, u64, u64)]) {
         v.sort_unstable_by(|a, b| b.cmp(a));
         v.iter().take(8).map(|(n, s)| format!("{s}x{n}")).collect::<Vec<_>>().join(" ")
     };
-    eprintln!("xsemu-core: heaps diag: 0.5-2 MB sizes: {}; 2-4 KB sizes: {}", top(&sizes), top(&small));
+    eprintln!(
+        "xsemu-core: heaps diag: 0.5-2 MB sizes: {}; 2-4 KB sizes: {}; DXBC containers {} ({:.1} MB)",
+        top(&sizes),
+        top(&small),
+        dxbc.0,
+        dxbc.1 as f64 / MB
+    );
     let show = |v: &[u8]| -> String {
         let hex: String = v.iter().map(|b| format!("{b:02x}")).collect();
         let text: String = v.iter().map(|&b| if (0x20..0x7f).contains(&b) { b as char } else { '.' }).collect();
