@@ -31,7 +31,7 @@ fn descriptor_shapes() {
         for native in natives {
             let _ = translate::translate(&native);
             for shape in xsemu_shader::testing::take_shapes() {
-                println!("== {} {} bytes\n{shape}", native.stage.name(), native.code.len() * 4);
+                println!("== {:?} {} bytes\n{shape}", native.stage, native.code.len() * 4);
             }
         }
     }
