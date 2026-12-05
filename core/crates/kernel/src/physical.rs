@@ -39,15 +39,15 @@
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::c_void;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 
 use windows::Win32::Foundation::{CloseHandle, GetLastError, HANDLE, INVALID_HANDLE_VALUE};
 use windows::Win32::System::Memory::{
     CreateFileMappingW, MEM_COMMIT, MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE, MEM_RESERVE_PLACEHOLDER,
     MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile3, MemoryRegionInfo, PAGE_EXECUTE_READWRITE, PAGE_NOACCESS,
-    PAGE_PROTECTION_FLAGS, PAGE_READWRITE, QueryVirtualMemoryInformation, SEC_COMMIT, SEC_RESERVE, UnmapViewOfFile2, VIRTUAL_FREE_TYPE,
-    VirtualAlloc, VirtualAlloc2, VirtualFree, VirtualQuery, WIN32_MEMORY_REGION_INFORMATION,
+    PAGE_READWRITE, QueryVirtualMemoryInformation, SEC_COMMIT, SEC_RESERVE, UnmapViewOfFile2, VIRTUAL_FREE_TYPE, VirtualAlloc,
+    VirtualAlloc2, VirtualFree, VirtualQuery, WIN32_MEMORY_REGION_INFORMATION,
 };
 use windows::Win32::System::Threading::GetCurrentProcess;
 use windows::core::PCWSTR;
@@ -55,6 +55,8 @@ use xsemu_memory::pages::{self, Remap, RemapError};
 use xsemu_memory::sections::{self, Section};
 use xsemu_memory::watch;
 use xsemu_telemetry::{Charge, Owner, charge_section};
+
+use crate::spans::{Spans, merged};
 
 pub const PAGE: u64 = 0x1_0000;
 /// Page numbers per 2 MiB cluster, and per section.
@@ -78,13 +80,45 @@ struct Pool {
     /// Whose pages it holds: the title's (`title.heap`), or its graphics commits'
     /// (`title.graphics`); the two never share a section.
     owner: Owner,
-    /// Which of its pages are committed, a bit each: all of a section committed whole, the ones
-    /// used so far of one committed on use.
-    backed: Vec<u64>,
-    /// How many of its pages are committed, charged to `owner`.
-    backed_pages: u64,
-    charge: Charge,
+    /// Which of its pages are committed, shared with the fault handler ([`BITS`]).
+    bits: Arc<Bits>,
 }
+
+/// Which of a section's pages are committed, a bit each: all of a section committed whole, the ones used so far of one
+/// committed on use. The fault handler reads and sets them without [`PHYSICAL`].
+struct Bits {
+    /// The section's first page number.
+    first: u64,
+    backed: Box<[AtomicU64]>,
+    /// How many of its pages are committed, charged to the section's owner.
+    count: AtomicU64,
+    charge: Mutex<Charge>,
+}
+
+impl Bits {
+    fn is_backed(&self, n: u64) -> bool {
+        self.backed[(n / 64) as usize].load(Ordering::Acquire) & (1 << (n % 64)) != 0
+    }
+
+    /// Counts page `n` committed; false if it already was.
+    fn back(&self, n: u64) -> bool {
+        let bit = 1 << (n % 64);
+        if self.backed[(n / 64) as usize].fetch_or(bit, Ordering::AcqRel) & bit != 0 {
+            return false;
+        }
+        self.count.fetch_add(1, Ordering::AcqRel);
+        let mut charge = self.charge.lock().unwrap_or_else(|e| e.into_inner());
+        charge.resize(self.count.load(Ordering::Acquire) * PAGE);
+        true
+    }
+}
+
+/// Every section's [`Bits`], by its id in `xsemu_memory::sections`: what the fault handler reads instead of
+/// [`PHYSICAL`].
+static BITS: RwLock<BTreeMap<u64, Arc<Bits>>> = RwLock::new(BTreeMap::new());
+
+/// The addresses whose views are being changed: the fault handler reads a view only outside them.
+static CHANGING: Spans = Spans::new();
 
 impl Pool {
     fn is_used(&self, n: u64) -> bool {
@@ -101,14 +135,7 @@ impl Pool {
     }
 
     fn is_backed(&self, n: u64) -> bool {
-        self.backed[(n / 64) as usize] & (1 << (n % 64)) != 0
-    }
-
-    /// Counts page `n` committed.
-    fn back(&mut self, n: u64) {
-        self.backed[(n / 64) as usize] |= 1 << (n % 64);
-        self.backed_pages += 1;
-        self.charge.resize(self.backed_pages * PAGE);
+        self.bits.is_backed(n)
     }
 }
 
@@ -261,6 +288,12 @@ impl Physical {
         }
         .map_err(|_| ERROR_NOT_ENOUGH_MEMORY)?;
         static NEXT: AtomicU64 = AtomicU64::new(1);
+        let bits = Arc::new(Bits {
+            first,
+            backed: (0..pages.div_ceil(64)).map(|_| AtomicU64::new(if on_use { 0 } else { u64::MAX })).collect(),
+            count: AtomicU64::new(if on_use { 0 } else { pages }),
+            charge: Mutex::new(charge_section(owner, if on_use { 0 } else { bytes })),
+        });
         let pool = Pool {
             id: NEXT.fetch_add(1, Ordering::Relaxed),
             pages,
@@ -268,10 +301,9 @@ impl Physical {
             mapped: 0,
             used: vec![0; pages.div_ceil(64) as usize],
             owner,
-            backed: vec![if on_use { 0 } else { u64::MAX }; pages.div_ceil(64) as usize],
-            backed_pages: if on_use { 0 } else { pages },
-            charge: charge_section(owner, if on_use { 0 } else { bytes }),
+            bits: bits.clone(),
         };
+        BITS.write().unwrap_or_else(|e| e.into_inner()).insert(pool.id, bits);
         self.pools.insert(first, pool);
         Ok(first)
     }
@@ -346,6 +378,7 @@ impl Physical {
     fn retire(&mut self, first: u64) {
         if self.pools.get(&first).is_some_and(|p| p.mapped == 0 && p.free_pages() == p.pages) {
             let pool = self.pools.remove(&first).expect("present");
+            BITS.write().unwrap_or_else(|e| e.into_inner()).remove(&pool.id);
             let gone: Vec<u64> = self.dirty.range(first..first + pool.pages).copied().collect();
             gone.iter().for_each(|page| _ = self.dirty.remove(page));
             // SAFETY: the section's handle, closed once, with no view of it left.
@@ -355,6 +388,8 @@ impl Physical {
 
     /// Takes the view at `at` away, putting the placeholder back.
     fn unmap(&mut self, at: u64) -> Result<(), u32> {
+        let Some(&View { pages, .. }) = self.views.get(&at) else { return Ok(()) };
+        let _changing = CHANGING.hold(vec![(at, at + pages * PAGE)]);
         let Some(view) = self.views.remove(&at) else { return Ok(()) };
         self.alias(&view, false);
         if let Some(views) = self.committed.get_mut(&view.page) {
@@ -402,6 +437,7 @@ impl Physical {
     /// error code if it refuses.
     fn place(&mut self, at: u64, page: u64, pages: u64, protect: u32, cache: u32) -> Result<(), u32> {
         let (first, n) = self.pool_of(page).ok_or(ERROR_INVALID_PARAMETER)?;
+        let _changing = CHANGING.hold(vec![(at, at + pages * PAGE)]);
         let section = HANDLE(self.pools[&first].section as *mut c_void);
         self.unmap(at)?;
         let len = pages * PAGE;
@@ -483,6 +519,8 @@ impl Physical {
             }
             plan.extend(staged);
         }
+        // A fault in a destination waits for the whole batch, as it would see a page between its views otherwise.
+        let _changing = CHANGING.hold(merged(plan.keys().map(|&at| (at, at + PAGE)).collect()));
         // Every section the batch maps from, or a destination page leaves, stays open until the
         // batch is done, so a page mapped later or put back still has its section.
         let leaving = plan.keys().filter_map(|at| self.views.get(at).map(|v| v.page));
@@ -586,44 +624,6 @@ impl Physical {
         again.into_iter().try_for_each(|va| title_protect(va, protect))
     }
 
-    /// Commits the page mapped at `va`, through its view there, if it isn't yet: `None` where no
-    /// view is, else whether this call committed it, or the host's error.
-    fn back_at(&mut self, va: u64) -> Option<Result<bool, u32>> {
-        let (&at, view) = self.views.range(..=va).next_back()?;
-        if va >= at + view.pages * PAGE {
-            return None;
-        }
-        let i = (va - at) / PAGE;
-        let (first, n) = self.pool_of(view.page + i)?;
-        let (protect, page) = (view.protect, view.page + i);
-        let pool = self.pools.get_mut(&first).expect("found");
-        if pool.is_backed(n) {
-            return Some(Ok(false));
-        }
-        // SAFETY: commits one page of a view this module mapped of a section reserved for commit
-        // on use, with the view's own protection.
-        if unsafe { VirtualAlloc(Some((at + i * PAGE) as *const c_void), PAGE as usize, MEM_COMMIT, PAGE_PROTECTION_FLAGS(protect)) }
-            .is_null()
-        {
-            return Some(Err(last_error()));
-        }
-        pool.back(n);
-        watch::backed(page * PAGE, PAGE);
-        Some(Ok(true))
-    }
-
-    /// Commits every page mapped in `[address, address + len)` that isn't yet.
-    fn back_range(&mut self, address: u64, len: u64) {
-        let (start, end) = (address / PAGE * PAGE, address.saturating_add(len));
-        let views: Vec<(u64, u64)> =
-            self.views.range(..end).rev().map(|(&a, v)| (a, a + v.pages * PAGE)).take_while(|&(_, view_end)| view_end > start).collect();
-        for (a, view_end) in views {
-            for va in (a.max(start)..view_end.min(end)).step_by(PAGE as usize) {
-                let _ = self.back_at(va);
-            }
-        }
-    }
-
     /// Maps the title's `pages` (64 KiB page numbers), in order, at a placeholder of the Core's own,
     /// each page committed: the address, or the host's error. Write tracking learns each page as
     /// an address of its memory.
@@ -690,7 +690,7 @@ impl Physical {
 
     /// Commits bytes `[offset, offset + len)` of the section `id`, mapped at `via`, that aren't yet.
     fn back_section(&mut self, id: u64, offset: u64, len: u64, via: u64) -> Result<(), u32> {
-        let Some((&base, pool)) = self.pools.iter_mut().find(|(_, p)| p.id == id) else { return Ok(()) };
+        let Some((&base, pool)) = self.pools.iter().find(|(_, p)| p.id == id) else { return Ok(()) };
         let first = offset / PAGE;
         for n in first..(offset + len).div_ceil(PAGE).min(pool.pages) {
             if pool.is_backed(n) {
@@ -702,8 +702,9 @@ impl Physical {
             if unsafe { VirtualAlloc(Some(at as *const c_void), PAGE as usize, MEM_COMMIT, PAGE_READWRITE) }.is_null() {
                 return Err(last_error());
             }
-            pool.back(n);
-            watch::backed((base + n) * PAGE, PAGE);
+            if pool.bits.back(n) {
+                watch::backed((base + n) * PAGE, PAGE);
+            }
         }
         Ok(())
     }
@@ -728,14 +729,25 @@ impl Physical {
 /// budget, though nothing is charged for them until they're used.
 pub fn unbacked() -> u64 {
     let p = physical();
-    p.pools.values().map(|pool| pool.used.iter().zip(&pool.backed).map(|(u, b)| u64::from((u & !b).count_ones())).sum::<u64>()).sum::<u64>()
+    p.pools
+        .values()
+        .map(|pool| {
+            pool.used.iter().zip(&pool.bits.backed).map(|(u, b)| u64::from((u & !b.load(Ordering::Acquire)).count_ones())).sum::<u64>()
+        })
+        .sum::<u64>()
         * PAGE
 }
 
 /// Commits every page mapped in `[address, address + len)` that isn't yet, as the title's
 /// `VirtualProtect` needs before it changes them.
 pub fn back(address: u64, len: u64) {
-    physical().back_range(address, len);
+    let (start, end) = (address / PAGE * PAGE, address.saturating_add(len));
+    for va in (start..end).step_by(PAGE as usize) {
+        let committed = if HOLDING.get() { commit_at(va) } else { CHANGING.outside(va, || commit_at(va)) };
+        if let Some(Ok(Some(page))) = committed {
+            watch::backed(page * PAGE, PAGE);
+        }
+    }
 }
 
 /// The end of the view mapped at `address` and the host protection it was mapped with, for
@@ -772,6 +784,35 @@ fn release_core_view(base: u64, mapped: u64, pages: u64) {
     }
 }
 
+/// Commits the page of a section reserved for commit on use that a view at `va` shows, if it isn't yet, without
+/// [`PHYSICAL`]: the fault handler's path, which runs only outside every change in flight ([`CHANGING`]). `None` where
+/// no view of one of these sections is, else the page number this call committed (none if it already was), or the
+/// host's error. A page committed through any view of its section is committed in every view of it.
+fn commit_at(va: u64) -> Option<Result<Option<u64>, u32>> {
+    use windows::Win32::System::Memory::{MEM_MAPPED, MEM_RESERVE as RESERVED};
+    let at = va / PAGE * PAGE;
+    let mut m = MEMORY_BASIC_INFORMATION::default();
+    // SAFETY: queries this process's own address space into `m`.
+    if unsafe { VirtualQuery(Some(at as *const c_void), &mut m, size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 || m.Type != MEM_MAPPED {
+        return None;
+    }
+    let (section, offset) = sections::backing(at, PAGE)?;
+    let bits = BITS.read().unwrap_or_else(|e| e.into_inner()).get(&section.id).cloned()?;
+    let n = offset / PAGE;
+    if m.State == MEM_COMMIT {
+        return Some(Ok(bits.back(n).then_some(bits.first + n)));
+    }
+    if m.State != RESERVED {
+        return None;
+    }
+    // SAFETY: commits one page of a view of a section of this module's, reserved for commit on use, with the
+    // protection the view was mapped with.
+    if unsafe { VirtualAlloc(Some(at as *const c_void), PAGE as usize, MEM_COMMIT, m.AllocationProtect) }.is_null() {
+        return Some(Err(last_error()));
+    }
+    Some(Ok(bits.back(n).then_some(bits.first + n)))
+}
+
 /// Sets the hooks [`xsemu_memory::core_view`] calls, once.
 fn install_core_views() {
     static SET: std::sync::Once = std::sync::Once::new();
@@ -796,7 +837,7 @@ mod on_use {
     use windows::Win32::Foundation::EXCEPTION_ACCESS_VIOLATION;
     use windows::Win32::System::Diagnostics::Debug::{AddVectoredExceptionHandler, EXCEPTION_POINTERS};
 
-    use super::{Cell, HOLDING, physical};
+    use super::{CHANGING, Cell, HOLDING, physical};
 
     const CONTINUE_EXECUTION: i32 = -1;
     const CONTINUE_SEARCH: i32 = 0;
@@ -816,7 +857,7 @@ mod on_use {
         // last, after write tracking's, so a write to an armed page never reaches it.
         ADDED.call_once(|| unsafe {
             xsemu_memory::commit::set(xsemu_memory::commit::Hooks {
-                range: |address, len| physical().back_range(address, len),
+                range: super::back,
                 section: |id, offset, len, via| physical().back_section(id, offset, len, via),
             });
             AddVectoredExceptionHandler(0, Some(on_fault));
@@ -831,7 +872,11 @@ mod on_use {
             return CONTINUE_SEARCH;
         }
         let va = record.ExceptionInformation[1] as u64;
-        let backed = physical().back_at(va);
+        let backed = CHANGING.outside(va, || super::commit_at(va));
+        if let Some(Ok(Some(page))) = backed {
+            xsemu_memory::watch::backed(page * super::PAGE, super::PAGE);
+        }
+        let backed = backed.map(|b| b.map(|page| page.is_some()));
         let (last, times) = RESUMED.get();
         match backed {
             Some(Ok(true)) => {
@@ -1004,7 +1049,7 @@ pub(crate) mod tests {
         let backed = |page: u64| {
             let p = physical();
             let (first, _) = p.pool_of(page).expect("allocated");
-            p.pools[&first].backed_pages
+            p.pools[&first].bits.count.load(Ordering::Acquire)
         };
         let pages = allocate(CLUSTER, false, CLUSTER * PAGE).expect("a section");
         let page = pages[0];
@@ -1012,7 +1057,12 @@ pub(crate) mod tests {
         let owed = |page: u64| {
             let p = physical();
             let (first, _) = p.pool_of(page).expect("allocated");
-            p.pools[&first].used.iter().zip(&p.pools[&first].backed).map(|(u, b)| u64::from((u & !b).count_ones())).sum::<u64>()
+            p.pools[&first]
+                .used
+                .iter()
+                .zip(&p.pools[&first].bits.backed)
+                .map(|(u, b)| u64::from((u & !b.load(Ordering::Acquire)).count_ones()))
+                .sum::<u64>()
         };
         assert_eq!(owed(page), CLUSTER, "all of them the title's, against its budget");
         // SAFETY: a placeholder of four pages, ours.
@@ -1051,6 +1101,48 @@ pub(crate) mod tests {
         assert_eq!(unsafe { ((at + 0x10) as *const u64).read_volatile() }, 0x1234);
 
         assert!(release(at, 4 * PAGE));
+        assert_eq!(free(&pages), CLUSTER as usize);
+    }
+
+    /// A fault commits its page while another thread holds the mapping lock, as a remap batch does, and waits only
+    /// while a change covers its own address.
+    #[test]
+    fn a_fault_commits_while_the_mapping_lock_is_held_and_waits_only_for_a_change_to_its_address() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        use std::sync::mpsc;
+        use std::time::Duration;
+        use windows::Win32::System::Memory::{MEM_RESERVE, MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, VirtualAlloc2};
+
+        let pages = allocate(CLUSTER, false, CLUSTER * PAGE).expect("a section");
+        // SAFETY: a placeholder of two pages, ours.
+        let at =
+            unsafe { VirtualAlloc2(None, None, (2 * PAGE) as usize, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS.0, None) } as u64;
+        assert_ne!(at, 0);
+        for i in 0..2 {
+            map(at + i * PAGE, Some(pages[i as usize]), 1, PAGE_READWRITE.0, 0).expect("mapped");
+        }
+        let touch = |va: u64| {
+            let (tx, rx) = mpsc::channel();
+            std::thread::spawn(move || {
+                // SAFETY: a mapped view of a page of ours, read-write.
+                unsafe { (va as *mut u64).write_volatile(0x5a) };
+                let _ = tx.send(());
+            });
+            rx
+        };
+        let lock = physical();
+        touch(at + 0x10).recv_timeout(Duration::from_secs(10)).expect("the fault commits without the mapping lock");
+        let changing = CHANGING.hold(vec![(at + PAGE, at + 2 * PAGE)]);
+        let waiting = touch(at + PAGE + 8);
+        assert!(waiting.recv_timeout(Duration::from_millis(300)).is_err(), "a fault inside a change waits for it");
+        drop(changing);
+        waiting.recv_timeout(Duration::from_secs(10)).expect("and goes on once it ends");
+        drop(lock);
+        let p = physical();
+        let (first, _) = p.pool_of(pages[0]).expect("allocated");
+        assert_eq!(p.pools[&first].bits.count.load(Ordering::Acquire), 2, "each page counted once");
+        drop(p);
+        assert!(release(at, 2 * PAGE));
         assert_eq!(free(&pages), CLUSTER as usize);
     }
 

@@ -36,6 +36,8 @@ mod physical;
 mod registry;
 pub mod sandbox;
 pub mod saves;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod spans;
 #[cfg(windows)]
 pub mod start;
 #[cfg(windows)]
