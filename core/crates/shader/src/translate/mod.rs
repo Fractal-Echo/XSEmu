@@ -588,6 +588,9 @@ fn translate_part(
     }
     if part.is_some() {
         entry.resources.push(Resource::new(Class::Uav, shape::RAW_BUFFER, split::SPLIT_SPACE, 0, 1));
+        let mut cb = Resource::new(Class::Cbv, shape::CBUFFER, 0, split::HEADER_REGISTER, 1);
+        cb.size = split::HEADER_BYTES;
+        entry.resources.push(cb);
     }
     if m.declares(|name| name == "dx.op.sampleCmpLevel.f32") {
         entry.model = entry.model.max(SAMPLE_CMP_LEVEL_MODEL);
