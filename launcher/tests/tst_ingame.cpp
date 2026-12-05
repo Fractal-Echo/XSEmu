@@ -890,7 +890,8 @@ void TestInGame::runnerSwitchesArePerGame()
 
 // The XSEmu Core's settings for one game go into its core-settings.toml, which the Core reads at
 // start: ray tracing before any Core has sent its schema, then every setting the schema declares
-// but the console (its own row) and the synthetic title's. Default takes the line out of the file.
+// but the console and the overlay at start (the launcher's rows) and the synthetic title's. Default
+// takes the line out of the file.
 void TestInGame::coreSettingsArePerGame()
 {
     const Game garden = fixtureGame(QStringLiteral("Signal Garden"));
@@ -914,7 +915,8 @@ void TestInGame::coreSettingsArePerGame()
     for (const char* entry : {R"({"id":"present.frame_cap","group":"Present","label":"Frame cap","help":"0: no cap.","apply":"live","default":0,"type":"int","min":0,"max":360,"unit":"fps"})",
                               R"({"id":"audio.output","group":"Audio","label":"Output","help":"","apply":"restart","default":"wasapi","type":"choice","options":["wasapi","null"]})",
                               R"({"id":"console.profile","group":"System","label":"Console","help":"","apply":"restart","default":"series_s","type":"choice","options":["series_s","series_x"]})",
-                              R"({"id":"harness.title","group":"Harness","label":"Synthetic title","help":"","apply":"restart","default":false,"type":"bool"})"})
+                              R"({"id":"harness.title","group":"Harness","label":"Synthetic title","help":"","apply":"restart","default":false,"type":"bool"})",
+                              R"({"id":"overlay.open","group":"Overlay","label":"Open at start","help":"","apply":"restart","default":false,"type":"bool"})"})
         schema.append(QJsonDocument::fromJson(entry).object());
     m_s->settings.setCoreSettingsSchema(schema);
     QTRY_VERIFY_WITH_TIMEOUT(page->findChild<QLineEdit*>(QStringLiteral("coreSetting-present.frame_cap")), 5000);

@@ -157,8 +157,12 @@ QList<Row> rows(const AppSettings& settings, const QString& titleId, const Runne
     const QVariantMap stored = TitleConfig(Paths::coreSettingsToml(titleId)).values();
     for (const QJsonValue& entry : schema) {
         const Protocol::SettingDef def = Protocol::settingDef(entry.toObject());
-        // the console is the row above; the harness's settings drive its synthetic title, never a game
-        if (def.id.isEmpty() || def.id == QLatin1String("console.profile") || def.id.startsWith(QLatin1String("harness.")))
+        // the console is the row above, and so is the overlay at start where the launcher opens it
+        // (it sends the overlay command at connect and keeps the toolbar's state, so the Core's own
+        // overlay.open beside it would contradict it); the harness's settings drive its synthetic
+        // title, never a game
+        if (def.id.isEmpty() || def.id == QLatin1String("console.profile") || def.id.startsWith(QLatin1String("harness."))
+            || (runner->canOverlay && def.id == QLatin1String("overlay.open")))
             continue;
         if (std::optional<Row> row = coreRow(def, stored.value(def.id)))
             out << *row;

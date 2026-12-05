@@ -75,6 +75,7 @@ private:
     Label* m_profileNote;
     QList<GameOverrides::Row> m_overrideRows; // the card's rows as last refreshed
     QList<QWidget*> m_overrideControls;       // each row's control (SegmentedControl, or QLineEdit for a number)
+    QString m_overrideError;                  // the last choice the card could not store, said in its note
     Label* m_presetNote = nullptr;           // what the active quality preset sets
     Label* m_consoleNote = nullptr;          // why the console row is pinned, when the runner has one preset
     QWidget* m_bar = nullptr;

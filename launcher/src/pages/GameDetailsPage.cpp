@@ -666,8 +666,10 @@ GameDetailsPage::GameDetailsPage(Services& services, QWidget* parent)
 
 void GameDetailsPage::setGame(const Game& game)
 {
-    if (game.titleId() != m_game.titleId())
+    if (game.titleId() != m_game.titleId()) {
         m_scroll->verticalScrollBar()->setValue(0);
+        m_overrideError.clear();
+    }
     m_game = game;
     m_runsWith->setGame(game);
     refresh();
@@ -1168,10 +1170,14 @@ void GameDetailsPage::refreshOverrides()
         connect(m_overrideReset, &Button::clicked, this, [this] {
             // a choice stored refreshes the card, which replaces m_overrideRows: walk a copy
             const QList<GameOverrides::Row> shown = m_overrideRows;
+            QStringList failed;
             for (const GameOverrides::Row& row : shown) {
-                if (row.overridden())
-                    GameOverrides::choose(m_s.settings, m_game.titleId(), row, {});
+                if (row.overridden() && !GameOverrides::choose(m_s.settings, m_game.titleId(), row, {}))
+                    failed << row.label;
             }
+            m_overrideError = failed.isEmpty() ? QString()
+                                               : QStringLiteral("Could not reset %1 in %2.")
+                                                     .arg(failed.join(QStringLiteral(", ")), QDir::toNativeSeparators(Paths::coreSettingsToml(m_game.titleId())));
             QTimer::singleShot(0, this, &GameDetailsPage::refreshOverrides);
         });
         m_overrides->setTrailing({m_overrideCount, m_overrideReset});
@@ -1193,7 +1199,7 @@ void GameDetailsPage::refreshOverrides()
         note = QStringLiteral("%1 gets the console when the game starts; it has no other choices to make per game.").arg(runner->name);
     else
         note = QStringLiteral("Pick a runner for this game to start it; the runner gets the console when the game starts.");
-    m_overridesNote->setText(note);
+    m_overridesNote->setText(m_overrideError.isEmpty() ? note : m_overrideError + QLatin1Char(' ') + note);
 }
 
 void GameDetailsPage::chooseOverride(int index, const QVariant& value)
@@ -1201,6 +1207,12 @@ void GameDetailsPage::chooseOverride(int index, const QVariant& value)
     if (index < 0 || index >= m_overrideRows.size() || !m_game.isValid())
         return;
     const GameOverrides::Row row = m_overrideRows[index]; // storing it refreshes the card
-    GameOverrides::choose(m_s.settings, m_game.titleId(), row, value);
+    if (GameOverrides::choose(m_s.settings, m_game.titleId(), row, value)) {
+        m_overrideError.clear();
+    } else {
+        m_overrideError = QStringLiteral("Could not save %1 to %2.").arg(row.label, QDir::toNativeSeparators(Paths::coreSettingsToml(m_game.titleId())));
+        if (index < m_overrideControls.size())
+            m_overrideControls[index]->clearFocus(); // so the refresh puts the stored value back in a field
+    }
     QTimer::singleShot(0, this, &GameDetailsPage::refreshOverrides);
 }
