@@ -746,8 +746,14 @@ struct BufferAt {
 
 impl BufferAt {
     fn new(cx: &mut Ctx<'_, '_>, b: &Buf) -> Result<BufferAt> {
-        let w: Vec<Value> = (0..4).map(|i| cx.get(Slot::from(b.srsrc) + i)).collect();
+        let mut w: Vec<Value> = (0..4).map(|i| cx.get(Slot::from(b.srsrc) + i)).collect();
         let zero = cx.i32(0);
+        if cx.guard {
+            let word3 = Slot::from(b.srsrc) + 3;
+            let running = cx.read(word3, cx.cur);
+            let same = cx.b.cmp(Pred::IEq, running, w[3]);
+            w[2] = cx.b.select(same, w[2], zero);
+        }
         let index = if b.idxen { cx.get(cx.vgpr(b.vaddr)) } else { zero };
         let voffset = if b.offen { cx.get(cx.vgpr(b.vaddr + u8::from(b.idxen))) } else { zero };
         let soffset = cx.src(b.soffset)?;

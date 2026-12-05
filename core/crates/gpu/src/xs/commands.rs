@@ -444,6 +444,7 @@ pub(super) fn buffer_states(kind: Kind, count: u32, list: *const Barrier) -> Vec
 
 /// `ResourceBarrier` returns the console's "barrier actions" (u64): none to report.
 unsafe extern "system" fn resource_barrier<T: List>(p: *mut Com<T>, count: u32, list: *const Barrier) -> u64 {
+    let _cpu = crate::cpu_times::time(crate::cpu_times::Call::Barrier);
     let _scope = owner_scope(Owner::GpuObjects);
     let mut b = barriers(count, list);
     b.for_queue(rec(p).kind);
@@ -473,6 +474,7 @@ fn unknown_view(what: &str, handle: u64, kind: u32) {
 }
 
 unsafe extern "system" fn clear_rtv(p: *mut Com<GraphicsList>, handle: u64, color: *const [f32; 4], count: u32, list: *const RECT) {
+    let _cpu = crate::cpu_times::time(crate::cpu_times::Call::Clear);
     // SAFETY: a render target view descriptor in title memory.
     let Some((r, h)) = (unsafe { host_view(handle, RTV) }) else { return unknown_view("ClearRenderTargetView", handle, RTV) };
     // SAFETY: the title's colour.
@@ -509,6 +511,7 @@ unsafe extern "system" fn clear_uav_uint(
     count: u32,
     list: *const RECT,
 ) {
+    let _cpu = crate::cpu_times::time(crate::cpu_times::Call::Clear);
     let Some(v) = clear_views(p, "ClearUnorderedAccessViewUint", gpu, cpu) else { return };
     // SAFETY: the title's four values.
     let values = unsafe { values.as_ref() }.copied().unwrap_or_default();
@@ -535,6 +538,7 @@ unsafe extern "system" fn clear_uav_float(
     count: u32,
     list: *const RECT,
 ) {
+    let _cpu = crate::cpu_times::time(crate::cpu_times::Call::Clear);
     let Some(v) = clear_views(p, "ClearUnorderedAccessViewFloat", gpu, cpu) else { return };
     // SAFETY: the title's four values.
     let values = unsafe { values.as_ref() }.copied().unwrap_or_default();
@@ -560,6 +564,7 @@ unsafe extern "system" fn clear_dsv(
     count: u32,
     list: *const RECT,
 ) {
+    let _cpu = crate::cpu_times::time(crate::cpu_times::Call::Clear);
     // SAFETY: a depth view descriptor in title memory.
     let Some((_r, h)) = (unsafe { host_view(handle, DSV) }) else { return unknown_view("ClearDepthStencilView", handle, DSV) };
     let rects = rects(count, list);
@@ -577,6 +582,7 @@ unsafe extern "system" fn copy_buffer_region<T: List>(
     src_offset: u64,
     bytes: u64,
 ) {
+    let _cpu = crate::cpu_times::time(crate::cpu_times::Call::Copy);
     let (Some(d), Some(s)) = (resource(dst), resource(src)) else { return };
     let copies = buffer_copies(d, dst_offset, s, src_offset, bytes);
     rec(p).record(|l| {
@@ -661,6 +667,7 @@ unsafe extern "system" fn copy_texture_region<T: List>(
     src: *const Location,
     area: *const D3D12_BOX,
 ) {
+    let _cpu = crate::cpu_times::time(crate::cpu_times::Call::Copy);
     // SAFETY: the title's locations, or null.
     let named = |l: *const Location| unsafe { l.as_ref() }.and_then(|l| resource(l.resource));
     if let (Some(d), Some(s)) = (named(dst), named(src))
@@ -712,12 +719,14 @@ unsafe extern "system" fn copy_texture_region_x(
     area: *const D3D12_BOX,
     _flags: u32,
 ) {
+    let _cpu = crate::cpu_times::time(crate::cpu_times::Call::Copy);
     // SAFETY: the same shape without the flags.
     unsafe { copy_texture_region(p, dst, x, y, z, src, area) }
 }
 
 /// A buffer that starts inside its host buffer copies as a region of its own width.
 unsafe extern "system" fn copy_resource<T: List>(p: *mut Com<T>, dst: *mut c_void, src: *mut c_void) {
+    let _cpu = crate::cpu_times::time(crate::cpu_times::Call::Copy);
     let (Some(dr), Some(sr)) = (resource(dst), resource(src)) else { return };
     if stored_apart("ID3D12GraphicsCommandList::CopyResource", dr, sr) {
         return;
@@ -743,6 +752,7 @@ unsafe extern "system" fn copy_resource<T: List>(p: *mut Com<T>, dst: *mut c_voi
 }
 
 unsafe extern "system" fn copy_resource_x(p: *mut Com<GraphicsList>, dst: *mut c_void, src: *mut c_void, _flags: u32) {
+    let _cpu = crate::cpu_times::time(crate::cpu_times::Call::Copy);
     // SAFETY: the same shape without the flags.
     unsafe { copy_resource(p, dst, src) }
 }
@@ -1130,6 +1140,7 @@ unsafe extern "system" fn wait64<T: List>(p: *mut Com<T>, address: u64, func: u3
 
 /// `CopyMemoryToMemoryX(dst, src, bytes, flags)`: a buffer copy between title GPU addresses.
 unsafe extern "system" fn copy_memory<T: List>(p: *mut Com<T>, dst: u64, src: u64, bytes: u64, _flags: u32) {
+    let _cpu = crate::cpu_times::time(crate::cpu_times::Call::Copy);
     const SITE: &str = "ID3D12GraphicsCommandList::CopyMemoryToMemoryX";
     if bytes == 0 {
         return;
@@ -1217,16 +1228,19 @@ fn fill<T: List>(p: *mut Com<T>, site: &'static str, dst: u64, bytes: u64, value
 
 /// `FillMemoryWith32BitValueX(dst, bytes, value, flags)`.
 unsafe extern "system" fn fill32<T: List>(p: *mut Com<T>, dst: u64, bytes: u64, value: u32, _flags: u32) {
+    let _cpu = crate::cpu_times::time(crate::cpu_times::Call::Copy);
     fill(p, "ID3D12GraphicsCommandList::FillMemoryWith32BitValueX", dst, bytes, &[value]);
 }
 
 /// `FillMemoryWith64BitValueX(dst, bytes, value, flags)`.
 unsafe extern "system" fn fill64(p: *mut Com<GraphicsList>, dst: u64, bytes: u64, value: u64, _flags: u32) {
+    let _cpu = crate::cpu_times::time(crate::cpu_times::Call::Copy);
     fill(p, "ID3D12GraphicsCommandList::FillMemoryWith64BitValueX", dst, bytes, &[value as u32, (value >> 32) as u32]);
 }
 
 /// `FillMemoryWith128BitValueX(dst, bytes, value[4], flags)`.
 unsafe extern "system" fn fill128(p: *mut Com<GraphicsList>, dst: u64, bytes: u64, value: *const [u32; 4], _flags: u32) {
+    let _cpu = crate::cpu_times::time(crate::cpu_times::Call::Copy);
     // SAFETY: the title's four values, or null.
     let Some(v) = (unsafe { value.as_ref() }) else { return };
     fill(p, "ID3D12GraphicsCommandList::FillMemoryWith128BitValueX", dst, bytes, v);
@@ -1241,6 +1255,7 @@ unsafe extern "system" fn resolve_subresource(
     src_sub: u32,
     format: u32,
 ) {
+    let _cpu = crate::cpu_times::time(crate::cpu_times::Call::Copy);
     let (Some(d), Some(s)) = (resource(dst), resource(src)) else { return };
     if stored_apart("ID3D12GraphicsCommandList::ResolveSubresource", d, s) {
         return;

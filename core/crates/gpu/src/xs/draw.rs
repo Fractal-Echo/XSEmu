@@ -310,6 +310,7 @@ pub(super) fn draw_with(
     mesh: bool,
     issue: impl FnOnce(&ID3D12GraphicsCommandList),
 ) {
+    let _cpu = crate::cpu_times::time(crate::cpu_times::Call::Draw);
     match rec(p).draw(start_instance, first_vertex, mesh, issue) {
         Ok(()) => {
             super::activity::add(super::activity::Count::Draw, 1);
@@ -644,6 +645,7 @@ unsafe extern "system" fn execute_indirect(
     count: *mut c_void,
     count_at: u64,
 ) {
+    let _cpu = crate::cpu_times::time(crate::cpu_times::Call::Indirect);
     const SITE: &str = "command list::ExecuteIndirect";
     let _scope = owner_scope(Owner::GpuObjects);
     let inputs =

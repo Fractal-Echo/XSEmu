@@ -66,12 +66,16 @@ WarmupController::~WarmupController()
     }
 }
 
-QStringList WarmupController::warmupArguments(bool full)
+QStringList WarmupController::warmupArguments(bool full, const QString& gameFolder, const QString& settingsFile)
 {
     QStringList args{QStringLiteral("warm-up")};
     if (full)
         args << QStringLiteral("--full");
     args << QStringLiteral("--progress-json");
+    if (!settingsFile.isEmpty())
+        args << QStringLiteral("--settings") << QDir::toNativeSeparators(settingsFile);
+    if (!gameFolder.isEmpty())
+        args << QDir::toNativeSeparators(gameFolder);
     return args;
 }
 
@@ -169,7 +173,9 @@ bool WarmupController::start(bool full, const Game& forGame, QString* error)
         }
     });
     setState(State::Running);
-    p->startTree(m_settings.emulatorPath(), warmupArguments(full));
+    const QString coreSettings = forGame.isValid() ? Paths::coreSettingsToml(forGame.titleId()) : QString();
+    p->startTree(m_settings.emulatorPath(),
+                 warmupArguments(full, forGame.isValid() ? forGame.folder : QString(), QFileInfo(coreSettings).isFile() ? coreSettings : QString()));
     return true;
 }
 

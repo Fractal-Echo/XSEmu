@@ -1016,7 +1016,26 @@ impl Bindless {
             self.make_sampler(placed.index, &sampler);
         }
         drop(st);
+        super::record::sampler(words, placed.index);
         Some(placed.index)
+    }
+
+    /// Pins each static sampler where an earlier run of the title placed it (the pipeline record's), before anything
+    /// else is placed, so its programs translate to the DXIL they did then; how many were placed.
+    pub fn place_static_samplers(&self, placed: &[([u32; 4], u32)]) -> usize {
+        let _scope = owner_scope(Owner::GpuObjects);
+        let mut st = self.lock();
+        let mut count = 0;
+        for &(words, index) in placed {
+            let Some(sampler) = translate::sampler(&words) else { continue };
+            if let Some(p) = st.samplers_pool.pin_at(words, index) {
+                if p.make {
+                    self.make_sampler(p.index, &sampler);
+                }
+                count += usize::from(p.index == index);
+            }
+        }
+        count
     }
 
     /// Makes host sampler `index` from `s`, and its twin without a depth comparison `PLAIN_SAMPLERS` above it (the

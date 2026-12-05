@@ -29,7 +29,7 @@ xsemu-telemetry.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 miniz_oxide = "0.8"
-windows = { workspace = true, features = ["Win32_Foundation", "Win32_Graphics_Dxgi"] }
+windows = { workspace = true, features = ["Win32_Foundation", "Win32_Graphics_Dxgi", "Win32_System_Diagnostics_ToolHelp"] }
 
 [dev-dependencies]
 miniz_oxide = "0.8"

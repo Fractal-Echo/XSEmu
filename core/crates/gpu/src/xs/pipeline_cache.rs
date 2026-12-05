@@ -101,6 +101,11 @@ pub fn load(key: &[u8; 16]) -> Option<Vec<u8>> {
     blob
 }
 
+/// Whether a compiled pipeline is kept under `key`, whole, without counting a miss.
+pub fn has(key: &[u8; 16]) -> bool {
+    path(key).and_then(|p| std::fs::read(p).ok()).is_some_and(|f| decode(&f).is_some())
+}
+
 /// Keeps `blob` under `key`, if pipelines are kept.
 pub fn store(key: &[u8; 16], blob: &[u8]) {
     let Some(path) = path(key) else { return };
@@ -170,6 +175,7 @@ mod tests {
         store(&k, b"blob");
         assert_eq!(load(&k).as_deref(), Some(&b"blob"[..]));
         assert_eq!(load(&key(&[b"other"])), None);
+        assert!(has(&k) && !has(&key(&[b"other"])));
         set_folder(Some(dir.clone()), b"adapter, driver 2").unwrap();
         assert_ne!(key(&[b"pipeline"]), k, "another driver's forms are under other keys");
         set_folder(None, &[]).unwrap();

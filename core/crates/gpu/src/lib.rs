@@ -7,6 +7,7 @@
 
 #[cfg(windows)]
 pub mod blit;
+pub mod cpu_times;
 #[cfg(windows)]
 pub mod d3d;
 #[cfg(windows)]
@@ -67,6 +68,14 @@ pub const SETTINGS: &[Def] = &[
         apply: Apply::Restart,
     },
     Def {
+        id: "gpu.cpu_times",
+        group: "GPU",
+        label: "Time D3D12.X calls on the CPU",
+        help: "Diagnostics: time each D3D12.X call the title's threads make into the Core (draws, dispatches, ExecuteIndirect, pipeline and root argument sets, barriers, copies, clears, ExecuteCommandLists, page remaps, presents) and, with gpu.activity on, log every 10 seconds each kind's calls, time, time a call and longest call. Costs two clock reads a call.",
+        kind: Kind::Bool { default: false },
+        apply: Apply::Restart,
+    },
+    Def {
         id: "gpu.slow_compiles",
         group: "GPU",
         label: "Log slow pipeline compiles",
@@ -94,7 +103,7 @@ pub const SETTINGS: &[Def] = &[
         id: "gpu.shader_cache",
         group: "GPU",
         label: "Translation cache",
-        help: "Keep each program's translation in xsemu-shader-cache and each compiled pipeline in xsemu-pipeline-cache in the run's sandbox, so the next launch reads them back instead of translating and compiling again.",
+        help: "Keep each program's translation in xsemu-shader-cache and each compiled pipeline in xsemu-pipeline-cache in the run's sandbox, so the next launch reads them back instead of translating and compiling again, and record each pipeline the run builds in the title's record in xsemu-pipeline-record, which xsemu-core warm-up builds from before the next launch.",
         kind: Kind::Bool { default: true },
         apply: Apply::Restart,
     },
@@ -127,6 +136,14 @@ pub const SETTINGS: &[Def] = &[
         group: "GPU",
         label: "Build pipelines for the buffers bound",
         help: "With lazy pipelines, a pipeline is built for the formats and range modes of the buffers its first draws bind (each V#'s word 3, read where the program loads it), so the driver compiles only that shape's decode instead of every format's. Another shape gets its own build, up to 4 a pipeline; past them, the build that decodes each buffer as it runs. Off builds each pipeline once, for any buffer.",
+        kind: Kind::Bool { default: true },
+        apply: Apply::Restart,
+    },
+    Def {
+        id: "gpu.specialize_volatile",
+        group: "GPU",
+        label: "Build pipelines for buffers in volatile tables",
+        help: "With gpu.specialize_buffers, a bind reads each V#'s word 3 from a volatile descriptor table too (root signature version 1.0, or a range marked DESCRIPTORS_VOLATILE), where the title may still change it until the list runs. The program checks each such word as it runs and reaches nothing through a V# that changed since its build, and each submit reads the words again: when one changed, gpu.log_failures says so and its pipeline reads volatile V#s as it runs from then on. Off reads only static tables at a bind.",
         kind: Kind::Bool { default: true },
         apply: Apply::Restart,
     },

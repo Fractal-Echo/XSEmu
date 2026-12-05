@@ -42,6 +42,17 @@ pub fn specializes() -> bool {
     SPECIALIZE.load(Ordering::Relaxed)
 }
 
+static VOLATILE: AtomicBool = AtomicBool::new(true);
+
+/// Reads V# words from volatile tables at a bind too, each submit reading them again (`gpu.specialize_volatile`).
+pub fn set_specialize_volatile(on: bool) {
+    VOLATILE.store(on, Ordering::Relaxed);
+}
+
+pub fn specializes_volatile() -> bool {
+    VOLATILE.load(Ordering::Relaxed)
+}
+
 /// What a pipeline whose programs trace rays is built as while `gpu.raytracing` is off, and what each draw or dispatch
 /// that binds it fails with: it is skipped and counted (`pipeline_stats::STATS.rays_skipped`), not logged as a failure.
 /// A customer HRESULT, so no host call answers with it.
@@ -415,8 +426,13 @@ impl Drop for Admitted {
 /// PC's available memory, as the sampler last saw it, holds its peak beside the running ones' ([`room`]) and no large
 /// one waiting is needed more ([`first`]), so a draw that comes to wait on a compile held back gets it next.
 pub fn admit(dxil: usize) -> Admitted {
+    admit_unless(dxil, || false).expect("never gives up")
+}
+
+/// As [`admit`], giving up (`None`) once `give_up` says so while it waits for memory.
+pub fn admit_unless(dxil: usize, give_up: impl Fn() -> bool) -> Option<Admitted> {
     if dxil < LARGE_DXIL {
-        return Admitted { large: false, id: running().start() };
+        return Some(Admitted { large: false, id: running().start() });
     }
     let me = NEED.get();
     let mut large = LARGE.lock().unwrap_or_else(|e| e.into_inner());
@@ -428,6 +444,14 @@ pub fn admit(dxil: usize) -> Admitted {
         if go {
             break;
         }
+        if give_up() {
+            let at = large.waiting.iter().position(|&w| w == me).expect("waiting");
+            large.waiting.swap_remove(at);
+            drop(large);
+            LARGE_ENDED.notify_all();
+            running().hold(-1);
+            return None;
+        }
         HELD.fetch_add(1, Ordering::Relaxed);
         large = LARGE_ENDED.wait_timeout(large, std::time::Duration::from_millis(100)).unwrap_or_else(|e| e.into_inner()).0;
     }
@@ -438,7 +462,7 @@ pub fn admit(dxil: usize) -> Admitted {
     LARGE_ENDED.notify_all();
     let mut running = running();
     running.hold(-1);
-    Admitted { large: true, id: running.start() }
+    Some(Admitted { large: true, id: running.start() })
 }
 
 /// Whether `available` bytes, less [`MEMORY_FLOOR`], hold the peak of each of `running` large compiles and one more.
@@ -459,6 +483,11 @@ fn below_normal() {
 
 static CONFIGURED: AtomicUsize = AtomicUsize::new(0);
 static POOL: OnceLock<Option<&'static Pool>> = OnceLock::new();
+
+/// How many times a large compile has been held back for memory so far ([`admit`]).
+pub fn held_for_memory() -> usize {
+    HELD.load(Ordering::Relaxed)
+}
 
 /// The PC's hardware threads.
 pub fn hardware_threads() -> usize {
@@ -620,6 +649,24 @@ mod tests {
         assert!(gate().contains("compiling (longest"), "{}", gate());
         drop(small);
         assert!(!running().started.contains_key(&id), "and no longer once it ends");
+    }
+
+    #[test]
+    fn a_large_compile_waiting_for_memory_gives_up_when_told_and_leaves_the_gate_as_it_found_it() {
+        static BLOCKED: AtomicU8 = AtomicU8::new(Need::Blocking as u8);
+        let ahead = AtomicU8::new(Need::Ahead as u8);
+        let ahead_of_me = &BLOCKED as *const AtomicU8 as usize;
+        LARGE.lock().unwrap().waiting.push(ahead_of_me);
+        let _job = Needed::enter(&ahead);
+        let asked = std::cell::Cell::new(0);
+        let admitted = admit_unless(LARGE_DXIL, || {
+            asked.set(asked.get() + 1);
+            asked.get() == 2
+        });
+        assert!(admitted.is_none() && asked.get() == 2, "waits behind the blocked draw's compile, then gives up");
+        let mut large = LARGE.lock().unwrap();
+        assert_eq!(large.waiting.iter().filter(|&&w| w == ahead_of_me).count(), 1, "only its own place taken back");
+        large.waiting.retain(|&w| w != ahead_of_me);
     }
 
     #[test]

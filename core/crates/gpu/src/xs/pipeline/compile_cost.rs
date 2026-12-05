@@ -60,7 +60,7 @@ fn known(native: &xsemu_shader::container::NativeProgram) -> Known {
     let runs = std::env::var_os("XSEMU_COMPILE_RUNS").is_some();
     let buffer_runs =
         if runs { places.iter().take(KNOWN_RUNS as usize).enumerate().map(|(k, &p)| (p, k as u8)).collect() } else { Vec::new() };
-    Known { buffer_word3: places.into_iter().map(|p| (p, word3)).collect(), buffer_runs, images_apart }
+    Known { buffer_word3: places.into_iter().map(|p| (p, word3)).collect(), buffer_runs, images_apart, ..Known::default() }
 }
 
 /// A compile's milliseconds, and each stage's name and DXIL bytes.

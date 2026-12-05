@@ -275,8 +275,10 @@ fn begin(engine: &Engine, mut job: Job) -> Result<(), i32> {
         };
         job.view = Some(PageDestination { view, landing });
     }
+    job.times.mapped = stats::stamp();
     let plan = job.plan;
     job.writing = Some(xsemu_memory::watch::writing(plan.destination, u64::from(plan.destination_size)));
+    job.times.tracked = stats::stamp();
     if !writable(plan.destination, plan.destination_size as usize) {
         stats::COUNTERS.unwritable.fetch_add(1, Ordering::Relaxed);
         return fail(job, error::ACCESS_VIOLATION);
@@ -315,8 +317,13 @@ fn begin(engine: &Engine, mut job: Job) -> Result<(), i32> {
     let buffer = unsafe { std::slice::from_raw_parts_mut(into, plan.source_size as usize) };
     // SAFETY: the job is ours until the read starts.
     unsafe { (*raw).job.times.started = stats::stamp() };
+    let call = stats::stamp();
     // SAFETY: an open overlapped file associated with the port.
-    match unsafe { ReadFile(handle, Some(buffer), None, Some(&raw mut (*raw).ov)) } {
+    let result = unsafe { ReadFile(handle, Some(buffer), None, Some(&raw mut (*raw).ov)) };
+    if let Some(call) = call {
+        stats::COUNTERS.read_call(call.elapsed().as_nanos() as u64, result.is_ok());
+    }
+    match result {
         Ok(()) => Ok(()),
         Err(e) if e.code() == ERROR_IO_PENDING.to_hresult() => Ok(()),
         Err(e) => {
@@ -398,7 +405,7 @@ fn done(mut job: Job, staging: Vec<u8>, key: usize, bytes: u32, failed: Option<w
     let result = match plan.transform {
         Transform::Zlib => {
             stats::COUNTERS.inflated.fetch_add(1, Ordering::Relaxed);
-            inflate::zlib(source, dst).inspect_err(|_| {
+            timed_inflate(source, dst).inspect_err(|_| {
                 stats::COUNTERS.inflate_failures.fetch_add(1, Ordering::Relaxed);
             })
         }
@@ -411,7 +418,7 @@ fn done(mut job: Job, staging: Vec<u8>, key: usize, bytes: u32, failed: Option<w
             }
             packed.resize(intermediate as usize, 0);
             stats::COUNTERS.inflated.fetch_add(1, Ordering::Relaxed);
-            match inflate::zlib(source, &mut packed) {
+            match timed_inflate(source, &mut packed) {
                 Ok(n) if n == packed.len() => unpack(mode, &packed, dst),
                 Ok(_) => Err(error::INVALID_INTERMEDIATE_SIZE),
                 Err(hr) => {
@@ -435,6 +442,16 @@ fn done(mut job: Job, staging: Vec<u8>, key: usize, bytes: u32, failed: Option<w
         }
         Err(hr) => finish(job, hr, true, read, 0),
     }
+}
+
+/// Inflates zlib `src` into `dst`, timed under `storage.stage_times`.
+fn timed_inflate(src: &[u8], dst: &mut [u8]) -> Result<usize, i32> {
+    let start = stats::stamp();
+    let result = inflate::zlib(src, dst);
+    if let Some(start) = start {
+        stats::COUNTERS.inflate_ns.fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+    result
 }
 
 /// Unpacks BCPack `src` in `mode` into all of `dst`, with the tables the plan was made for.

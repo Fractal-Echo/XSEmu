@@ -9,6 +9,7 @@
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
 use std::ffi::c_void;
+use std::sync::atomic::Ordering;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
@@ -23,7 +24,7 @@ use windows::core::Interface;
 
 use super::abi::{Edition, Iface};
 use super::allocator::{Allocator, Kind, Segment};
-use super::binder::{self, Roots};
+use super::binder::{self, Roots, WordCheck};
 use super::com::{Class, Com, ComPtr, E_FAIL, E_INVALIDARG, E_NOTIMPL, Hresult, S_OK, Unknown, downcast};
 use super::device::Device;
 use super::draw::DrawState;
@@ -73,6 +74,8 @@ struct Recording {
     buffer_states: HashMap<(u64, u64), D3D12_RESOURCE_STATES>,
     /// The known runs the list's draws and dispatches hold, checked at each submit.
     known: Vec<KnownCheck>,
+    /// The V#s its binds read from volatile tables, and the pipeline built for each, checked at each submit.
+    words: HashMap<(WordCheck, usize), ComPtr<PipelineState>>,
 }
 
 /// A gather buffer, the bytes of it the segment used, and the state its last use left it in.
@@ -313,6 +316,17 @@ impl Recorder {
             );
         }
         self.device.inner.bindless.recheck(&mut r.known);
+        let bindless = &self.device.inner.bindless;
+        for ((check, _), pipeline) in &r.words {
+            if !check.holds(|at| bindless.heap_word(at)) {
+                pipeline.inner.volatile_changed.store(true, Ordering::Relaxed);
+                super::failures::failed(
+                    E_NOTIMPL,
+                    "ExecuteCommandLists (a V# in a volatile table changed after a draw or dispatch built for it was recorded; that work reaches nothing through it, and its pipeline reads volatile V#s as it runs from now on)",
+                    || format!("{:#x}", check.at),
+                );
+            }
+        }
         if r.current.is_none() {
             return Ok(Batch::Closed(r.closed.clone()));
         }
@@ -487,19 +501,24 @@ impl Recorder {
 
     /// What a draw (or with `compute`, a dispatch) binds for a program of root layout `layout` whose V#s are read at
     /// `places`: each V#'s word 3 where the root arguments set put its table, when the root signature (`static_tables`)
-    /// says its descriptors are static while set and a shader-visible heap holds it (a loose or volatile table's V#s
-    /// are read as the program runs). A V# whose range one directory run covers takes the next of `runs`, the draw's
+    /// says its descriptors are static while set and a shader-visible heap holds it (a loose table's V#s are read as the
+    /// program runs). Under `gpu.specialize_volatile`, until a submit of `pso` found one changed, a volatile table's are
+    /// read too, into `words` for the list's submits to read again. A V# whose range one directory run covers takes the next of `runs`, the draw's
     /// `Bindings::known_runs`, while there is one. Its image `pairs` are apart where the root arguments put each pair's
     /// two descriptors at different places ([`binder::images_apart`]).
+    #[allow(clippy::too_many_arguments)]
     fn known(
         &self,
         compute: bool,
-        static_tables: &[bool],
+        pso: &PipelineState,
         layout: &[RootParam],
         places: &[BufferPlace],
         pairs: &[ImagePair],
         runs: &RefCell<Vec<(KnownRun, u64, u64)>>,
+        words: &RefCell<Vec<WordCheck>>,
     ) -> Known {
+        let static_tables = pso.static_tables();
+        let volatile = super::compile::specializes_volatile() && !pso.volatile_changed.load(Ordering::Relaxed);
         if places.is_empty() && pairs.is_empty() {
             return Known::default();
         }
@@ -515,11 +534,13 @@ impl Recorder {
             runs.push((KnownRun { srv, uav, delta, reserved: 0 }, base, bytes));
             Some(runs.len() as u8 - 1)
         };
-        let mut known = binder::known(layout, args, static_tables, places, |at| bindless.heap_word(at), run);
+        let mut checks = words.borrow_mut();
+        let checks = volatile.then_some(&mut *checks);
+        let mut known = binder::known(layout, args, static_tables, places, |at| bindless.heap_word(at), run, checks);
         if known.buffer_word3.len() < places.len() {
             let _scope = owner_scope(Owner::GpuObjects);
             for &place in places {
-                if let Some(why) = binder::unread(layout, args, static_tables, place, |at| bindless.heap_word(at)) {
+                if let Some(why) = binder::unread(layout, args, static_tables, volatile, place, |at| bindless.heap_word(at)) {
                     say_unread(why);
                 }
             }
@@ -574,8 +595,9 @@ impl Recorder {
         };
         let Some(pipeline) = pipeline else { return Err((E_INVALIDARG, "no pipeline is set".into())) };
         let pso = &pipeline.inner;
-        let runs = RefCell::new(Vec::new());
-        let (programs, host) = pso.bind(&|layout, places, pairs| self.known(true, pso.static_tables(), layout, places, pairs, &runs))?;
+        let _scope = owner_scope(Owner::GpuObjects);
+        let (runs, words) = (RefCell::new(Vec::new()), RefCell::new(Vec::new()));
+        let (programs, host) = pso.bind(&|layout, places, pairs| self.known(true, pso, layout, places, pairs, &runs, &words))?;
         let Programs::Compute { program, threads } = programs else {
             return Err((E_INVALIDARG, "the pipeline set is a graphics pipeline".into()));
         };
@@ -592,7 +614,8 @@ impl Recorder {
         let root = host_root(&self.device.inner).map_err(|hr| (hr, "the host has no binding contract root signature".to_string()))?;
         let _scope = owner_scope(Owner::GpuObjects);
         let mut r = self.lock();
-        let Recording { current: Some(segment), allocator: Some(allocator), known, .. } = &mut *r else { return Ok(()) };
+        let Recording { current: Some(segment), allocator: Some(allocator), known, words: checked, .. } = &mut *r else { return Ok(()) };
+        hold_words(checked, words.into_inner(), &pipeline);
         let b0 = user_data(&user, program.code.address());
         let no_room = |e: windows::core::Error| (e.code().0, "no upload memory for the root constants".to_string());
         let [b0] = allocator.inner.constants([&b0]).map_err(no_room)?;
@@ -648,10 +671,9 @@ impl Recorder {
         };
         let Some(pipeline) = pipeline else { return Err((E_INVALIDARG, "no pipeline is set".into())) };
         let _scope = owner_scope(Owner::GpuObjects);
-        let runs = RefCell::new(Vec::new());
-        let (programs, host) = pipeline
-            .inner
-            .bind(&|layout, places, pairs| self.known(false, pipeline.inner.static_tables(), layout, places, pairs, &runs))?;
+        let (runs, words) = (RefCell::new(Vec::new()), RefCell::new(Vec::new()));
+        let (programs, host) =
+            pipeline.inner.bind(&|layout, places, pairs| self.known(false, &pipeline.inner, layout, places, pairs, &runs, &words))?;
         let Programs::Graphics(stages) = programs else {
             return Err((E_INVALIDARG, "the pipeline set is a compute pipeline".into()));
         };
@@ -696,7 +718,10 @@ impl Recorder {
         let root =
             graphics_root(&self.device.inner).map_err(|hr| (hr, "the host has no binding contract graphics root signature".to_string()))?;
         let mut r = self.lock();
-        let Recording { current: Some(segment), allocator: Some(allocator), draw: state, known, .. } = &mut *r else { return Ok(()) };
+        let Recording { current: Some(segment), allocator: Some(allocator), draw: state, known, words: checked, .. } = &mut *r else {
+            return Ok(());
+        };
+        hold_words(checked, words.into_inner(), &pipeline);
         bindings.vertex_buffers = state.vertex_buffers;
         let mut at = Vec::with_capacity(b0s.len());
         for (stage, b0) in &b0s {
@@ -1030,5 +1055,12 @@ fn say_unread(why: String) {
     let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
     if said.len() < 16 && said.insert(why.clone()) {
         eprintln!("xsemu-core: d3d12_xs: gpu.specialize_buffers: a bind reads a V#'s word 3 as the program runs: {why}");
+    }
+}
+
+/// Holds a bind's volatile-table reads `words` for the list's submits, with the pipeline built for them.
+fn hold_words(held: &mut HashMap<(WordCheck, usize), ComPtr<PipelineState>>, words: Vec<WordCheck>, pipeline: &ComPtr<PipelineState>) {
+    for check in words {
+        held.entry((check, pipeline.as_raw() as usize)).or_insert_with(|| pipeline.clone());
     }
 }

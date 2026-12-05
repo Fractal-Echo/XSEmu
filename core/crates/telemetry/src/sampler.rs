@@ -108,6 +108,15 @@ impl Snapshot {
         if total == 0 { 0.0 } else { unnamed.max(0) as f32 / total as f32 }
     }
 
+    /// The sampler's own cost as a log line: this sample's time and the longest so far.
+    pub fn sampler_line(&self) -> String {
+        format!(
+            "telemetry: sampler {:.2} ms per sample (longest {:.2} ms)",
+            self.sample_ms,
+            SAMPLE_MAX_US.load(Ordering::Relaxed) as f32 / 1000.0
+        )
+    }
+
     /// The memory books as log lines, one per domain: its total, each owner holding bytes, biggest
     /// first, and what no owner names.
     pub fn memory_lines(&self) -> Vec<String> {
@@ -469,9 +478,16 @@ fn sample(probe: &mut crate::sys::Probe, waits: &mut Waits, places: &mut Places)
         frame,
         pipeline_waits,
         verdict,
-        sample_ms: started.elapsed().as_secs_f32() * 1000.0,
+        sample_ms: {
+            let ms = started.elapsed().as_secs_f32() * 1000.0;
+            SAMPLE_MAX_US.fetch_max((ms * 1000.0) as u32, Ordering::Relaxed);
+            ms
+        },
     }
 }
+
+/// The longest sample so far, in microseconds.
+static SAMPLE_MAX_US: AtomicU32 = AtomicU32::new(0);
 
 #[cfg(test)]
 mod tests {
@@ -578,6 +594,8 @@ mod tests {
             ]
         );
         assert_eq!(Snapshot::default().memory_lines()[1], "memory VRAM: no adapter; no owner holds any; unnamed 0.0 MB (0%)");
+        let line = Snapshot { sample_ms: 1.25, ..Snapshot::default() }.sampler_line();
+        assert!(line.starts_with("telemetry: sampler 1.25 ms per sample (longest "), "{line}");
     }
 
     #[test]

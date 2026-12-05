@@ -553,6 +553,7 @@ impl Class for Queue {
 }
 
 unsafe extern "system" fn execute_lists(p: This, count: u32, lists: *const *mut c_void) {
+    let _cpu = crate::cpu_times::time(crate::cpu_times::Call::Submit);
     let q = this(p);
     if lists.is_null() {
         return;
@@ -617,6 +618,7 @@ fn payload(data: *const c_void, size: u32) -> Vec<u8> {
 /// queue ran before has finished on the host. The parameters (immediate threshold, extended
 /// descriptions, flags) tune the console's flip timing, which the Core's presenter owns.
 unsafe extern "system" fn present_x(p: This, count: u32, planes: *const PlaneParams, _params: *const c_void) -> Hresult {
+    let _cpu = crate::cpu_times::time(crate::cpu_times::Call::Present);
     #[allow(clippy::redundant_closure_call)]
     let hr: Hresult = (move || -> Hresult {
         let called = super::frame::now();
@@ -646,6 +648,7 @@ unsafe extern "system" fn present_x(p: This, count: u32, planes: *const PlanePar
 /// `gpu.queued_remaps`, returns once they are checked and queued, as a queue method does, the queue's
 /// signals and presents after it waiting for it on the submit thread.
 fn remap(q: &Queue, site: &'static str, batches: &[(u64, Vec<Range>)], pool: u64, pool_pages: u64) -> Hresult {
+    let _cpu = crate::cpu_times::time(crate::cpu_times::Call::Remap);
     let _scope = owner_scope(Owner::GpuObjects);
     let fail = |hr: Hresult, why: String| failures::failed(hr, site, || why);
     let remaps = match pages::plan(batches.iter().map(|(at, r)| (*at, &r[..])), pool, pool_pages) {
