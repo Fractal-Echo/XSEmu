@@ -1167,6 +1167,7 @@ impl<'m, 'p> Ctx<'m, 'p> {
             let at = next - u32::from(inst.words);
             let name = inst.op.name();
             let skip = std::env::var("ABL_UPTO").ok().and_then(|v| v.parse::<u32>().ok()).is_some_and(|k| at >= k)
+                || std::env::var("ABL_BELOW").ok().and_then(|v| v.parse::<u32>().ok()).is_some_and(|k| at < k)
                 || std::env::var("ABL_OPS")
                     .ok()
                     .is_some_and(|l| l.split(',').any(|n| n == name || (n.ends_with('*') && name.starts_with(&n[..n.len() - 1]))));

@@ -19,6 +19,24 @@ fn compile_size() {
         let Ok(file) = std::fs::read(path.trim()) else { continue };
         let Ok(Pipeline::Compute { registers, metadata, code }) = Pipeline::decode(&file) else { continue };
         let Ok(native) = serialized::compute(registers, metadata, code) else { continue };
+        if let Ok(range) = std::env::var("XSEMU_SIZE_CFG") {
+            let r: Vec<u32> = range.split(',').filter_map(|x| x.parse().ok()).collect();
+            if let Ok(p) = xsemu_shader::ir::Program::build(&native.code, native.stage, native.wave) {
+                println!("  loops: {:?}", p.loops().iter().map(|(h, b)| (*h, p.blocks[*h as usize].at, b.clone())).collect::<Vec<_>>());
+                for (k, b) in p.blocks.iter().enumerate() {
+                    let end = b.at + b.insts.iter().map(|i| u32::from(i.words)).sum::<u32>();
+                    if end < r[0] || b.at > r[1] {
+                        continue;
+                    }
+                    println!("  block {k} @{} preds {:?} term {:?}", b.at, b.preds, b.term);
+                    let mut at = b.at;
+                    for i in &b.insts {
+                        println!("    @{at} {i}");
+                        at += u32::from(i.words);
+                    }
+                }
+            }
+        }
         xsemu_shader::cache::forget();
         xsemu_shader::testing::set_op_costs(true);
         let _ = xsemu_shader::testing::take_op_costs();
