@@ -176,6 +176,68 @@ fn split(
     Ok(Split { parts, cuts, registers, lds_bytes, host_threads })
 }
 
+/// Lever only: why places to cut are missing in `native`.
+pub fn census(native: &NativeProgram, known: &Known) -> String {
+    let Ok(code) = Ok::<_, ()>(native.code_with_exports(|_| super::ExportFormat::Abgr32)) else { return String::new() };
+    let Ok(program) = Program::build(&code, native.stage, native.wave) else { return "cfg".into() };
+    let sources = crate::ir::sources::Sources::new(&program);
+    let Ok((bounds, _, _)) = super::images::bind(&sources, native, &mut |_| Some(0), known.images_apart) else { return "bind".into() };
+    let loads: Vec<((usize, usize), (usize, usize))> = bounds
+        .iter()
+        .flat_map(|(&at, b)| {
+            let sampler = match &b.sampler {
+                Some(super::images::SamplerAt::Heap(p)) => Some(p),
+                _ => None,
+            };
+            [Some(&b.place), sampler].into_iter().flatten().filter_map(move |p| match p {
+                super::images::Place::At { load: Some(load), .. } => Some((at, *load)),
+                _ => None,
+            })
+        })
+        .collect();
+    let followed = bounds.values().filter(|b| matches!(b.place, super::images::Place::Followed { .. })).count();
+    let uses_lds = program.instructions().any(|i| matches!(i.fields, Fields::Ds(_)));
+    let blocked = std::cell::RefCell::new(crate::hash::FxMap::<(usize, usize), u32>::default());
+    let (with, total) = candidates(&program, uses_lds, |after| {
+        let mut any = false;
+        for &(at, load) in &loads {
+            if after(at) && !after(load) {
+                *blocked.borrow_mut().entry(load).or_default() += 1;
+                any = true;
+            }
+        }
+        any
+    });
+    let (without, _) = candidates(&program, uses_lds, |_| false);
+    let (bare, _) = candidates(&program, false, |_| false);
+    let bins = |c: &[(Cut, u64)]| {
+        let mut b = [0u32; 20];
+        for (_, w) in c {
+            b[((*w * 20) / total.max(1)).min(19) as usize] += 1;
+        }
+        b
+    };
+    let idom = program.idom();
+    let mut top: Vec<_> = blocked.into_inner().into_iter().collect();
+    top.sort_by_key(|x| std::cmp::Reverse(x.1));
+    top.truncate(6);
+    let mut out = format!(
+        "blocks {} weight {total} lds {uses_lds} images {} soffset-loads {} followed {followed}\n  candidates {} | without soffset rule {} | without lds rule {}\n",
+        program.blocks.len(),
+        bounds.len(),
+        loads.len(),
+        with.len(),
+        without.len(),
+        bare.len()
+    );
+    out += &format!("  bins with    {:?}\n  bins without {:?}\n  bins bare    {:?}\n", bins(&with), bins(&without), bins(&bare));
+    out += &format!("  top blocking loads (block, index) -> places: {top:?}\n");
+    for pieces in [2, 3, 4, 6, 8] {
+        out += &format!("  choose {pieces}: {:?} / without soffset {:?}\n", choose(&idom, &with, total, pieces), choose(&idom, &without, total, pieces));
+    }
+    out
+}
+
 /// A rough cost of an instruction's lowering, for balancing parts.
 fn weight(op: Op, fields: &Fields) -> u64 {
     match fields {
