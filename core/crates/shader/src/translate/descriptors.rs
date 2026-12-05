@@ -232,14 +232,14 @@ fn moved_from(sources: &Sources, at: (BlockId, usize), holder: Holder) -> Result
     let lane = |o: Option<Operand>| match o? {
         Operand::Int(n) => Some(n as u8 & mask),
         Operand::Literal(n) => Some(n as u8 & mask),
-        Operand::Sgpr(x) => folded(sources, at.0, at.1, x, &Fold::default()).map(|n| n as u8 & mask),
-        _ => None,
+        o => folded(sources, at.0, at.1, sgpr(&o)?, &Fold::default()).map(|n| n as u8 & mask),
     };
+    if let Holder::Sgpr(r) = holder
+        && let Some(from) = copied(inst, r)
+    {
+        return Ok(Step::Moved(Holder::Sgpr(from)));
+    }
     Ok(match (holder, inst.op.name(), &inst.fields) {
-        (Holder::Sgpr(_), "s_mov_b32", Fields::Sop1 { src0: Operand::Sgpr(x), .. }) => Step::Moved(Holder::Sgpr(*x)),
-        (Holder::Sgpr(r), "s_mov_b64", Fields::Sop1 { sdst: Operand::Sgpr(d), src0: Operand::Sgpr(x) }) => {
-            Step::Moved(Holder::Sgpr(x.wrapping_add(r.wrapping_sub(*d))))
-        }
         (Holder::Sgpr(r), "v_readlane_b32", Fields::Valu(v)) => match (v.src[0], lane(v.src[1])) {
             (Some(Operand::Vgpr(x)), Some(l)) => Step::Moved(Holder::Lane(x, l)),
             _ => Step::Made(r),
@@ -247,7 +247,7 @@ fn moved_from(sources: &Sources, at: (BlockId, usize), holder: Holder) -> Result
         (Holder::Sgpr(r), ..) => Step::Made(r),
         (Holder::Lane(_, l), "v_writelane_b32", Fields::Valu(v)) => match (v.src[0], lane(v.src[1])) {
             (_, Some(k)) if k != l => Step::Past,
-            (Some(Operand::Sgpr(x)), Some(_)) => Step::Moved(Holder::Sgpr(x)),
+            (Some(o), Some(_)) if sgpr(&o).is_some() => Step::Moved(Holder::Sgpr(o.code() as u8)),
             (_, Some(_)) => return Err("a spill lane written with other than an SGPR".into()),
             (_, None) => return Err("a spill lane written at a lane the program computes".into()),
         },
@@ -1082,6 +1082,30 @@ mod tests {
         assert_eq!(traced(a.clone(), 30, 1), Origin::Other("a spill lane written by v_mov_b32".into()));
         a.v("v_readlane_b32", 31, &[Vgpr(41), Int(3)]);
         assert_eq!(traced(a, 31, 1), Origin::Other("a spill lane the program didn't write".into()));
+    }
+
+    #[test]
+    fn a_descriptor_loaded_up_to_vcc_and_spilled_from_it_is_traced_through_the_lanes() {
+        let mut a = Asm::new();
+        a.sop1("s_mov_b32", Sgpr(5), Literal(0x1234));
+        a.smem("s_load_dwordx8", 100, 4, 0x40, None);
+        for k in 0..8u8 {
+            let from = match 100 + k {
+                106 => VccLo,
+                107 => VccHi,
+                r => Sgpr(r),
+            };
+            a.v("v_writelane_b32", 40, &[from, Int(k as i8 + 21)]);
+        }
+        a.sop1("s_mov_b64", VccLo, Int(0));
+        for k in 0..8u8 {
+            a.v("v_readlane_b32", 20 + k, &[Vgpr(40), Int(k as i8 + 21)]);
+        }
+        let high = "high half a constant".to_string();
+        assert_eq!(
+            traced(a, 20, 8),
+            Origin::Indexed { param: 1, root: RootType::Table, load: (0, 1), offset: 0x40, soffset: None, high, address: None }
+        );
     }
 
     #[test]
