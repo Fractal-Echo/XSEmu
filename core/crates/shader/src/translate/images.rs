@@ -849,7 +849,8 @@ pub(super) fn lower(cx: &mut Ctx<'_, '_>, op: Op, m: &Mimg) -> Result<()> {
         let cases = (1..blocks.len())
             .map(|c| {
                 let (written, ty) = kinds[c];
-                (cx.b.module.constant(Const::Int(cx.t.i32, class_of(ty) + 3 * i64::from(written))), blocks[c])
+                let view = views.iter().position(|&w| w == written).expect("a kind's view") as i64;
+                (cx.b.module.constant(Const::Int(cx.t.i32, class_of(ty) + 3 * view)), blocks[c])
             })
             .collect();
         cx.b.switch(class, blocks[0], cases);
