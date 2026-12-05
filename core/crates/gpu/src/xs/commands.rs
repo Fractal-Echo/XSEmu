@@ -36,9 +36,10 @@ fn host<'a>(raw: *mut c_void) -> Option<&'a ID3D12Resource> {
     resource(raw).filter(|r| r.whole()).map(Resource::barrier_host)
 }
 
-/// As [`host`], the resource's own host resource, placed now if it had none.
+/// As [`host`], the resource's own host resource, placed now if it had none; none (any resource) when the host refused
+/// to place it.
 fn own_host<'a>(raw: *mut c_void) -> Option<&'a ID3D12Resource> {
-    resource(raw).filter(|r| r.whole()).map(Resource::host)
+    resource(raw).filter(|r| r.whole()).and_then(|r| r.own(r.host_state_now()))
 }
 
 /// The title's resource behind a pointer.
@@ -259,10 +260,30 @@ pub(super) fn barriers(count: u32, list: *const Barrier) -> HostBarriers {
             D3D12_RESOURCE_BARRIER_TYPE_TRANSITION => {
                 if let Some(r) = resource(b.a) {
                     let map = host_states(Some(r));
-                    if r.shared().is_some() && map(b.before()) != map(b.after()) {
-                        r.own(D3D12_RESOURCE_STATES(map(b.before()) as i32));
-                    }
+                    let changes = r.shared().is_some() && map(b.before()) != map(b.after());
+                    let refused = changes && r.own(D3D12_RESOURCE_STATES(map(b.before()) as i32)).is_none();
                     r.states.set(b.subresource(), b.after());
+                    if refused {
+                        // With no buffer of its own to transition, the transition orders all work, as a sync point does.
+                        out.push(D3D12_RESOURCE_BARRIER {
+                            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                                UAV: ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: ManuallyDrop::new(None) }),
+                            },
+                        });
+                        out.push(D3D12_RESOURCE_BARRIER {
+                            Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
+                            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                                Aliasing: ManuallyDrop::new(D3D12_RESOURCE_ALIASING_BARRIER {
+                                    pResourceBefore: ManuallyDrop::new(None),
+                                    pResourceAfter: ManuallyDrop::new(None),
+                                }),
+                            },
+                        });
+                        continue;
+                    }
                 }
                 const UAV: u32 = D3D12_RESOURCE_STATE_UNORDERED_ACCESS.0 as u32;
                 if let Some(r) = resource(b.a).filter(|r| r.depth_shadowed())

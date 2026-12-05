@@ -1410,22 +1410,27 @@ impl Resource {
     pub fn host(&self) -> &ID3D12Resource {
         match self.host.made.get() {
             Some(made) => made,
-            None => self.own(self.host_state_now()),
+            None => self.own(self.host_state_now()).unwrap_or_else(|| &self.host.lazy.as_ref().expect("lazy").raw),
         }
     }
 
-    /// The resource's own host resource, placed now in `state` if it had none.
-    pub fn own(&self, state: D3D12_RESOURCE_STATES) -> &ID3D12Resource {
-        self.host.made.get_or_init(|| {
-            let _scope = owner_scope(Owner::GpuObjects);
-            let lazy = self.host.lazy.as_ref().expect("a host resource not made with its resource has a place to go");
-            placed(&self.device.inner.gpu.device, &lazy.heap, lazy.at, &lazy.desc, state).unwrap_or_else(|e| {
+    /// The resource's own host resource, placed now in `state` if it had none; none when the host refused to place
+    /// it, and the resource goes on as its chunk's buffer at its offset ([`Resource::shared`]).
+    pub fn own(&self, state: D3D12_RESOURCE_STATES) -> Option<&ID3D12Resource> {
+        if let Some(made) = self.host.made.get() {
+            return Some(made);
+        }
+        let _scope = owner_scope(Owner::GpuObjects);
+        let lazy = self.host.lazy.as_ref().expect("a host resource not made with its resource has a place to go");
+        match placed(&self.device.inner.gpu.device, &lazy.heap, lazy.at, &lazy.desc, state) {
+            Ok(r) => Some(self.host.made.get_or_init(|| r)),
+            Err(e) => {
                 super::failures::failed(e.code().0, "ID3D12Device::CreatePlacedResource (a buffer's own host buffer)", || {
                     format!("{:#x} bytes at {:#x}, which go on as its chunk's buffer: {e}", self.desc.Width, self.address)
                 });
-                lazy.raw.clone()
-            })
-        })
+                None
+            }
+        }
     }
 
     /// The chunk's buffer and where this resource starts in it, while the resource has no host buffer of its own.
