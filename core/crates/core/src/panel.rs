@@ -217,6 +217,23 @@ fn storage() -> Section {
     rows.push(Row::new("latency", format!("{latency:.2} ms avg, {:.2} ms max", get(&c.latency_max_ns) as f64 / 1e6)));
     if xsemu_storage::stats::stage_times() {
         rows.extend(c.stages().into_iter().map(|(label, avg, max)| Row::new(label, format!("{avg:.2} ms avg, {max:.2} ms max"))));
+        let calls = get(&c.read_calls);
+        if calls > 0 {
+            rows.push(Row::new(
+                "ReadFile",
+                format!(
+                    "{calls} calls, {:.3} ms avg, {:.2} ms max, {} finished inside",
+                    get(&c.read_call_ns) as f64 / calls as f64 / 1e6,
+                    get(&c.read_call_max_ns) as f64 / 1e6,
+                    get(&c.synchronous)
+                ),
+            ));
+        }
+        let inflated = get(&c.inflated);
+        if inflated > 0 {
+            let ns = get(&c.inflate_ns);
+            rows.push(Row::new("zlib time", format!("{}, {:.1} us each", ms(ns), ns as f64 / inflated as f64 / 1e3)));
+        }
     } else {
         rows.push(Row::new("stages", "off: storage.stage_times"));
     }
