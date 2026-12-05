@@ -254,6 +254,8 @@ pub fn start() {
                 digests - digests_before,
             );
             (faults_before, fault_ns_before, digests_before, take_ns_before) = (faults, fault_ns, digests, take_ns);
+            let dg: Vec<u64> = xsemu_memory::watch::DIAG.iter().map(|a| a.load(Ordering::Relaxed)).collect();
+            eprintln!("xsemu-core: take diag: {dg:?}");
             let slots = std::array::from_fn(|k| SLOTS[k].load(Ordering::Relaxed));
             eprintln!("xsemu-core: gpu activity: {}", descriptors_line(&slots, RAW.load(Ordering::Relaxed)));
             if let Some(l) = super::call_times::take_line() {

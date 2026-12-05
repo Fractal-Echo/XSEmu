@@ -61,6 +61,13 @@ pub struct Stats {
     pub take_ns: AtomicU64,
 }
 
+/// Diagnostics (a diag branch): peek calls, peek ns, takes, shadow ns, logged ns, re-arm ns, re-armed, logged runs, failed peeks, take total ns.
+pub static DIAG: [AtomicU64; 25] = [const { AtomicU64::new(0) }; 25];
+
+fn d(i: usize, v: u64) {
+    DIAG[i].fetch_add(v, Ordering::Relaxed);
+}
+
 pub static STATS: Stats = Stats {
     faults: AtomicU64::new(0),
     fault_ns: AtomicU64::new(0),
@@ -283,6 +290,7 @@ impl Pages {
         if self.writes.is_empty() {
             return false;
         }
+        d(14, 1);
         let twins = self.twins(at);
         self.writes.values().any(|w| w.contains(&at) || twins.iter().any(|t| w.contains(t)))
     }
@@ -309,16 +317,19 @@ impl Pages {
             }
             match self.pages.get(&page).copied() {
                 None => {
+                    d(21, 1);
                     self.pages.insert(page, Page { protection: 0, state: State::Unarmed, arms: 0 });
                     self.arm_page(os, page);
                 }
                 Some(p) if p.state == State::Written && !self.held(page) => {
                     if p.arms == 0 {
+                        d(22, 1);
                         self.written.remove(&page);
                         self.arm_page(os, page);
                     } else if let Some(ro) = read_only(p.protection).filter(|_| os.protection(page) == Some(p.protection))
                         && os.protect(page, ro)
                     {
+                        d(23, 1);
                         self.set(page, State::Armed);
                     }
                 }
@@ -477,19 +488,39 @@ impl Pages {
 
     fn take(&mut self, os: &impl Os, range: std::ops::Range<u64>) -> Vec<u64> {
         let _scope = owner_scope(Owner::CoreHeap);
+        let t0 = std::time::Instant::now();
+        d(2, 1);
+        if range.end == u64::MAX {
+            d(15, 1);
+        }
+        DIAG[11].fetch_max(self.pending.len() as u64, Ordering::Relaxed);
+        DIAG[12].fetch_max(self.writes.len() as u64, Ordering::Relaxed);
+        DIAG[13].fetch_max(self.written.len() as u64, Ordering::Relaxed);
+        d(24, self.written.len() as u64);
         self.settle();
+        d(10, t0.elapsed().as_nanos() as u64);
+        let ts = std::time::Instant::now();
         let shadows: Vec<u64> = self.written.range(range.clone()).copied().filter(|a| self.pages[a].arms == 0 && !self.held(*a)).collect();
         let open: Vec<u64> = shadows.iter().copied().filter(|a| self.pages[a].state == State::Written).collect();
+        d(16, shadows.len() as u64);
+        d(17, open.len() as u64);
+        d(18, ts.elapsed().as_nanos() as u64);
+        let ts = std::time::Instant::now();
         for at in &open {
             self.written.remove(at);
         }
         self.arm_pages(os, &open);
+        d(19, ts.elapsed().as_nanos() as u64);
+        let ts = std::time::Instant::now();
         for at in shadows {
             self.guard(os, at);
             if self.pages.get(&at).is_some_and(|p| p.state != State::Written) {
                 self.written.remove(&at);
             }
         }
+        d(20, ts.elapsed().as_nanos() as u64);
+        d(3, t0.elapsed().as_nanos() as u64);
+        let t1 = std::time::Instant::now();
         let takes = |a: &u64| !self.held(*a) && self.pages[a].arms > 0;
         let mut taken: Vec<u64> = self.written.range(range.clone()).copied().filter(takes).collect();
         let compared: Vec<u64> = self.compared.range(range.clone()).copied().filter(takes).collect();
@@ -503,6 +534,7 @@ impl Pages {
             self.runs_stale = false;
         }
         let (mut reported, mut lost) = (Vec::new(), BTreeSet::new());
+        DIAG[7].store(self.logged_runs.len() as u64, Ordering::Relaxed);
         let mut kept = Vec::with_capacity(self.logged_runs.len());
         for run in std::mem::take(&mut self.logged_runs) {
             let part = run.start.max(range.start)..run.end.min(range.end);
@@ -513,7 +545,14 @@ impl Pages {
             let whole = part == run;
             let (mut pending, mut pieces) = (vec![part], Vec::new());
             while let Some(r) = pending.pop() {
-                match os.peek_log(r.start, r.end - r.start) {
+                let tp = std::time::Instant::now();
+                let peeked = os.peek_log(r.start, r.end - r.start);
+                d(0, 1);
+                d(1, tp.elapsed().as_nanos() as u64);
+                if peeked.is_none() {
+                    d(8, 1);
+                }
+                match peeked {
                     Some(w) => {
                         reported.extend(w);
                         pieces.push(r);
@@ -559,6 +598,9 @@ impl Pages {
             }
         }
         taken.sort_unstable();
+        d(4, t1.elapsed().as_nanos() as u64);
+        let t2 = std::time::Instant::now();
+        d(6, taken.len() as u64);
         let mut rearm = Vec::new();
         for &at in &taken {
             self.written.remove(&at);
@@ -576,6 +618,8 @@ impl Pages {
         for &at in &taken {
             self.guard(os, at);
         }
+        d(5, t2.elapsed().as_nanos() as u64);
+        d(9, t0.elapsed().as_nanos() as u64);
         self.publish();
         taken
     }
