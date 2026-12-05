@@ -8,7 +8,9 @@
 //! hardware adapter with `XSEMU_DISPATCH_HARDWARE` (and on WARP too with `XSEMU_PARTS_WARP`, else WARP alone), the
 //! whole program, which the GPU may refuse, and each cut's parts. Dump and memory dwords are compared with the
 //! reference's, floats within `XSEMU_PARTS_ULPS` (4) units in the last place, and a cut fails where its parts differ
-//! from the reference in more dwords than the whole program does on that device (in any, where the whole is refused).
+//! from the reference in more dwords than the whole program does on that device (in any, where the whole is refused);
+//! parts the host refuses (0x8007000E) are reported, not failed. Each capture's line says how many of its
+//! instructions the reference ran, which bounds what the comparison covers.
 //! WARP takes minutes to compile programs of this size, so it's opt-in.
 //! Each run prints its seconds as it starts and ends. The captures never leave the machine:
 //! the output names programs by their place in the list and their size.
@@ -141,15 +143,15 @@ fn differ(got: &[u32], want: &[Option<u32>], ulps: u32) -> (usize, usize) {
     (pairs().count() + short, pairs().filter(|&(x, y)| far(x, y)).count() + short)
 }
 
-/// Each operation `code` holds, once, with its count.
-fn operations(code: &[u32]) -> String {
+/// Each operation `code` holds, once, with its count; and its instructions.
+fn operations(code: &[u32]) -> (String, usize) {
     let mut seen = std::collections::BTreeMap::new();
     let mut at = 0;
     while let Ok(inst) = decode(code, at) {
         *seen.entry(inst.op.name()).or_insert(0) += 1;
         at += inst.words.max(1) as usize;
     }
-    seen.iter().map(|(op, n)| format!("{op} {n}")).collect::<Vec<_>>().join(", ")
+    (seen.iter().map(|(op, n)| format!("{op} {n}")).collect::<Vec<_>>().join(", "), seen.values().sum())
 }
 
 fn words(bytes: &[u8]) -> Vec<u32> {
@@ -205,7 +207,7 @@ fn captured_programs_in_parts_compute_what_the_whole_does() {
             Ok(ran) => ran,
             Err(e) => {
                 println!("{name}: the reference interpreter refused it: {e}");
-                println!("  its operations: {}", operations(&native.code));
+                println!("  its operations: {}", operations(&native.code).0);
                 unchecked += 1;
                 continue;
             }
@@ -213,7 +215,12 @@ fn captured_programs_in_parts_compute_what_the_whole_does() {
         let want_memory: Vec<Option<u32>> = want.memory.first().map(|m| words(m).into_iter().map(Some).collect()).unwrap_or_default();
         let defined = want.dump.iter().flatten().count();
         let written = words(&setup.memory).iter().zip(&want_memory).filter(|(a, b)| Some(**a) != **b).count();
-        println!("{name}: the reference defines {defined} of {} dump dwords and writes {written} memory dwords", want.dump.len());
+        let instructions = operations(&native.code).1;
+        println!(
+            "{name}: the reference runs {} of {instructions} instructions, defines {defined} of {} dump dwords and writes {written} memory dwords",
+            want.visited,
+            want.dump.len()
+        );
         let whole = translate_dumping_known(&native, &dump, &Known::default());
         let splits: Vec<Split> = pieces
             .iter()
@@ -249,6 +256,7 @@ fn captured_programs_in_parts_compute_what_the_whole_does() {
                             failures.push(at);
                         }
                     }
+                    Err(e) if e.contains("0x8007000E") => println!("  {at}: refused by the host"),
                     Err(e) => {
                         println!("  {at}: {}", e.chars().take(200).collect::<String>());
                         failures.push(at);

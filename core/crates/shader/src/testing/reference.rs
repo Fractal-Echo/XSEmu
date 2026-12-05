@@ -41,6 +41,7 @@ pub fn run(d: &Dispatch<'_>) -> Result<Ran, String> {
     let mut memory = d.memory.to_vec();
     let per = d.dump.len();
     let mut out = vec![None; (d.groups * d.threads) as usize * per];
+    let mut visited = vec![false; d.code.len()];
     let mut pixels = Vec::new();
     for g in 0..d.groups {
         let (waves, per_wave) = if d.pixel.is_some() { (d.threads, 1) } else { (d.threads.div_ceil(lanes), lanes) };
@@ -102,7 +103,7 @@ pub fn run(d: &Dispatch<'_>) -> Result<Ran, String> {
         let mut ended = vec![false; states.len()];
         while ended.contains(&false) {
             for (st, ended) in states.iter_mut().zip(&mut ended).filter(|(_, e)| !**e) {
-                *ended = st.run(d.code, &mut memory, &mut lds)?;
+                *ended = st.run(d.code, &mut memory, &mut lds, &mut visited)?;
             }
         }
         for (w, st) in (0..waves).zip(&states) {
@@ -120,7 +121,8 @@ pub fn run(d: &Dispatch<'_>) -> Result<Ran, String> {
             }
         }
     }
-    Ok(Ran { dump: out, memory: memory.into_iter().map(|(_, bytes)| bytes).collect(), pixels })
+    let visited = visited.into_iter().filter(|&v| v).count();
+    Ok(Ran { dump: out, memory: memory.into_iter().map(|(_, bytes)| bytes).collect(), pixels, visited })
 }
 
 /// What a dispatch leaves: the dump, each range of title memory's bytes after it, and a pixel program's exports, by
@@ -129,6 +131,8 @@ pub struct Ran {
     pub dump: Vec<Option<u32>>,
     pub memory: Vec<Vec<u8>>,
     pub pixels: Vec<Exported>,
+    /// The instructions any wave ran, each once.
+    pub visited: usize,
 }
 
 /// What a pixel exports: each colour target's components and depth (`values[8]`), `None` where it never exported that
@@ -777,10 +781,13 @@ impl State {
 
     /// Runs the wave from where it stopped to its end (true) or to an `s_barrier`, past which it waits for the group's other
     /// waves (false).
-    fn run(&mut self, code: &[u32], memory: &mut [(u64, Vec<u8>)], lds: &mut [u8]) -> Result<bool, String> {
+    fn run(&mut self, code: &[u32], memory: &mut [(u64, Vec<u8>)], lds: &mut [u8], visited: &mut [bool]) -> Result<bool, String> {
         let mut pc = self.pc;
         for _ in 0..STEPS {
             let inst = decode(code, pc).map_err(|e| format!("dword {pc}: {e:?}"))?;
+            if let Some(v) = visited.get_mut(pc) {
+                *v = true;
+            }
             let next = pc + inst.words as usize;
             let name = inst.op.name();
             match &inst.fields {

@@ -416,7 +416,7 @@ impl Case {
     /// floats, then depth's as one) against the reference's, naming the first few registers or pixels that differ;
     /// registers a thread never wrote, and components a kept pixel never exported, are left out.
     pub fn check(&self, got: &[u32], memory: &[Vec<u8>], targets: &[Vec<u32>]) -> Result<(), String> {
-        let reference::Ran { dump: want, memory: want_memory, pixels } = self.reference_after(Some(got))?;
+        let reference::Ran { dump: want, memory: want_memory, pixels, .. } = self.reference_after(Some(got))?;
         self.check_targets(targets, &pixels)?;
         for (((at, _), got), want) in self.memory.iter().zip(memory).zip(&want_memory) {
             if let Some(k) = (0..want.len()).find(|&k| got.get(k) != want.get(k)) {
