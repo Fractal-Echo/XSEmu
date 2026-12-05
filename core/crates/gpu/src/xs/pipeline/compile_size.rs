@@ -26,7 +26,13 @@ fn compile_size() {
         let _ = xsemu_shader::testing::take_kinds();
         let _ = xsemu_shader::testing::take_instances();
         let place = &mut |_: &[u32; 4]| Some(0u32);
-        let t = xsemu_shader::cache::translate(&native, None, &[], place, &Known::default());
+        let t = xsemu_shader::cache::translate(
+            &native,
+            None,
+            &[],
+            place,
+            &Known { images_apart: std::env::var_os("XSEMU_COMPILE_APART").is_some(), ..Known::default() },
+        );
         xsemu_shader::testing::set_op_costs(false);
         let ops = xsemu_shader::testing::take_op_costs();
         let kinds = xsemu_shader::testing::take_kinds();
