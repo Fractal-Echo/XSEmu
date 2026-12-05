@@ -453,7 +453,7 @@ fn main_loop(
         {
             g.taken(elapsed);
             if let Some(s) = sampler::try_latest() {
-                for line in s.memory_lines() {
+                for line in s.memory_lines().into_iter().chain([s.sampler_line()]) {
                     eprintln!("xsemu-core: {name}: {line}");
                 }
             }
@@ -637,7 +637,9 @@ fn crash_notes() {
 }
 
 fn stop_notes() {
-    let memory = xsemu_telemetry::sampler::try_latest().map(|s| s.memory_lines()).unwrap_or_default();
+    let memory = xsemu_telemetry::sampler::try_latest()
+        .map(|s| s.memory_lines().into_iter().chain([s.sampler_line()]).collect::<Vec<_>>())
+        .unwrap_or_default();
     let modules = xsemu_storage::status().into_iter().chain(xsemu_audio::status()).chain(xsemu_gpu::xs::pipeline_stats::status());
     for line in memory.into_iter().chain(modules).chain(xsemu_telemetry::sampler::busy_cores()) {
         eprintln!("xsemu-core: {line}");
