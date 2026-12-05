@@ -1554,7 +1554,17 @@ fn images_that_arent_heap_indexed_or_taken_are_refused_by_name() {
         assert_eq!(refusal(&|a| gather(a, name, 8, 0x1, 2)), format!("{name} with a compared sample of a 3D image"));
     }
     assert_eq!(refusal(&|a| gather(a, "image_sample_l", 8, 0x1, 6)), "image_sample_l with a sample or gather of a multisampled image");
-    assert_eq!(refusal(&|a| gather(a, "image_sample_c_cl", 8, 0x1, 1)), "image_sample_c_cl isn't translated yet");
+    for name in ["image_sample_cl", "image_sample_b_cl", "image_sample_c_cl", "image_sample_d_cl"] {
+        assert_eq!(refusal(&|a| gather(a, name, 8, 0x1, 1)), "translated", "{name}");
+    }
+    assert_eq!(
+        refusal(&|a| {
+            a.image("image_store", 4, 0, 8, 0, 0x1, 1);
+            gather(a, "image_sample_cl", 16, 0x1, 1);
+        }),
+        "image_sample_cl with a sample with a level clamp from an image a store may reach"
+    );
+    assert_eq!(refusal(&|a| gather(a, "image_sample_c_cd", 8, 0x1, 1)), "image_sample_c_cd isn't translated yet");
     assert_eq!(
         refusal(&|a| a.image("image_load", 4, 0, 32, 0, 0xF, 1)),
         "image_load with a T# not read from a table or a resource heap: user SGPRs (no parameter)"

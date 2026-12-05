@@ -479,7 +479,7 @@ fn float_result(name: &str) -> bool {
 
 /// A sample's or gather's form, from its name: whether it gathers, compares (`_c`) and has texel offsets (`_o`), and how
 /// it picks its level: "" from derivatives, "b" with a bias, "d" from given derivatives, "l" at a given level, "lz" at
-/// level 0.
+/// level 0. A level clamp (`_cl`) changes nothing on the one level the reference's images have.
 struct SampleForm {
     gather: bool,
     compare: bool,
@@ -496,6 +496,11 @@ fn sample_form(name: &'static str) -> Option<SampleForm> {
     let (rest, offset) = match rest.strip_suffix("_o").or(rest.strip_suffix('o').filter(|r| r.is_empty())) {
         Some(r) => (r, true),
         None => (rest, false),
+    };
+    let rest = match rest.strip_suffix("_cl") {
+        Some(r) => r,
+        None if rest == "cl" => "",
+        None => rest,
     };
     let (lod, compare) = match rest.strip_prefix('c') {
         Some(r) if r.is_empty() || r.starts_with('_') => (r.trim_start_matches('_'), true),
