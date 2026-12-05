@@ -652,6 +652,12 @@ unsafe extern "system" fn copy_texture_region<T: List>(
     {
         r.device.inner.fills.map_for_copy(&r.device.inner.gpu.device, r, Some(&[l.footprint.Offset as u32]));
     }
+    // SAFETY: the title's location, or null.
+    if let Some(l) = unsafe { src.as_ref() }
+        && let Some(r) = resource(l.resource)
+    {
+        r.device.inner.fills.touch(r);
+    }
     let (Some(d), Some(s)) = (location(dst), location(src)) else { return };
     // SAFETY: live host resources; the title's box, or null.
     rec(p).record(|l| unsafe { l.CopyTextureRegion(&d, x, y, z, &s, (!area.is_null()).then_some(area)) });
@@ -693,6 +699,7 @@ unsafe extern "system" fn copy_resource<T: List>(p: *mut Com<T>, dst: *mut c_voi
         return;
     }
     dr.device.inner.fills.map_for_copy(&dr.device.inner.gpu.device, dr, None);
+    sr.device.inner.fills.touch(sr);
     let (d, d_at, s, s_at) = (&dr.host, dr.offset, &sr.host, sr.offset);
     if d_at == 0 && s_at == 0 && dr.whole() && sr.whole() {
         // SAFETY: live host resources.

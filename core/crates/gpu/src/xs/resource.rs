@@ -1571,7 +1571,7 @@ impl Drop for Resource {
             self.device.inner.views.free(v);
         }
         if let Some(t) = &self.fill {
-            self.device.inner.fills.forget(self.serial);
+            self.device.inner.fills.forget(self.address, t.bytes, self.serial);
             if t.bytes != 0 {
                 xsemu_memory::watch::disarm(self.address, t.bytes);
             }

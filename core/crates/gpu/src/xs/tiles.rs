@@ -7,6 +7,14 @@
 //! mapped as one. Tiles are only mapped and unmapped on the fill queue, which every queue's submits wait for, so a
 //! tile given back is another texture's only after the work before it on that queue. A heap is made when a
 //! subresource finds no room and released once the fill queue is past its last tile's work.
+//!
+//! A title reuses a pool's memory by placing newer textures over older ones it keeps. A subresource whose title
+//! bytes are all under textures used after it ([`Cover`]) holds bytes the title has given to them: when its pages
+//! are written, it gives its tiles back instead of being filled with the newer textures' bytes. It takes tiles
+//! again when it's filled once it isn't covered: when a texture over it goes, or it's used again.
+
+use std::collections::BTreeMap;
+use std::ops::Range as Bytes;
 
 use super::small::Units;
 
@@ -130,6 +138,127 @@ impl<H> Book<H> {
 pub fn coordinate(k: u32, width: u32, height: u32) -> (u32, u32, u32) {
     let (w, h) = (width.max(1), height.max(1));
     (k % w, (k / w) % h, k / (w * h))
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Entry<T> {
+    end: u64,
+    /// When it was last used: placed, or used again.
+    used: u64,
+    /// Its layout: textures at one start with one layout hold the same bytes the same way.
+    layout: u64,
+    value: T,
+}
+
+/// Filled textures' title bytes and the order of their last use: being placed, or used again by a view or a copy.
+/// Kept by length class, the class of lengths in `[2^k, 2^(k+1))`, so a lookup reads only the textures starting
+/// close enough below it to reach it.
+#[derive(Debug)]
+pub struct Cover<T> {
+    /// Per length class: (start, serial) -> the texture.
+    classes: [BTreeMap<(u64, u64), Entry<T>>; 64],
+    /// The classes that hold a texture, a bit each.
+    held: u64,
+    clock: u64,
+}
+
+impl<T> Default for Cover<T> {
+    fn default() -> Self {
+        Cover { classes: std::array::from_fn(|_| BTreeMap::new()), held: 0, clock: 0 }
+    }
+}
+
+impl<T: Copy> Cover<T> {
+    fn class(bytes: u64) -> usize {
+        bytes.max(1).ilog2() as usize
+    }
+
+    fn get(&self, start: u64, bytes: u64, serial: u64) -> Option<&Entry<T>> {
+        self.classes[Self::class(bytes)].get(&(start, serial))
+    }
+
+    /// Each texture reaching any of `[start, end)`: its start and entry.
+    fn reaching(&self, start: u64, end: u64) -> impl Iterator<Item = (u64, &Entry<T>)> + '_ {
+        let mut held = self.held;
+        std::iter::from_fn(move || {
+            (held != 0).then(|| {
+                let k = held.trailing_zeros() as usize;
+                held &= held - 1;
+                k
+            })
+        })
+        .flat_map(move |k| {
+            let lowest = start.saturating_sub((2u64 << k.min(62)) - 1);
+            self.classes[k].range((lowest, 0)..(end, 0)).filter(move |(_, e)| start < e.end).map(|(&(s, _), e)| (s, e))
+        })
+    }
+
+    /// Notes a texture placed over `[start, start + bytes)` with layout `layout`, used after every one noted before it.
+    pub fn insert(&mut self, start: u64, bytes: u64, serial: u64, layout: u64, value: T) {
+        if bytes == 0 {
+            return;
+        }
+        let k = Self::class(bytes);
+        self.clock += 1;
+        self.classes[k].insert((start, serial), Entry { end: start.saturating_add(bytes), used: self.clock, layout, value });
+        self.held |= 1 << k;
+    }
+
+    /// Takes a texture out: the textures it was over that were used before it, with the bytes of theirs it was
+    /// over.
+    pub fn remove(&mut self, start: u64, bytes: u64, serial: u64) -> Vec<(T, Bytes<u64>)> {
+        let k = Self::class(bytes);
+        let Some(gone) = self.classes[k].remove(&(start, serial)) else { return Vec::new() };
+        if self.classes[k].is_empty() {
+            self.held &= !(1 << k);
+        }
+        self.reaching(start, gone.end)
+            .filter(|(_, e)| e.used < gone.used)
+            .map(|(s, e)| (e.value, s.max(start)..e.end.min(gone.end)))
+            .collect()
+    }
+
+    /// A texture is used again, after every other: what it holds for it when one used after it was over it till now.
+    pub fn touch(&mut self, start: u64, bytes: u64, serial: u64) -> Option<T> {
+        let e = self.get(start, bytes, serial)?;
+        let (end, used) = (e.end, e.used);
+        if !self.reaching(start, end).any(|(_, e)| e.used > used) {
+            return None;
+        }
+        self.clock += 1;
+        let clock = self.clock;
+        let e = self.classes[Self::class(bytes)].get_mut(&(start, serial))?;
+        e.used = clock;
+        Some(e.value)
+    }
+
+    /// Whether every byte of `bytes` is under textures used after the one at `[start, start + len)`, other than ones
+    /// at its start with its layout, which hold its bytes as it does.
+    pub fn covered(&self, start: u64, len: u64, serial: u64, bytes: Bytes<u64>) -> bool {
+        let Some((used, layout)) = self.get(start, len, serial).map(|e| (e.used, e.layout)) else { return false };
+        let mut over: Vec<(u64, u64)> = self
+            .reaching(bytes.start, bytes.end)
+            .filter(|&(s, e)| e.used > used && !(s == start && e.layout == layout))
+            .map(|(s, e)| (s, e.end))
+            .collect();
+        over.sort_unstable();
+        let mut at = bytes.start;
+        for (s, e) in over {
+            if s > at {
+                return false;
+            }
+            at = at.max(e);
+            if at >= bytes.end {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Every texture, with its bytes.
+    pub fn each(&self) -> impl Iterator<Item = (Bytes<u64>, T)> + '_ {
+        self.classes.iter().flat_map(|c| c.iter().map(|(&(s, _), e)| (s..e.end, e.value)))
+    }
 }
 
 #[cfg(windows)]
@@ -484,6 +613,72 @@ mod tests {
         assert_eq!(r, Err("refused"));
         book.sweep(0);
         assert_eq!(book.heaps(), 0, "the heap made for the first run went back");
+    }
+
+    #[test]
+    fn bytes_are_covered_only_when_all_are_under_textures_used_later() {
+        let mut c: Cover<u32> = Cover::default();
+        c.insert(0x10000, 0x40000, 1, 1, 1);
+        c.insert(0x10000, 0x10000, 2, 2, 2);
+        c.insert(0x30000, 0x10000, 3, 3, 3);
+        assert!(c.covered(0x10000, 0x40000, 1, 0x10000..0x20000));
+        assert!(!c.covered(0x10000, 0x40000, 1, 0x10000..0x40000), "a gap at 0x20000");
+        c.insert(0x18000, 0x20000, 4, 4, 4);
+        assert!(c.covered(0x10000, 0x40000, 1, 0x10000..0x40000));
+        assert!(!c.covered(0x10000, 0x40000, 1, 0x10000..0x50000));
+        assert!(!c.covered(0x10000, 0x10000, 2, 0x10000..0x18000), "only texture 4, used later, is over half of it");
+        assert!(!c.covered(0x30000, 0x10000, 3, 0x30000..0x40000), "texture 4 ends at 0x38000");
+        assert!(!c.covered(0x90000, 0x10000, 9, 0x90000..0x91000), "a texture it doesn't hold");
+    }
+
+    #[test]
+    fn a_texture_at_the_same_start_with_the_same_layout_doesnt_cover_it() {
+        let mut c: Cover<u32> = Cover::default();
+        c.insert(0, 0x20000, 1, 7, 1);
+        c.insert(0, 0x20000, 2, 7, 2);
+        assert!(!c.covered(0, 0x20000, 1, 0..0x20000), "the same bytes, laid out the same way");
+        c.insert(0, 0x20000, 3, 8, 3);
+        assert!(c.covered(0, 0x20000, 1, 0..0x20000), "another layout");
+    }
+
+    #[test]
+    fn a_long_texture_far_below_is_found_over_its_whole_length() {
+        let mut c: Cover<u32> = Cover::default();
+        c.insert(0x100_0000, 0x1000, 1, 1, 1);
+        c.insert(0, 0x1000_0000, 2, 2, 2);
+        assert!(c.covered(0x100_0000, 0x1000, 1, 0x100_0000..0x100_1000));
+    }
+
+    #[test]
+    fn a_texture_used_again_is_over_the_ones_that_covered_it() {
+        let mut c: Cover<u32> = Cover::default();
+        c.insert(0, 0x20000, 1, 1, 1);
+        c.insert(0, 0x20000, 2, 2, 2);
+        assert!(c.covered(0, 0x20000, 1, 0..0x20000));
+        assert_eq!(c.touch(0, 0x20000, 2), None, "nothing used after the newest");
+        assert_eq!(c.touch(0, 0x20000, 1), Some(1));
+        assert!(!c.covered(0, 0x20000, 1, 0..0x20000));
+        assert!(c.covered(0, 0x20000, 2, 0..0x20000));
+        assert_eq!(c.touch(0, 0x20000, 7), None, "a texture it doesn't hold");
+    }
+
+    #[test]
+    fn a_texture_taken_out_names_the_older_ones_it_was_over() {
+        let mut c: Cover<u32> = Cover::default();
+        c.insert(0, 0x40000, 1, 1, 1);
+        c.insert(0x30000, 0x20000, 2, 2, 2);
+        c.insert(0x10000, 0x30000, 3, 3, 3);
+        c.insert(0x60000, 0x10000, 4, 4, 4);
+        let mut under = c.remove(0x10000, 0x30000, 3);
+        under.sort_by_key(|(v, _)| *v);
+        assert_eq!(under, [(1, 0x10000..0x40000), (2, 0x30000..0x40000)], "not texture 4: past its end");
+        assert_eq!(c.each().count(), 3);
+        assert!(!c.covered(0, 0x40000, 1, 0x10000..0x30000));
+        assert!(c.covered(0, 0x40000, 1, 0x30000..0x40000));
+        assert_eq!(c.remove(0x10000, 0x30000, 3), [], "already out");
+        let mut under = c.remove(0x30000, 0x20000, 2);
+        under.sort_by_key(|(v, _)| *v);
+        assert_eq!(under, [(1, 0x30000..0x40000)]);
     }
 
     #[test]

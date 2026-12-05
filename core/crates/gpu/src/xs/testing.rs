@@ -1137,6 +1137,78 @@ mod resources {
         crate::xs::entry::tests::assert_no_debug_errors();
     }
 
+    /// A texture the title placed over an older one it keeps, in another layout, owns their pages: once they are written, the older one
+    /// gives its tiles back instead of taking the newer one's bytes, and takes them again, with what the pages hold
+    /// then, once it's used again or the texture used after it goes.
+    #[test]
+    fn a_texture_placed_over_an_older_one_takes_its_tiles_once_their_pages_are_written() {
+        const SIDE: u32 = 512;
+        const TILE: u64 = 0x1_0000;
+        let Some(d) = title_device() else { return };
+        let desc = D3D12_RESOURCE_DESC { Width: SIDE.into(), Height: SIDE, MipLevels: 1, Flags: D3D12_RESOURCE_FLAG_NONE, ..target(1) };
+        let size = 4 * (SIDE * SIDE) as usize;
+        let mut region = xsemu_memory::Region::reserve(None, size, xsemu_telemetry::Owner::TitleGraphics).unwrap();
+        region.commit(0, size, xsemu_memory::Protect::ReadWrite).unwrap();
+        let base = region.base();
+        let write = |b: u8| {
+            // SAFETY: the region's committed pages.
+            unsafe { std::ptr::write_bytes(base as *mut u8, b, size) };
+            xsemu_memory::watch::replaced(base, size as u64);
+        };
+        write(0x11);
+        let f: unsafe extern "system" fn(
+            *mut c_void,
+            u64,
+            *const D3D12_RESOURCE_DESC,
+            u32,
+            *const c_void,
+            *const Guid,
+            *mut *mut c_void,
+        ) -> Hresult = call(d.as_raw(), "CreatePlacedResourceX");
+        let place = |desc: &D3D12_RESOURCE_DESC| {
+            let mut out = std::ptr::null_mut();
+            // SAFETY: CreatePlacedResourceX's shape, on memory we own, in PIXEL_SHADER_RESOURCE.
+            take(unsafe { f(d.as_raw(), base, desc, 0x80, std::ptr::null(), &IID_RESOURCE, &mut out) }, out)
+        };
+        let submit = || run(&d, DIRECT, |_| {});
+        let older = place(&desc);
+        // SAFETY: one of our resources.
+        let old = unsafe { crate::xs::com::downcast::<crate::xs::resource::Resource>(older.as_raw()) }.unwrap();
+        let Some(old_tiles) = old.inner.reserved() else {
+            skip("this host's tiled resources can't leave a texture's tiles unmapped");
+            return;
+        };
+        submit();
+        assert_eq!(old_tiles.bytes(), 16 * TILE, "a 512² texture of 4 bytes a texel is 16 tiles");
+
+        let newer = place(&D3D12_RESOURCE_DESC { Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UINT, ..desc });
+        // SAFETY: one of our resources.
+        let new = unsafe { crate::xs::com::downcast::<crate::xs::resource::Resource>(newer.as_raw()) }.unwrap();
+        submit();
+        assert!(old_tiles.mapped(0), "placing a texture over it writes none of its pages");
+        assert!(new.inner.reserved().unwrap().mapped(0));
+
+        write(0x22);
+        submit();
+        assert!(!old_tiles.mapped(0), "the pages written are the newer texture's");
+        let new_tiles = new.inner.reserved().unwrap();
+        assert!(new_tiles.mapped(0));
+
+        old.inner.device.inner.fills.touch(&old.inner);
+        submit();
+        assert_eq!(old_tiles.bytes(), 16 * TILE, "used again, the older texture takes its tiles again");
+        write(0x33);
+        submit();
+        assert!(old_tiles.mapped(0));
+        assert!(!new_tiles.mapped(0), "and the pages written since are its own");
+
+        drop(older);
+        submit();
+        assert_eq!(new_tiles.bytes(), 16 * TILE, "with the texture used after it gone, its pages are the newer one's again");
+        drop(newer);
+        crate::xs::entry::tests::assert_no_debug_errors();
+    }
+
     /// Small textures placed on title memory share one host heap instead of taking 64 KiB each, and
     /// the heap goes with the last of them.
     #[test]
@@ -4930,6 +5002,16 @@ mod compute {
     /// group counts read from a title buffer by the GPU.
     #[test]
     fn an_indirect_dispatch_reads_its_group_counts_from_title_memory() {
+        indirect_dispatch_reads_its_group_counts(D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH.0 as u32);
+    }
+
+    /// The console's own dispatch argument type runs as a dispatch.
+    #[test]
+    fn the_consoles_dispatch_argument_type_dispatches() {
+        indirect_dispatch_reads_its_group_counts(crate::xs::pageables::CONSOLE_DISPATCH);
+    }
+
+    fn indirect_dispatch_reads_its_group_counts(argument_type: u32) {
         let Some(d) = title_device() else { return };
         if let Some(lacks) = host_lacks() {
             super::skip(&format!("the host can't run translated programs ({lacks})"));
@@ -4947,7 +5029,7 @@ mod compute {
         let arguments = committed(&d, D3D12_HEAP_TYPE_UPLOAD, &buffer(256), 0xAC3);
         // SAFETY: a mapped upload buffer of 256 bytes: one group, at offset 16.
         unsafe { std::ptr::copy_nonoverlapping([1u32, 1, 1].as_ptr(), map(&arguments).add(16).cast(), 3) };
-        let dispatches = super::graphics::command_signature(&d, &[[2, 0, 0, 0]], 12);
+        let dispatches = super::graphics::command_signature(&d, &[[argument_type, 0, 0, 0]], 12);
         super::resources::run(&d, DIRECT, |l| {
             let raw = l.as_raw();
             let set_signature: unsafe extern "system" fn(*mut c_void, *mut c_void) = call(raw, "SetComputeRootSignature");
