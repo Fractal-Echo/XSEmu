@@ -154,6 +154,22 @@ pub(super) fn keep_shape(sources: &Sources, wave: crate::container::Wave, at: (B
     }
     let inst = &sources.program.blocks[at.0 as usize].insts[at.1];
     let mut out = format!("{why}\n  at b{}:{} {inst}\n", at.0, at.1);
+    for k in 0..dwords {
+        match walk(sources, at.0, at.1, first.wrapping_add(k)) {
+            Ok(w) => {
+                let made: Vec<String> = w
+                    .made
+                    .iter()
+                    .map(|m| match *m {
+                        Made::At(b, i, r) => format!("s{r} by b{b}:{i} {}", sources.program.blocks[b as usize].insts[i]),
+                        Made::Entry(r) => format!("entry s{r}"),
+                    })
+                    .collect();
+                out += &format!("  walk dword {k}: {} moves; {}\n", w.moves.len(), made.join(" | "));
+            }
+            Err(e) => out += &format!("  walk dword {k}: {e}\n"),
+        }
+    }
     let mut seen = Vec::new();
     let mut work: Vec<(BlockId, usize, Reg, usize)> = (0..dwords).rev().map(|k| (at.0, at.1, Reg::S(first.wrapping_add(k)), 1)).collect();
     while let Some((b, i, reg, depth)) = work.pop() {
