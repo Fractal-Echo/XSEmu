@@ -74,6 +74,8 @@ fn the_hub() -> *const Hub {
         let hub = Hub::new(made.and_then(Result::ok).unwrap_or(0));
         // SAFETY: just made; hubs are never freed.
         if unsafe { (*hub).host } != 0 {
+            // SAFETY: as above.
+            report_devices(unsafe { &*hub }, "before the process is confined");
             follow_focus(hub as usize);
         }
         hub as usize
@@ -121,6 +123,42 @@ macro_rules! host {
         let f: $f = unsafe { std::mem::transmute::<usize, $f>(*(*(h as *const *const usize)).add(GAME_INPUT.slot($method))) };
         (h, f)
     }};
+}
+
+/// GameInput's kinds of device the log counts: gamepads and keyboards.
+const GAMEPAD: u32 = 0x40000;
+const KEYBOARD: u32 = 0x10;
+
+static COUNTED: AtomicU32 = AtomicU32::new(0);
+
+unsafe extern "system" fn count_device(_token: u64, _context: usize, _device: usize, _timestamp: u64, current: u32, _previous: u32) {
+    if current & 1 != 0 {
+        COUNTED.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// How many devices of `kind` the PC's GameInput has connected, by a blocking enumeration; none when it refuses.
+fn pc_devices(hub: &Hub, kind: u32) -> Option<u32> {
+    static ONE: Mutex<()> = Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    COUNTED.store(0, Ordering::Relaxed);
+    let (h, register) =
+        host!(hub, "RegisterDeviceCallback", unsafe extern "system" fn(usize, usize, u32, u32, u32, usize, usize, *mut u64) -> i32);
+    let mut token = 0u64;
+    // SAFETY: the PC's method: any device of the kind, connected, enumerated before it returns, into the Core's callback.
+    if unsafe { register(h, 0, kind, 1, 2, 0, count_device as *const () as usize, &mut token) } < 0 {
+        return None;
+    }
+    let (h, unregister) = host!(hub, "UnregisterCallback", unsafe extern "system" fn(usize, u64, u64) -> bool);
+    // SAFETY: the PC's method, on the registration just made.
+    unsafe { unregister(h, token, 1_000_000) };
+    Some(COUNTED.load(Ordering::Relaxed))
+}
+
+/// Logs how many gamepads and keyboards the PC's GameInput has connected, and when.
+fn report_devices(hub: &Hub, when: &str) {
+    let n = |kind| pc_devices(hub, kind).map_or("refused".to_string(), |n| n.to_string());
+    eprintln!("xsemu-core: GameInput: the PC's has {} gamepads and {} keyboards connected, {when}", n(GAMEPAD), n(KEYBOARD));
 }
 
 /// The focus policy the title last set.
@@ -562,6 +600,10 @@ unsafe extern "system" fn register_device_callback(
     });
     // SAFETY: a hub.
     let hub = unsafe { hub(this) };
+    static REPORTED: std::sync::Once = std::sync::Once::new();
+    if hub.host != 0 && kind & GAMEPAD != 0 {
+        REPORTED.call_once(|| report_devices(hub, "when the title first looks for gamepads"));
+    }
     let scripted = scripted::answers(kind, device);
     let hr = if hub.host == 0 || scripted::is_device(device) {
         core_registration(token)
