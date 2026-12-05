@@ -43,12 +43,26 @@ const CONTEXTS: usize = 512;
 struct Voice {
     decoder: Option<xma::Decoder>,
     pcm: VecDeque<i16>,
+    /// One frame's samples as decoded, kept for the next frame.
+    frame: Vec<i16>,
     /// Samples per channel still to drop (the start's or a loop's subframes to skip).
     skip: usize,
     ended: bool,
 }
 
 static VOICES: [Mutex<Option<Voice>>; CONTEXTS] = [const { Mutex::new(None) }; CONTEXTS];
+/// Which contexts have a voice, a bit each, so a pass visits only those: set after a voice is
+/// made, cleared after it is taken.
+static ENABLED: [AtomicU64; CONTEXTS / 64] = [const { AtomicU64::new(0) }; CONTEXTS / 64];
+
+fn mark(index: usize, enabled: bool) {
+    let bit = 1u64 << (index % 64);
+    if enabled {
+        ENABLED[index / 64].fetch_or(bit, Ordering::Release);
+    } else {
+        ENABLED[index / 64].fetch_and(!bit, Ordering::Release);
+    }
+}
 
 /// The context's sample rate.
 fn rate(c: Context) -> u32 {
@@ -122,10 +136,12 @@ pub fn enable(index: u32) {
     *voice = Some(Voice {
         decoder,
         pcm: VecDeque::new(),
+        frame: Vec::new(),
         skip: c.field(f::NUM_SUBFRAMES_TO_SKIP) as usize * xma::SUBFRAME_SAMPLES,
         ended: false,
     });
     drop(voice);
+    mark(index as usize, true);
     STATS.enabled.fetch_add(1, Ordering::Relaxed);
     wake();
 }
@@ -135,6 +151,7 @@ pub fn disable(index: u32) {
     if let Some(slot) = VOICES.get(index as usize)
         && lock(slot).take().is_some()
     {
+        mark(index as usize, false);
         STATS.enabled.fetch_sub(1, Ordering::Relaxed);
     }
 }
@@ -194,8 +211,9 @@ fn fill(c: Context, voice: &mut Voice) {
         let Some(out) = bytes(c.field(f::PTR_WRITE).wrapping_add(write * BLOCK_BYTES as u32), BLOCK_BYTES) else {
             return;
         };
-        for pair in out.as_chunks_mut::<2>().0 {
-            pair.copy_from_slice(&voice.pcm.pop_front().unwrap_or(0).to_le_bytes());
+        let n = voice.pcm.len().min(SAMPLES_PER_BLOCK);
+        for (pair, s) in out.as_chunks_mut::<2>().0.iter_mut().zip(voice.pcm.drain(..n).chain(std::iter::repeat(0))) {
+            *pair = s.to_le_bytes();
         }
         STATS.blocks.fetch_add(1, Ordering::Relaxed);
         let write = (write + 1) % size;
@@ -262,7 +280,8 @@ fn decode(c: Context, voice: &mut Voice) -> bool {
     }
     let channels = channels(c);
     let decoder = voice.decoder.get_or_insert_with(|| xma::Decoder::new(channels, rate(c)));
-    let mut pcm = Vec::with_capacity(xma::FRAME_SAMPLES * channels);
+    let mut pcm = std::mem::take(&mut voice.frame);
+    pcm.clear();
     STATS.frames.fetch_add(1, Ordering::Relaxed);
     if decoder.decode(&frame.data, frame.bits, &mut pcm).is_err() {
         STATS.bad_frames.fetch_add(1, Ordering::Relaxed);
@@ -283,6 +302,7 @@ fn decode(c: Context, voice: &mut Voice) -> bool {
     let skip = (voice.skip * channels).min(pcm.len());
     voice.skip -= skip / channels;
     voice.pcm.extend(&pcm[skip..]);
+    voice.frame = pcm;
     if looping {
         // The loop's skip is of its first frame, decoded next.
         voice.skip = c.field(f::LOOP_SUBFRAME_SKIP) as usize * xma::SUBFRAME_SAMPLES;
@@ -332,12 +352,17 @@ fn read_frame(c: Context, current: u32, data: &[u8], at: usize) -> Option<(xma::
 /// One pass over the enabled voices.
 fn pass() {
     let start = Instant::now();
-    for (index, slot) in VOICES.iter().enumerate() {
-        let mut voice = lock(slot);
-        if let Some(v) = voice.as_mut()
-            && let Some(c) = shape::context(Kind::Xma, index as u32)
-        {
-            pump(c, v);
+    for (word, bits) in ENABLED.iter().enumerate() {
+        let mut bits = bits.load(Ordering::Acquire);
+        while bits != 0 {
+            let index = word * 64 + bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            let mut voice = lock(&VOICES[index]);
+            if let Some(v) = voice.as_mut()
+                && let Some(c) = shape::context(Kind::Xma, index as u32)
+            {
+                pump(c, v);
+            }
         }
     }
     STATS.decode_nanos.fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -417,6 +442,25 @@ mod tests {
         }
     }
 
+    /// Release benchmark of a pass over the voices with none enabled, the decoder thread's cost
+    /// every 2 ms while a title plays no XMA:
+    /// `cargo test --release -p xsemu-audio idle_pass_throughput -- --ignored --nocapture --test-threads=1`.
+    #[test]
+    #[ignore = "benchmark"]
+    fn idle_pass_throughput() {
+        disable_all();
+        let rounds = 20_000;
+        let mut best = f64::MAX;
+        for _ in 0..5 {
+            let started = Instant::now();
+            for _ in 0..rounds {
+                pass();
+            }
+            best = best.min(started.elapsed().as_secs_f64() * 1e6 / rounds as f64);
+        }
+        println!("xma voices: {best:.2} us an idle pass");
+    }
+
     #[test]
     fn a_voice_fills_its_ring_waits_for_the_title_and_reports_the_end_of_its_input() {
         let mut noise = xma::tests::Noise(0x9e37_79b9_7f4a_7c15);
@@ -456,7 +500,7 @@ mod tests {
         let (data, _) = xma::tests::noise_stream(&mut noise, 2, 4);
         let (c, _) = set_up(8, &data, 1);
         c.set_field(f::PTR_OVERLAP_ADD, 0);
-        let mut voice = Voice { decoder: None, pcm: VecDeque::new(), skip: 0, ended: false };
+        let mut voice = Voice { decoder: None, pcm: VecDeque::new(), frame: Vec::new(), skip: 0, ended: false };
         for _ in 0..10_000 {
             pump(c, &mut voice);
             if c.field(f::ERROR_STATUS) == READ_BUFFER_INVALID {
