@@ -198,6 +198,7 @@ fn main_loop(
     if store.get(store.key::<bool>("gpu.activity").map_err(invalid)?) {
         xsemu_gpu::xs::activity::start();
     }
+    xsemu_gpu::xs::call_times::set_on(store.get(store.key::<bool>("gpu.time_calls").map_err(invalid)?));
     let synthetic = game.is_none() && store.get(store.key::<bool>("harness.title").map_err(invalid)?);
     // A title's frames, or the synthetic title's, are what the window shows.
     let mut screen = if game.is_some() || synthetic { Some(Screen::new(&gpu.device)?) } else { None };

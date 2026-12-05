@@ -540,7 +540,9 @@ impl Recorder {
             l.SetComputeRootConstantBufferView(USER_DATA_PARAM, b0);
             l.SetComputeRootConstantBufferView(BINDINGS_PARAM, b1);
         }
-        issue(l, *threads);
+        let call = super::call_times::Call::new(super::call_times::Kind::Dispatch, [program.code.address()]);
+        let gpu = &self.device.inner.gpu.device;
+        allocator.inner.calls.lock().unwrap_or_else(|e| e.into_inner()).around(gpu, l, call, || issue(l, *threads));
         Ok(())
     }
 
@@ -643,7 +645,10 @@ impl Recorder {
             }
             l.SetGraphicsRootConstantBufferView(GRAPHICS_BINDINGS_PARAM, b1);
         }
-        issue(l);
+        let kind = if mesh { super::call_times::Kind::Mesh } else { super::call_times::Kind::Draw };
+        let call = super::call_times::Call::new(kind, stages.iter().map(|(_, p)| p.code.address()));
+        let gpu = &self.device.inner.gpu.device;
+        allocator.inner.calls.lock().unwrap_or_else(|e| e.into_inner()).around(gpu, l, call, || issue(l));
         Ok(())
     }
 }
