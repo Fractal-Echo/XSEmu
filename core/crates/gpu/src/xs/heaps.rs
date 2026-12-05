@@ -117,9 +117,19 @@ struct State {
     slot_ranges: Ranges,
     /// The host pair of each resource remap entry that has one; the rest name [`NULL_PAIR`].
     pairs: HashMap<u32, u32>,
+    /// How many times each resource remap entry's write twin was given a different view, so a clear knows whether a
+    /// sync changed it.
+    twin_writes: HashMap<u32, u64>,
+    /// The view each entry's write twin holds: the console descriptor it was made from and the host resource.
+    twin_views: HashMap<u32, ([u32; 8], usize)>,
+    /// Each slot's kind of host views ([`super::activity::slot_kind`]), kept while `gpu.activity` counts.
+    kinds: HashMap<u32, u8>,
     /// Slots that hold a view but found the pool full, by address: mirrored again at the next
     /// sync, and later in the same one once a pair is given back.
     starved: BTreeSet<u64>,
+    /// Slots, by address, whose write twin a UAV clear wrote: mirrored again at the next sync whatever their bytes, so
+    /// the twin can't keep a view the title's bytes no longer name.
+    cleared: BTreeSet<u64>,
     /// Whether a pair was given back since the starved slots were last retried.
     freed: bool,
     /// The host samplers the console's sampler slots name.
@@ -129,6 +139,14 @@ struct State {
     samplers: Tables,
     directory: Directory,
     dependents: Dependents,
+}
+
+impl State {
+    /// Gives `len` host descriptors at `start` back to the pool, so the slots it turned away are tried again.
+    fn give_back(&mut self, start: u32, len: u32) {
+        self.ranges.free(start, len);
+        self.freed = true;
+    }
 }
 
 /// The device's bindless heap and directory.
@@ -152,6 +170,24 @@ pub struct Bindless {
     _charges: [Charge; 3],
     /// Bumped whenever a resource is released: a loose table mirrored before may name a host resource that is gone.
     resources_released: AtomicU64,
+    /// The one CPU-only descriptor UAV clears make their view in: a clear takes its view's CPU handle outside any
+    /// shader-visible heap and reads it during the call, so the lock is held from the view's making to the call.
+    clear: Mutex<ID3D12DescriptorHeap>,
+}
+
+/// The host side of a UAV clear: the view in the list's shader-visible heap (by both its handles), the resource and
+/// its description.
+pub struct ClearViews {
+    pub gpu: D3D12_GPU_DESCRIPTOR_HANDLE,
+    twin: D3D12_CPU_DESCRIPTOR_HANDLE,
+    address: u64,
+    words: [u32; 8],
+    index: u32,
+    pair: u32,
+    /// The entry's twin writes the view was made against.
+    writes: u64,
+    pub resource: ID3D12Resource,
+    desc: D3D12_UNORDERED_ACCESS_VIEW_DESC,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the mappings are written under the state lock.
@@ -224,6 +260,15 @@ impl Bindless {
                 device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize,
             )
         };
+        // SAFETY: a valid device and description.
+        let clear: ID3D12DescriptorHeap = unsafe {
+            device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: 1,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+                NodeMask: 0,
+            })?
+        };
         let sampler_heap: ID3D12DescriptorHeap = unsafe {
             // SAFETY: a valid device and description.
             device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
@@ -281,7 +326,11 @@ impl Bindless {
                 remap_ranges: Ranges::new(REMAP_ENTRIES),
                 slot_ranges: Ranges::new(RESOURCE_REMAP_ENTRIES),
                 pairs: HashMap::new(),
+                twin_writes: HashMap::new(),
+                twin_views: HashMap::new(),
+                kinds: HashMap::new(),
                 starved: BTreeSet::new(),
+                cleared: BTreeSet::new(),
                 freed: false,
                 tables: Tables::default(),
                 samplers: Tables::default(),
@@ -298,6 +347,7 @@ impl Bindless {
             remap,
             resource_remap,
             resources_released: AtomicU64::new(0),
+            clear: Mutex::new(clear),
         };
         b.structured(TOP, &b.top.buffer, TOP_ENTRIES as u32, 4);
         b.structured(DIRECTORY, &b.blocks.buffer, (BLOCKS * BLOCK_PAGES) as u32, size_of::<Entry>() as u32);
@@ -312,7 +362,13 @@ impl Bindless {
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(|e| e.into_inner())
+        match self.state.try_lock() {
+            Ok(s) => s,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                super::activity::timed(super::activity::Count::BindingWaitNs, || self.state.lock().unwrap_or_else(|e| e.into_inner()))
+            }
+        }
     }
 
     fn structured(&self, index: u32, buffer: &ID3D12Resource, count: u32, stride: u32) {
@@ -366,8 +422,9 @@ impl Bindless {
             s.starved.retain(|a| !(start..end).contains(a));
             for i in t.base..t.base + count {
                 if let Some(pair) = s.pairs.remove(&i) {
-                    s.ranges.free(pair, 1);
-                    s.freed = true;
+                    s.twin_views.remove(&i);
+                    super::activity::slot_changed(s.kinds.remove(&i), None);
+                    s.give_back(pair, 1);
                     // SAFETY: inside the resource remap.
                     unsafe { self.resource_remap.write(i as usize, NULL_PAIR) };
                 }
@@ -388,13 +445,14 @@ impl Bindless {
         self.lock().dependents.changed(start, bytes);
     }
 
-    /// The CBV/SRV/UAV slots to mirror again whatever their bytes, cleared: those whose resource
-    /// changed and those the pool was full for.
+    /// The CBV/SRV/UAV slots to mirror again whatever their bytes, cleared: those whose resource changed and those a
+    /// clear wrote the twin of. The slots the pool was full for wait for [`Bindless::take_starved`]: retried every
+    /// submit, a full pool would mirror every one of them again each time for nothing.
     pub fn take_stale(&self) -> Vec<u64> {
         let mut s = self.lock();
-        s.freed = false;
-        let mut stale: BTreeSet<u64> = std::mem::take(&mut s.starved);
+        let mut stale = std::mem::take(&mut s.cleared);
         stale.extend(s.dependents.take_stale());
+        super::activity::add(super::activity::Count::SlotsForResource, stale.len() as u64);
         stale.into_iter().collect()
     }
 
@@ -405,7 +463,9 @@ impl Bindless {
         if !std::mem::take(&mut s.freed) {
             return Vec::new();
         }
-        std::mem::take(&mut s.starved).into_iter().collect()
+        let starved: Vec<u64> = std::mem::take(&mut s.starved).into_iter().collect();
+        super::activity::add(super::activity::Count::SlotsRetried, starved.len() as u64);
+        starved
     }
 
     /// `b1` before its tables: where the directory and the remap are, the write-view offset, and the clock now.
@@ -431,6 +491,14 @@ impl Bindless {
         self.lock().tables.resolve(address)
     }
 
+    /// The dword at `address` inside a shader-visible console heap of resources, read under the lock a heap leaves the
+    /// registered ones by before its memory is freed; `None` outside every one.
+    pub fn heap_word(&self, address: u64) -> Option<u32> {
+        let s = self.lock();
+        // SAFETY: the 4 bytes are inside a registered heap, whose memory lives while it is registered.
+        s.tables.holds(address, 4).then(|| unsafe { std::ptr::read_unaligned(address as *const u32) })
+    }
+
     /// The remap index of the sampler at `address`, or `UNRESOLVED`.
     pub fn resolve_sampler(&self, address: u64) -> u32 {
         self.lock().samplers.resolve(address)
@@ -447,12 +515,14 @@ impl Bindless {
         while at < bytes {
             let len = (bytes - at).min(VIEW_BYTES);
             let Some(srv) = s.ranges.alloc(2) else {
+                super::activity::raw_views(-(views.0.len() as i64));
                 for v in views.0 {
-                    s.ranges.free(v, 2);
+                    s.give_back(v, 2);
                 }
                 return None;
             };
             views.0.push(srv);
+            super::activity::raw_views(1);
             self.raw_views(host, at, len, srv, true);
             at += len;
         }
@@ -461,8 +531,9 @@ impl Bindless {
 
     pub fn free_views(&self, views: Views) {
         let mut s = self.lock();
+        super::activity::raw_views(-(views.0.len() as i64));
         for v in views.0 {
-            s.ranges.free(v, 2);
+            s.give_back(v, 2);
         }
     }
 
@@ -516,6 +587,7 @@ impl Bindless {
                 return None;
             };
             bound.views.push(srv);
+            super::activity::raw_views(1);
             let uav = if writable { srv + 1 } else { NONE };
             self.raw_views(host, at, len, srv, writable);
             let whole = s.directory.map(address + at, len, srv, uav, 0);
@@ -545,8 +617,9 @@ impl Bindless {
             unsafe { self.blocks.write(i, Entry::UNMAPPED) };
         }
         self.write_pages(&mut s, bound.address, bound.bytes);
+        super::activity::raw_views(-(bound.views.len() as i64));
         for v in bound.views {
-            s.ranges.free(v, 2);
+            s.give_back(v, 2);
         }
     }
 
@@ -618,10 +691,79 @@ impl Bindless {
         self.mirror_slot(index, address, words, true);
     }
 
+    /// The views a UAV clear of the console slot at `address` takes, from the descriptor `read` gives: the slot's write
+    /// twin is the GPU view. A slot not mirrored yet is mirrored from those bytes. One already mirrored is left as it is
+    /// until [`Bindless::with_clear_view`], since submitted work may still read its descriptors. `None` when the address
+    /// is in no shader-visible heap, `read` gives nothing, or the slot names nothing the host can write.
+    pub fn clear_views(&self, address: u64, read: impl FnOnce() -> Option<[u32; 8]>) -> Option<ClearViews> {
+        let index = self.resolve(address);
+        if index == UNRESOLVED {
+            return None;
+        }
+        let before = self.lock().twin_writes.get(&index).copied().unwrap_or(0);
+        let words = read()?;
+        let found = RefCell::new(None);
+        let twins = translate::slot(&words, |a, buffer| {
+            super::activity::add(super::activity::Count::Lookups, 1);
+            let (target, host, write) = super::activity::timed(super::activity::Count::LookupNs, || super::resource::target_at(a, buffer))?;
+            *found.borrow_mut() = Some((host, write));
+            Some(target)
+        });
+        let (_, resource) = found.into_inner()?;
+        let resource = resource.filter(|_| mirror::typed_format(twins.write).is_none_or(|f| self.typed_uav(f)))?;
+        let desc = mirror::uav(twins.write)?;
+        let mirrored = self.lock().pairs.get(&index).copied();
+        let (pair, writes) = match mirrored {
+            Some(pair) => (pair, before),
+            None => {
+                self.mirror_slot(index, address, &words, true)?;
+                (*self.lock().pairs.get(&index)?, before + 1)
+            }
+        };
+        Some(ClearViews {
+            gpu: self.gpu_handle(pair + self.uav_offset),
+            twin: self.cpu_handle(pair + self.uav_offset),
+            address,
+            words,
+            index,
+            pair,
+            writes,
+            resource,
+            desc,
+        })
+    }
+
+    /// Runs `clear` with the CPU view of `views`, made in the clear descriptor, which no other clear touches until
+    /// `clear` returns. The view is copied into the slot's write twin first: the host requires the two descriptors of
+    /// a clear to be identical, which a copy makes them byte for byte. The twin then names what the title's bytes named
+    /// when the clear read them, and the slot is marked for the next sync to mirror again whatever its bytes, so the
+    /// twin names what they name by then before the list runs. The copy and `clear` run under the lock the mirror
+    /// writes twins under, so no sync rewrites the twin between them. `None`, with nothing run, when the slot lost its
+    /// pair, or when a sync gave its twin another view after the title's bytes were read for [`Bindless::clear_views`],
+    /// one other than the clear's: the clear's view may be older than the sync's.
+    pub fn with_clear_view<R>(&self, views: &ClearViews, clear: impl FnOnce(D3D12_CPU_DESCRIPTOR_HANDLE) -> R) -> Option<R> {
+        let heap = self.clear.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: a plain query.
+        let cpu = unsafe { heap.GetCPUDescriptorHandleForHeapStart() };
+        // SAFETY: the slot's view, in our CPU-only descriptor, held under its lock.
+        unsafe { self.device.CreateUnorderedAccessView(&views.resource, None, Some(&views.desc), cpu) };
+        let mut state = self.lock();
+        let view = (views.words, windows::core::Interface::as_raw(&views.resource) as usize);
+        let unchanged = state.twin_writes.get(&views.index).copied().unwrap_or(0) == views.writes;
+        if state.pairs.get(&views.index) != Some(&views.pair) || !(unchanged || state.twin_views.get(&views.index) == Some(&view)) {
+            return None;
+        }
+        // SAFETY: from our CPU-only descriptor into the slot's own twin, which the mirror writes only under this lock.
+        unsafe { self.device.CopyDescriptorsSimple(1, views.twin, cpu, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
+        state.cleared.insert(views.address);
+        state.twin_views.insert(views.index, view);
+        Some(clear(cpu))
+    }
+
     /// [`Bindless::mirror`] into resource remap entry `index`. A `tracked` slot is in a mirrored heap: it is noted
     /// against the memory its descriptor names, to be mirrored again when that changes, and retried once the pool has
     /// room; a loose table's isn't, since it lives only as long as the lists that bound it.
-    fn mirror_slot(&self, index: u32, address: u64, words: &[u32; 8], tracked: bool) -> Option<ID3D12Resource> {
+    fn mirror_slot(&self, index: u32, address: u64, words: &[u32; 8], tracked: bool) -> Option<(ID3D12Resource, Option<ID3D12Resource>)> {
         let _scope = owner_scope(Owner::GpuObjects);
         let found = RefCell::new(None);
         let looked = std::cell::Cell::new(false);
@@ -631,8 +773,9 @@ impl Bindless {
             if tracked {
                 self.lock().dependents.named(address, Some(a));
             }
-            let (target, host, writable) = super::resource::target_at(a, buffer)?;
-            *found.borrow_mut() = Some((host, writable));
+            super::activity::add(super::activity::Count::Lookups, 1);
+            let (target, host, write) = super::activity::timed(super::activity::Count::LookupNs, || super::resource::target_at(a, buffer))?;
+            *found.borrow_mut() = Some((host, write));
             Some(target)
         });
         if tracked && !looked.get() {
@@ -654,17 +797,19 @@ impl Bindless {
             }
         }
         let host = found.as_ref().map(|(h, _)| h);
-        let writable = found.as_ref().is_some_and(|&(_, w)| w) && mirror::typed_format(twins.write).is_none_or(|f| self.typed_uav(f));
+        let write_host =
+            found.as_ref().and_then(|(_, w)| w.as_ref()).filter(|_| mirror::typed_format(twins.write).is_none_or(|f| self.typed_uav(f)));
         let read = host.and(mirror::srv(twins.read));
-        let write = host.and(mirror::uav(twins.write).filter(|_| writable));
+        let write = write_host.and(mirror::uav(twins.write));
         let mut s = self.lock();
         if read.is_none() && write.is_none() {
             s.starved.remove(&address);
             if let Some(pair) = s.pairs.remove(&index) {
+                s.twin_views.remove(&index);
+                super::activity::slot_changed(s.kinds.remove(&index), None);
                 // SAFETY: inside the resource remap; the entry stops naming the pair before it's freed.
                 unsafe { self.resource_remap.write(index as usize, NULL_PAIR) };
-                s.ranges.free(pair, 1);
-                s.freed = true;
+                s.give_back(pair, 1);
             }
             return None;
         }
@@ -690,6 +835,7 @@ impl Bindless {
             },
         };
         s.starved.remove(&address);
+        let views = super::activity::on().then(std::time::Instant::now);
         match (read, host) {
             // SAFETY: a view inside the live resource the descriptor names; the handle is in our heap.
             (Some(desc), Some(h)) => unsafe { self.device.CreateShaderResourceView(h, Some(&desc), self.cpu_handle(pair)) },
@@ -697,15 +843,26 @@ impl Bindless {
             _ => unsafe { self.device.CreateShaderResourceView(None, Some(&mirror::null_srv()), self.cpu_handle(pair)) },
         }
         let twin = self.cpu_handle(pair + self.uav_offset);
-        match (write, host) {
+        match (write, write_host) {
             // SAFETY: as above, on a resource that allows unordered access.
             (Some(desc), Some(h)) => unsafe { self.device.CreateUnorderedAccessView(h, None, Some(&desc), twin) },
             // SAFETY: a null view; the handle is in our heap.
             _ => unsafe { self.device.CreateUnorderedAccessView(None, None, Some(&mirror::null_uav()), twin) },
         }
+        if let Some(views) = views {
+            super::activity::add(super::activity::Count::ViewNs, views.elapsed().as_nanos() as u64);
+            let buffer = read.is_some_and(|d| d.ViewDimension == D3D12_SRV_DIMENSION_BUFFER)
+                || write.is_some_and(|d| d.ViewDimension == D3D12_UAV_DIMENSION_BUFFER);
+            let kind = super::activity::slot_kind(read.is_some(), write.is_some(), buffer);
+            super::activity::slot_changed(s.kinds.insert(index, kind), Some(kind));
+        }
+        let view = (*words, write_host.map_or(0, |h| windows::core::Interface::as_raw(h) as usize));
+        if s.twin_views.insert(index, view) != Some(view) {
+            *s.twin_writes.entry(index).or_default() += 1;
+        }
         // SAFETY: inside the resource remap; written under the state lock, after the views it names are made.
         unsafe { self.resource_remap.write(index as usize, pair) };
-        found.map(|(h, _)| h)
+        found
     }
 
     /// Gives the descriptor table at `start` that no mirrored heap holds (a title writes console descriptors in its
@@ -743,7 +900,10 @@ impl Bindless {
                 self.mirror_sampler_slot(base + i as u32, &w);
             } else {
                 let w: [u32; 8] = words[8 * i..8 * i + 8].try_into().unwrap_or_default();
-                held.extend(self.mirror_slot(base + i as u32, start + i as u64 * stride, &w, false));
+                if let Some((host, write)) = self.mirror_slot(base + i as u32, start + i as u64 * stride, &w, false) {
+                    held.push(host);
+                    held.extend(write);
+                }
             }
         }
         Some(LooseTable { base, count, sampler, words, asked, resources, _held: held })
@@ -771,10 +931,11 @@ impl Bindless {
                 // SAFETY: inside the remap.
                 unsafe { self.remap.write(i as usize, NONE) };
             } else if let Some(pair) = s.pairs.remove(&i) {
+                s.twin_views.remove(&i);
+                super::activity::slot_changed(s.kinds.remove(&i), None);
                 // SAFETY: inside the resource remap; the entry stops naming the pair before it's freed.
                 unsafe { self.resource_remap.write(i as usize, NULL_PAIR) };
-                s.ranges.free(pair, 1);
-                s.freed = true;
+                s.give_back(pair, 1);
             }
         }
         if sampler {
@@ -807,7 +968,7 @@ impl Bindless {
         let mut s = self.lock();
         let mut held: Vec<u32> = std::iter::from_fn(|| s.ranges.alloc(1)).collect();
         for i in held.split_off(held.len().saturating_sub(leave)) {
-            s.ranges.free(i, 1);
+            s.give_back(i, 1);
         }
         held
     }
@@ -816,7 +977,7 @@ impl Bindless {
     pub fn give_back(&self, held: Vec<u32>) {
         let mut s = self.lock();
         for i in held {
-            s.ranges.free(i, 1);
+            s.give_back(i, 1);
         }
     }
 

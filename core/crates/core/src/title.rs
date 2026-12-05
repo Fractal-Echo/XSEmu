@@ -106,7 +106,12 @@ pub fn start(game: &Path, reserved: Reserved, sandbox: &Path, confine: fn(&Path)
     let title = title::install(Binder::live(crate::title_exports(), dlls))?;
 
     let staged = stage(reserved, &pe, &file).map_err(|e| at(&e))?;
-    title.set_exe(Exe { path: package.exe.clone(), base: staged.base(), exports: staged.exports().clone() });
+    title.set_exe(Exe {
+        path: package.exe.clone(),
+        base: staged.base(),
+        len: u64::from(pe.size_of_image),
+        exports: staged.exports().clone(),
+    });
 
     // The process starts on its main thread, as on Windows: that thread gets its title TLS first,
     // so the DLLs' `DllMain`s and every TLS callback run with the TLS they read.

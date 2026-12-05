@@ -226,6 +226,18 @@ impl RootSig {
             .collect()
     }
 
+    /// Whether each root parameter is a descriptor table whose descriptors stay as they are from when it is set on a list
+    /// until the list has run: version 1.1 or later with no range `DESCRIPTORS_VOLATILE` (1.0's ranges all are).
+    pub fn static_tables(&self) -> Vec<bool> {
+        self.params
+            .iter()
+            .map(|p| match &p.body {
+                Body::Table(ranges) => self.version >= V1_1 && ranges.iter().all(|r| r.flags & DESCRIPTORS_VOLATILE == 0),
+                _ => false,
+            })
+            .collect()
+    }
+
     /// The same root signature described at `version`, as D3D12's deserializer converts it: going
     /// up, 1.0's ranges are volatile (descriptors, and data except for samplers) and its root
     /// descriptors' data volatile; going down, the flags a version lacks are dropped.
@@ -673,6 +685,22 @@ mod tests {
             s.tables(),
             [span(Some(11), false), span(Some(10), false), span(None, false), span(Some(16), true), None, span(Some(0), false)]
         );
+    }
+
+    /// A table's descriptors are static from 1.1 on unless a range says they're volatile; 1.0's are volatile.
+    #[test]
+    fn tables_are_static_from_1_1_unless_a_range_is_volatile() {
+        let range = |flags| Range { kind: 0, count: 1, base: 0, space: 0, flags, offset: APPEND };
+        let table = |ranges: Vec<Range>| Param { visibility: 0, body: Body::Table(ranges) };
+        let params = vec![
+            table(vec![range(0), range(DATA_VOLATILE)]),
+            table(vec![range(0), range(DESCRIPTORS_VOLATILE)]),
+            Param { visibility: 0, body: Body::Constants { register: 0, space: 0, count: 4 } },
+        ];
+        let s = RootSig { version: V1_1, flags: 0, params, samplers: Vec::new() };
+        assert_eq!(s.static_tables(), [true, false, false]);
+        assert_eq!(s.at_version(V1_0).static_tables(), [false, false, false]);
+        assert_eq!(s.at_version(V1_0).at_version(V1_1).static_tables(), [false, false, false]);
     }
 
     /// The bytes D3D12's serializer writes for one root CBV at b0 (1.0): the header, the

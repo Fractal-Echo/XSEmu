@@ -123,6 +123,12 @@ const TOPOLOGY_QUAD: u32 = 0x20;
 const TOPOLOGY_LINE: u32 = 2;
 const TOPOLOGY_TRIANGLE: u32 = 3;
 
+/// The topology type a mesh program of `topology` (`MeshIo::topology`: 1 lines, 2 triangles) draws. A mesh pipeline
+/// names it: D3D12 takes one without, but then turns down every compiled form of it it gave back (`CachedPSO`).
+pub fn mesh_topology_type(topology: u8) -> u32 {
+    if topology == 1 { TOPOLOGY_LINE } else { TOPOLOGY_TRIANGLE }
+}
+
 /// The console's primitives the host draws through a geometry shader: a rectangle list as a triangle list, each
 /// rectangle's fourth corner added; a quad list as a line list with adjacency, four vertices a primitive, indexed or
 /// not.
@@ -710,9 +716,9 @@ pub fn host_stream(g: &Graphics, root: u64, shaders: &[(Stage, u64, u64)], geome
     }
     if g.mesh.at == 0 {
         push(&mut s, 13, 4, &g.strip_cut.to_le_bytes());
-        let topology = g.expanded().topology_type().unwrap_or(g.topology);
-        push(&mut s, 14, 4, &topology.to_le_bytes());
     }
+    let topology = g.expanded().topology_type().unwrap_or(g.topology);
+    push(&mut s, 14, 4, &topology.to_le_bytes());
     let stored = |f: u32| crate::formats::dxgi::rendered_as(f).unwrap_or(f);
     let formats: Vec<u32> = g.target_formats.iter().map(|&f| stored(f)).chain([g.targets]).collect();
     push(&mut s, 15, 4, &words(&formats));
@@ -1051,6 +1057,7 @@ mod tests {
 
         g.depth_stencil.back.write_mask = 0x3;
         g.mesh = Bytecode { at: 0xC000, bytes: 8 };
+        g.topology = mesh_topology_type(1);
         let host: Vec<u8> = host_stream(&g, 0, &[(Stage::Mesh, 0xC000, 8)], None).iter().flat_map(|w| w.to_le_bytes()).collect();
         let mut kinds = Vec::new();
         let mut at = 0;
@@ -1064,6 +1071,8 @@ mod tests {
             kinds.push(kind);
             at = ((at + 4).next_multiple_of(align) + size).next_multiple_of(8);
         }
-        assert_eq!(kinds, [0, 0x19, 8, 9, 10, 0x1a, 15, 16, 17], "the PC's MS and depth-stencil 2, no topology");
+        assert_eq!(kinds, [0, 0x19, 8, 9, 10, 0x1a, 14, 15, 16, 17], "the PC's MS and depth-stencil 2, a topology and no strip cut");
+        let topology = (host.len() - 64).checked_sub(8).unwrap();
+        assert_eq!((u32_at(&host, topology), u32_at(&host, topology + 4)), (Some(14), Some(TOPOLOGY_LINE)), "the mesh program's");
     }
 }

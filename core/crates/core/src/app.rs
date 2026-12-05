@@ -32,6 +32,7 @@ struct Keys {
     vsync: Key<bool>,
     frame_cap: Key<i64>,
     sample_hz: Key<i64>,
+    compile_threads: Key<i64>,
 }
 
 /// Runs the title whose image range `reserved` holds, or the harness when there is none. A title
@@ -50,6 +51,11 @@ pub fn run(opts: RunOptions, reserved: Result<Option<Reserved>, String>) -> Exit
     };
     let _crash = xsemu_shell::crash::install(pipe.as_ref());
     xsemu_shell::crash::set_notes(crash_notes);
+    if let Some(every) = std::env::var("XSEMU_STALL_WATCH").ok().and_then(|s| s.parse::<u64>().ok()).filter(|&s| s > 0)
+        && let Err(e) = xsemu_shell::crash::watch_stalls(std::time::Duration::from_secs(every))
+    {
+        eprintln!("xsemu-core: can't start the stall watch: {e}");
+    }
     let send = |line: String| {
         if let Some(p) = &pipe {
             p.send(&line);
@@ -145,8 +151,11 @@ fn main_loop(
         vsync: store.key("present.vsync").map_err(invalid)?,
         frame_cap: store.key("present.frame_cap").map_err(invalid)?,
         sample_hz: store.key("telemetry.sample_hz").map_err(invalid)?,
+        compile_threads: store.key("gpu.compile_threads").map_err(invalid)?,
     };
+    xsemu_gpu::xs::compile::set_threads(store.get(keys.compile_threads) as usize);
 
+    sampler::set_busy_cores(store.get(store.key::<bool>("telemetry.busy_cores").map_err(invalid)?));
     let sample_store = store.clone();
     let sample_hz = keys.sample_hz;
     let _sampler = Sampler::start(move || Duration::from_secs_f64(1.0 / sample_store.get(sample_hz).clamp(1, 20) as f64))
@@ -155,8 +164,9 @@ fn main_loop(
     let reserved = reserved.map_err(|e| windows::core::Error::new(windows::Win32::Foundation::E_FAIL, e))?;
     let game = opts.game.as_deref().zip(reserved);
     let label = if game.is_some() { "XSEmu Core" } else { "XSEmu Core harness" };
-    let window =
-        Window::open(opts.host_hwnd, label).map_err(|e| windows::core::Error::new(windows::Win32::Foundation::E_FAIL, e.to_string()))?;
+    let window = Window::open(opts.host_hwnd, label, store.get(store.key::<bool>("window.maximized").map_err(invalid)?))
+        .map_err(|e| windows::core::Error::new(windows::Win32::Foundation::E_FAIL, e.to_string()))?;
+    xsemu_input::set_window(window.raw());
     send(protocol::hello(
         std::process::id(),
         env!("CARGO_PKG_VERSION"),
@@ -201,9 +211,14 @@ fn main_loop(
             xsemu_gpu::xs::compile::set_async(store.get(store.key::<bool>("gpu.async_pipelines").map_err(invalid)?));
             xsemu_gpu::xs::compile::set_skip(store.get(store.key::<bool>("gpu.skip_compiling").map_err(invalid)?));
             xsemu_gpu::xs::compile::set_lazy(store.get(store.key::<bool>("gpu.lazy_pipelines").map_err(invalid)?));
+            xsemu_gpu::xs::compile::set_specialize(store.get(store.key::<bool>("gpu.specialize_buffers").map_err(invalid)?));
             if store.get(store.key::<bool>("gpu.shader_cache").map_err(invalid)?) {
                 let folder = std::path::absolute(sandbox.join("xsemu-shader-cache"));
                 if let Err(e) = folder.and_then(|f| xsemu_shader::cache::set_folder(Some(f))) {
+                    eprintln!("xsemu-core: gpu.shader_cache: {e}");
+                }
+                let folder = std::path::absolute(sandbox.join("xsemu-pipeline-cache"));
+                if let Err(e) = folder.and_then(|f| xsemu_gpu::xs::pipeline_cache::set_folder(Some(f), &gpu.driver_identity())) {
                     eprintln!("xsemu-core: gpu.shader_cache: {e}");
                 }
             }
@@ -215,6 +230,7 @@ fn main_loop(
             let input: Key<u32> = store.key("input.gameinput").map_err(invalid)?;
             xsemu_input::set_mode(xsemu_input::Mode::from_choice(store.get(input)));
             xsemu_input::trace::set(store.get(store.key::<bool>("input.trace").map_err(invalid)?));
+            xsemu_input::set_background(store.get(store.key::<bool>("input.background").map_err(invalid)?));
             xsemu_input::set_title_thread(xsemu_kernel::start::ready_thread);
             let traps: Key<u32> = store.key("kernel.traps").map_err(invalid)?;
             let traps = xsemu_kernel::unimplemented::Mode::from_choice(store.get(traps));
@@ -446,6 +462,7 @@ fn main_loop(
             send(protocol::state(state));
         }
 
+        xsemu_gpu::xs::compile::set_threads(store.get(keys.compile_threads) as usize);
         let cap = store.get(keys.frame_cap);
         let refresh_ms = presenter.refresh_hz().map(|hz| 1000.0 / hz);
         let cap_ms: Option<f32> = (cap > 0).then(|| 1000.0 / cap as f32);
@@ -613,7 +630,7 @@ fn crash_notes() {
 fn stop_notes() {
     let memory = xsemu_telemetry::sampler::try_latest().map(|s| s.memory_lines()).unwrap_or_default();
     let modules = xsemu_storage::status().into_iter().chain(xsemu_audio::status()).chain(xsemu_gpu::xs::pipeline_stats::status());
-    for line in memory.into_iter().chain(modules) {
+    for line in memory.into_iter().chain(modules).chain(xsemu_telemetry::sampler::busy_cores()) {
         eprintln!("xsemu-core: {line}");
     }
     for (name, n) in xsemu_kernel::unimplemented::logged() {

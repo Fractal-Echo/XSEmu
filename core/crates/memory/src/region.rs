@@ -13,6 +13,7 @@ use windows::Win32::System::Memory::{
 use xsemu_telemetry::ranges::{Span, span};
 use xsemu_telemetry::{Charge, Domain, Owner, charge};
 
+use crate::console::ADDRESS_END;
 use crate::protect::{PAGE, Protect, page_span};
 
 const WRITE_WATCH_FLAG_RESET: u32 = 1;
@@ -43,7 +44,8 @@ fn flags(p: Protect) -> PAGE_PROTECTION_FLAGS {
 }
 
 impl Region {
-    /// Reserves `len` bytes at `at` exactly (64 KiB aligned), or anywhere when `at` is `None`.
+    /// Reserves `len` bytes at `at` exactly (64 KiB aligned), or anywhere below the console's
+    /// [`ADDRESS_END`](crate::console::ADDRESS_END) when `at` is `None`.
     pub fn reserve(at: Option<u64>, len: usize, owner: Owner) -> std::io::Result<Region> {
         Self::reserve_as(at, len, owner, MEM_RESERVE)
     }
@@ -56,6 +58,12 @@ impl Region {
     /// Reserves `len` bytes wherever the OS picks below `highest` (the last byte's address), watched
     /// for writes as [`Region::reserve_watched`] when `watched`.
     pub fn reserve_below(highest: u64, len: usize, owner: Owner, watched: bool) -> std::io::Result<Region> {
+        let kind = if watched { MEM_RESERVE | MEM_WRITE_WATCH } else { MEM_RESERVE };
+        Self::reserve_picked(highest, len, owner, kind)
+    }
+
+    /// Reserves `len` bytes of `kind` wherever the OS picks below `highest`.
+    fn reserve_picked(highest: u64, len: usize, owner: Owner, kind: VIRTUAL_ALLOCATION_TYPE) -> std::io::Result<Region> {
         let mut requirements = MEM_ADDRESS_REQUIREMENTS {
             LowestStartingAddress: std::ptr::null_mut(),
             HighestEndingAddress: highest as *mut c_void,
@@ -64,7 +72,6 @@ impl Region {
         let mut parameter = MEM_EXTENDED_PARAMETER::default();
         parameter.Anonymous1._bitfield = MemExtendedParameterAddressRequirements.0 as u64;
         parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
-        let kind = if watched { MEM_RESERVE | MEM_WRITE_WATCH } else { MEM_RESERVE };
         // SAFETY: a plain reservation in this process, with requirements that outlive the call.
         let base = unsafe { VirtualAlloc2(None, None, len.next_multiple_of(PAGE), kind, PAGE_NOACCESS.0, Some(&mut [parameter])) };
         if base.is_null() {
@@ -74,9 +81,9 @@ impl Region {
     }
 
     fn reserve_as(at: Option<u64>, len: usize, owner: Owner, kind: VIRTUAL_ALLOCATION_TYPE) -> std::io::Result<Region> {
-        let want = at.map(|a| a as *const c_void);
+        let Some(at) = at else { return Self::reserve_picked(ADDRESS_END - 1, len, owner, kind) };
         // SAFETY: a plain reservation; nothing is accessed until committed.
-        let base = unsafe { VirtualAlloc(want, len, kind, PAGE_NOACCESS) };
+        let base = unsafe { VirtualAlloc(Some(at as *const c_void), len, kind, PAGE_NOACCESS) };
         if base.is_null() {
             return Err(std::io::Error::last_os_error());
         }
@@ -205,6 +212,19 @@ mod tests {
         let mut pages = Vec::new();
         r.take_written(&mut pages).unwrap();
         assert!(pages.is_empty());
+    }
+
+    #[test]
+    fn a_region_the_host_places_is_in_the_consoles_address_space() {
+        let regions: Vec<Region> = (0..4)
+            .flat_map(|_| {
+                [Region::reserve(None, 1 << 30, Owner::TitleGraphics), Region::reserve_watched(None, 0x10000, Owner::TitleGraphics)]
+            })
+            .map(Result::unwrap)
+            .collect();
+        for r in &regions {
+            assert!(r.base() + r.len() as u64 <= ADDRESS_END, "{:#x}", r.base());
+        }
     }
 
     #[test]

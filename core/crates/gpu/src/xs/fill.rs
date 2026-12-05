@@ -7,9 +7,10 @@
 //! transitions left each subresource in ([`Tracked`]) and puts it back. A volume's subresources are its mips, each
 //! untiled slice by slice. Render targets, depth and UAV textures are GPU-only: their pages are never read.
 
+use std::collections::BTreeSet;
 use std::ffi::c_void;
 use std::ops::Range;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::System::Diagnostics::Debug::ReadProcessMemory;
@@ -24,7 +25,7 @@ use super::com::{ComPtr, E_INVALIDARG, E_NOTIMPL};
 use super::failures;
 use super::resource::{Resource, console_desc};
 use super::states;
-use super::tiles::Tiles;
+use super::tiles::{Cover, Tiles};
 use super::untile::{self, Rows};
 use crate::d3d;
 use crate::formats::xg_layout::Surface;
@@ -41,6 +42,24 @@ const GPU_ONLY: u32 = 0x1 | 0x2 | 0x4;
 /// it, so its host texture can take memory a subresource at a time as its pages are mapped.
 pub fn fillable(desc: &D3D12_RESOURCE_DESC) -> bool {
     filled(desc) && states::texture_surface(console_desc(desc)).is_ok_and(|s| s.size() != 0 && untile::supported(&s))
+}
+
+/// A texture's layout as a number: equal for the same description.
+fn layout(d: &D3D12_RESOURCE_DESC) -> u64 {
+    let fields = [
+        d.Dimension.0 as u64,
+        d.Alignment,
+        d.Width,
+        u64::from(d.Height),
+        u64::from(d.DepthOrArraySize),
+        u64::from(d.MipLevels),
+        d.Format.0 as u64,
+        u64::from(d.SampleDesc.Count),
+        u64::from(d.SampleDesc.Quality),
+        d.Layout.0 as u64,
+        d.Flags.0 as u64,
+    ];
+    fields.iter().fold(0xcbf2_9ce4_8422_2325, |h, &f| (h ^ f).wrapping_mul(0x0100_0000_01b3))
 }
 
 /// Whether a texture placed with this console description is filled from its title memory.
@@ -142,23 +161,77 @@ struct Host {
     tiles: Arc<Tiles>,
 }
 
+/// Which subresources of a texture a fill writes.
+enum Want {
+    /// Every one: a texture just placed.
+    All,
+    /// Those these written pages hold.
+    Written(Vec<u64>),
+    /// Those these pages hold that have no tiles: a texture newer ones were over till now.
+    Bare(Vec<u64>),
+    /// Those these pages hold that have no tiles, whatever was placed over them since: a texture a view or a copy
+    /// recorded before the submit uses.
+    Used(Vec<u64>),
+}
+
+/// Each device's pages written since its last submit. The write watch is the process's, and a submit on any device
+/// drains it, so what one device takes is kept here for every other one.
+static WRITTEN: Mutex<Vec<Weak<Mutex<BTreeSet<u64>>>>> = Mutex::new(Vec::new());
+
 /// The device's textures waiting for their fill, and the queue that fills them.
-#[derive(Default)]
 pub struct Fills {
     pending: Mutex<Vec<Pending>>,
-    /// Filled textures, whose pages are watched.
-    watched: Mutex<Vec<Pending>>,
+    /// Filled textures, whose pages are watched, and those waiting for their first fill, in the order of their last use.
+    watched: Mutex<Cover<Pending>>,
+    /// Textures with the bytes of theirs no newer texture is over any more, filled where they have no tiles, and
+    /// whether a view or a copy uses them.
+    bare: Mutex<Vec<(Pending, Range<u64>, bool)>>,
     host: Mutex<Option<Host>>,
     /// The tile heaps of placed textures made reserved ([`tiles`](super::tiles)), mapped on the fill queue.
     pub tiles: Arc<Tiles>,
+    /// Pages written since this device's last submit that another device's submit took from the write watch.
+    written: Arc<Mutex<BTreeSet<u64>>>,
+}
+
+impl Default for Fills {
+    fn default() -> Fills {
+        let written = Arc::default();
+        WRITTEN.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&written));
+        Fills {
+            pending: Mutex::default(),
+            watched: Mutex::default(),
+            bare: Mutex::default(),
+            host: Mutex::default(),
+            tiles: Arc::default(),
+            written,
+        }
+    }
 }
 
 impl Fills {
+    /// Every page written since this device's last submit: those still in the write watch, taken for every device in
+    /// the same step, and those another device took meanwhile.
+    fn take_written(&self) -> BTreeSet<u64> {
+        let mut all = WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+        let taken = super::descriptors::take_all_written();
+        all.retain(|w| {
+            let Some(other) = w.upgrade() else { return false };
+            if !Arc::ptr_eq(&other, &self.written) && !taken.is_empty() {
+                other.lock().unwrap_or_else(|e| e.into_inner()).extend(&taken);
+            }
+            true
+        });
+        let mut pages = std::mem::take(&mut *self.written.lock().unwrap_or_else(|e| e.into_inner()));
+        pages.extend(taken);
+        pages
+    }
+
     /// Fills `r` at the next submit, and again after each write to its pages.
     pub fn add(&self, r: &ComPtr<Resource>) {
         let _scope = owner_scope(Owner::GpuObjects);
         let bytes = r.inner.fill.as_ref().map_or(0, |t| t.bytes);
         let p = Pending { raw: r.as_raw() as u64, serial: r.inner.serial, address: r.inner.address, bytes };
+        self.watched.lock().unwrap_or_else(|e| e.into_inner()).insert(p.address, p.bytes, p.serial, layout(&r.inner.desc), p);
         self.pending.lock().unwrap_or_else(|e| e.into_inner()).push(p);
     }
 
@@ -167,6 +240,7 @@ impl Fills {
     pub fn map_for_copy(&self, device: &ID3D12Device, r: &Resource, subresources: Option<&[u32]>) {
         let Some(reserved) = r.reserved() else { return };
         let _scope = owner_scope(Owner::GpuObjects);
+        self.touch(r);
         let mut host = self.host.lock().unwrap_or_else(|e| e.into_inner());
         if host.is_none() {
             *host = Host::new(device, &self.tiles).inspect_err(|e| eprintln!("xsemu-core: d3d12_xs: the texture fill queue: {e}")).ok();
@@ -193,10 +267,27 @@ impl Fills {
         }
     }
 
-    /// A filled texture is gone.
-    pub fn forget(&self, serial: u64) {
+    /// A filled texture over `[address, address + bytes)` is gone: the older textures it was over take tiles again
+    /// where their pages are mapped, at the next submit.
+    pub fn forget(&self, address: u64, bytes: u64, serial: u64) {
+        let _scope = owner_scope(Owner::GpuObjects);
         self.pending.lock().unwrap_or_else(|e| e.into_inner()).retain(|p| p.serial != serial);
-        self.watched.lock().unwrap_or_else(|e| e.into_inner()).retain(|p| p.serial != serial);
+        let under = self.watched.lock().unwrap_or_else(|e| e.into_inner()).remove(address, bytes, serial);
+        if !under.is_empty() {
+            self.bare.lock().unwrap_or_else(|e| e.into_inner()).extend(under.into_iter().map(|(p, bytes)| (p, bytes, false)));
+        }
+    }
+
+    /// A view or a copy uses `r` again: it's used after every other texture, and where newer ones were over it, it
+    /// takes tiles again at the next submit, filled from its pages.
+    pub fn touch(&self, r: &Resource) {
+        let _scope = owner_scope(Owner::GpuObjects);
+        let Some(t) = &r.fill else { return };
+        let Some(p) = self.watched.lock().unwrap_or_else(|e| e.into_inner()).touch(r.address, t.bytes, r.serial) else { return };
+        if r.reserved().is_none() {
+            return;
+        }
+        self.bare.lock().unwrap_or_else(|e| e.into_inner()).push((p, r.address..r.address + t.bytes, true));
     }
 
     /// Fills every texture placed since the last submit and every one whose pages were written
@@ -210,22 +301,38 @@ impl Fills {
         let fresh = std::mem::take(&mut *self.pending.lock().unwrap_or_else(|e| e.into_inner()));
         // Every page written under any watched texture, taken once for all of them: textures can
         // share pages. A fresh texture's fill reads every page, so writes until now are in it.
-        let pages = super::descriptors::take_all_written();
+        let pages = self.take_written();
         let under = |p: &Pending| pages.range(p.address.saturating_sub(PAGE - 1)..p.address + p.bytes);
-        let mut due: Vec<(ComPtr<Resource>, Option<Vec<u64>>)> =
-            fresh.iter().filter_map(|p| Resource::live(p.raw, p.serial)).map(|r| (r, None)).collect();
+        let mut due: Vec<(ComPtr<Resource>, Want)> =
+            fresh.iter().filter_map(|p| Resource::live(p.raw, p.serial)).map(|r| (r, Want::All)).collect();
         if !pages.is_empty() {
-            // Copied out: a texture the title releases meanwhile drops here, and its drop takes the lock.
-            let watched = self.watched.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            for p in watched.iter().filter(|p| under(p).next().is_some()) {
+            // Picked out first: a texture the title releases meanwhile drops here, and its drop takes the lock.
+            let written: Vec<Pending> = self
+                .watched
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .each()
+                .map(|(_, p)| p)
+                .filter(|p| under(p).next().is_some())
+                .collect();
+            for p in &written {
                 if !due.iter().any(|(d, _)| d.inner.serial == p.serial)
                     && let Some(r) = Resource::live(p.raw, p.serial)
                 {
-                    due.push((r, Some(under(p).copied().collect())));
+                    due.push((r, Want::Written(under(p).copied().collect())));
                 }
             }
         }
-        self.watched.lock().unwrap_or_else(|e| e.into_inner()).extend(fresh);
+        let bare = std::mem::take(&mut *self.bare.lock().unwrap_or_else(|e| e.into_inner()));
+        for (p, bytes, used) in bare {
+            let Some(r) = Resource::live(p.raw, p.serial) else { continue };
+            let Some(reserved) = r.inner.reserved() else { continue };
+            if (0..reserved.subresources()).all(|i| reserved.packed(i) || reserved.mapped(i)) {
+                continue;
+            }
+            let pages = (bytes.start & !(PAGE - 1)..bytes.end).step_by(PAGE as usize).collect();
+            due.push((r, if used { Want::Used(pages) } else { Want::Bare(pages) }));
+        }
         let mut counted = Counted { started, taking: started.elapsed(), textures: 0, pages: pages.len() as u64 };
         if host.is_none() && !due.is_empty() {
             *host = Host::new(device, &self.tiles).inspect_err(|e| eprintln!("xsemu-core: d3d12_xs: the texture fill queue: {e}")).ok();
@@ -235,7 +342,7 @@ impl Fills {
         // SAFETY: a valid fence.
         self.tiles.sweep(unsafe { host.fence.GetCompletedValue() });
         if !due.is_empty() {
-            match host.fill(device, &due) {
+            match host.fill(device, &due, &self.watched) {
                 Ok(()) => counted.textures = due.len() as u64,
                 Err(e) => eprintln!("xsemu-core: d3d12_xs: filling placed textures: {e}"),
             }
@@ -285,14 +392,23 @@ impl Host {
         self.flights.retain(|f| f.value > done);
     }
 
-    /// Untiles `textures` into one upload buffer and copies them into their host textures: every
-    /// subresource of a texture with no pages given, else the subresources those pages hold.
-    fn fill(&mut self, device: &ID3D12Device, textures: &[(ComPtr<Resource>, Option<Vec<u64>>)]) -> windows::core::Result<()> {
+    /// Untiles `textures` into one upload buffer and copies them into their host textures, the subresources each
+    /// one wants; `watched` says which bytes of theirs newer textures are over.
+    fn fill(
+        &mut self,
+        device: &ID3D12Device,
+        textures: &[(ComPtr<Resource>, Want)],
+        watched: &Mutex<Cover<Pending>>,
+    ) -> windows::core::Result<()> {
         let mut plans = Vec::new();
         let mut total = 0u64;
-        for (r, pages) in textures {
+        for (r, want) in textures {
             let Some(tracked) = &r.inner.fill else { continue };
-            let Some((surface, footprints, end)) = plan(device, &self.queue, &r.inner, pages.as_deref(), total) else { continue };
+            let res = &r.inner;
+            let covered = |bytes: Range<u64>| {
+                watched.lock().unwrap_or_else(|e| e.into_inner()).covered(res.address, tracked.bytes, res.serial, bytes)
+            };
+            let Some((surface, footprints, end)) = plan(device, &self.queue, res, want, &covered, total) else { continue };
             if footprints.is_empty() {
                 continue;
             }
@@ -377,17 +493,24 @@ impl Host {
 
 /// A texture's console layout and the footprints in the upload buffer, from `base`, of the
 /// subresources to fill: each one's index, footprint and rows; then where the next texture's
-/// start; and whether every byte under it is readable. All of them when `pages` is none, else
-/// those whose bytes `pages` (host pages) touch. None, the reason logged, when the Core can't
-/// fill it.
+/// start; and whether every byte under it is readable. The subresources it `want`s; of a reserved texture, only
+/// those with a page mapped, and, unless it is `Used`, not those whose bytes are all `covered` by newer textures, which give their tiles
+/// back. None, the reason logged, when the Core can't fill it.
 #[allow(clippy::type_complexity)]
 fn plan(
     device: &ID3D12Device,
     queue: &ID3D12CommandQueue,
     r: &Resource,
-    pages: Option<&[u64]>,
+    want: &Want,
+    covered: &dyn Fn(Range<u64>) -> bool,
     base: u64,
 ) -> Option<(Surface, Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, Rows)>, u64)> {
+    let (pages, bare, used) = match want {
+        Want::All => (None, false, false),
+        Want::Written(p) => (Some(&p[..]), false, false),
+        Want::Bare(p) => (Some(&p[..]), true, false),
+        Want::Used(p) => (Some(&p[..]), true, true),
+    };
     let surface = match states::texture_surface(console_desc(&r.desc)) {
         Ok(s) if untile::supported(&s) => s,
         Ok(_) => {
@@ -422,8 +545,12 @@ fn plan(
             continue;
         }
         if let Some(reserved) = r.reserved() {
+            if bare && reserved.mapped(i) {
+                continue;
+            }
             let span = if volume { Some(0..surface.size()) } else { span(&surface, slice, mip) };
-            let mapped = span.is_some_and(|s| any_mapped(r.address + s.start, s.end - s.start));
+            let over = !used && !reserved.packed(i) && span.as_ref().is_some_and(|s| covered(r.address + s.start..r.address + s.end));
+            let mapped = !over && span.is_some_and(|s| any_mapped(r.address + s.start, s.end - s.start));
             if !mapped && !(reserved.packed(i) && reserved.mapped(i)) {
                 reserved.unmap(queue, &r.host, i);
                 continue;

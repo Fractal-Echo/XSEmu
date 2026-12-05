@@ -12,7 +12,7 @@ use windows::Win32::Graphics::Direct3D12::{
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory2, DXGI_ADAPTER_DESC1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_CREATE_FACTORY_FLAGS, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
     DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, DXGI_QUERY_VIDEO_MEMORY_INFO, IDXGIAdapter1, IDXGIAdapter3,
-    IDXGIFactory6,
+    IDXGIDevice, IDXGIFactory6,
 };
 use windows::core::{Interface, Result};
 use xsemu_telemetry::gpu::{AdapterInfo, GpuMemory, GpuProbe};
@@ -34,6 +34,19 @@ unsafe impl Send for Gpu {}
 unsafe impl Sync for Gpu {}
 
 impl Gpu {
+    /// What a compiled pipeline is only good for: the adapter's vendor, device, subsystem and revision, and its
+    /// driver's version (0 where the adapter doesn't say).
+    pub fn driver_identity(&self) -> Vec<u8> {
+        // SAFETY: plain queries on a live adapter.
+        let (desc, version) =
+            unsafe { (self.adapter.GetDesc1().unwrap_or_default(), self.adapter.CheckInterfaceSupport(&IDXGIDevice::IID)) };
+        [desc.VendorId, desc.DeviceId, desc.SubSysId, desc.Revision]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .chain(version.unwrap_or(0).to_le_bytes())
+            .collect()
+    }
+
     /// The first high-performance hardware adapter that makes a device (feature level 11_0 is all Phase 1 needs; Phase 5 checks what titles need), then any
     /// software adapter DXGI lists, then WARP. With `warp`, software adapters only.
     pub fn new(warp: bool) -> Result<Arc<Gpu>> {

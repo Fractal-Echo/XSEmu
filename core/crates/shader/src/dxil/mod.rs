@@ -6,9 +6,10 @@ pub mod bitcode;
 mod bitstream;
 pub mod container;
 pub mod entry;
-pub(crate) mod md5;
+pub mod md5;
 pub mod mesh;
 pub mod module;
+mod simplify;
 
 #[cfg(test)]
 pub(crate) mod tests;

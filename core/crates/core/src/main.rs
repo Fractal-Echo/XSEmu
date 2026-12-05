@@ -34,12 +34,28 @@ pub const SETTINGS: &[Def] = &[
         apply: Apply::Restart,
     },
     Def {
+        id: "window.maximized",
+        group: "Window",
+        label: "Start maximized",
+        help: "Makes the Core's own window maximized when it opens (a run without the launcher). Inside the launcher's view it has no effect.",
+        kind: Kind::Bool { default: false },
+        apply: Apply::Restart,
+    },
+    Def {
         id: "telemetry.sample_hz",
         group: "Telemetry",
         label: "Samples per second",
         help: "How often CPU, threads, memory and the GPU are sampled.",
         kind: Kind::Int { min: 1, max: 20, default: 4, unit: "Hz" },
         apply: Apply::Live,
+    },
+    Def {
+        id: "telemetry.busy_cores",
+        group: "Telemetry",
+        label: "Busy cores by thread kind",
+        help: "Counts, at each sample, the cores the title's threads, the shader compiles, the Core's other threads and the rest keep busy, and writes their mean, 95th percentile and most to the log when the run stops: what gpu.compile_threads must leave room for.",
+        kind: Kind::Bool { default: false },
+        apply: Apply::Restart,
     },
     Def {
         id: "telemetry.grab",
@@ -94,6 +110,8 @@ pub fn title_exports() -> xsemu_kernel::Exports {
 }
 
 fn main() -> ExitCode {
+    #[cfg(windows)]
+    xsemu_shell::crash::no_crash_ui();
     let args: Vec<String> = std::env::args().skip(1).collect();
     match cli::parse(&args) {
         Ok(Command::Version) => {

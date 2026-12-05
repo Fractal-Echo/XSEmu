@@ -971,3 +971,36 @@ fn the_reference_samples_given_derivatives_beside_a_store_as_the_quads_on_the_on
         }
     }
 }
+
+/// V#s loaded from a table translate for the words a bind read there: every access is traced to its place, and the
+/// typed decodes and range checks written for those words alone come out smaller than the generic ones.
+#[test]
+fn buffers_read_from_a_table_translate_for_the_words_a_bind_read() {
+    let case = suite().into_iter().find(|c| c.name == "formats-from-a-table-64").unwrap();
+    let native = case.native();
+    let known = case.known(&native);
+    assert_eq!(known.buffer_word3.len(), 5, "{known:?}");
+    let generic = crate::translate::translate_dumping(&native, &case.dump).unwrap();
+    let specialized = case.translate().unwrap();
+    eprintln!("{} bytes of DXIL specialized, {} generic", specialized.container.len(), generic.container.len());
+    assert!(
+        specialized.container.len() * 10 < generic.container.len() * 9,
+        "{} bytes specialized, {} generic",
+        specialized.container.len(),
+        generic.container.len()
+    );
+}
+
+/// The per-operation tally counts each lowered operation and the instructions it became.
+#[test]
+fn the_op_cost_tally_counts_each_operation_and_its_instructions() {
+    let case = suite().into_iter().find(|c| c.name == "formats-from-a-table-64").unwrap();
+    set_op_costs(true);
+    take_op_costs();
+    case.translate().unwrap();
+    set_op_costs(false);
+    let costs = take_op_costs();
+    let loads = costs.iter().find(|c| c.0 == "s_load_dwordx4").copied();
+    assert!(loads.is_some_and(|c| c.1 >= 5), "the program's five, and any a test beside it lowered: {costs:?}");
+    assert!(costs.iter().all(|c| c.1 > 0) && costs.iter().any(|c| c.2 > 0), "{costs:?}");
+}

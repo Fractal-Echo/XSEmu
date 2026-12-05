@@ -15,7 +15,7 @@ use crate::container::native::{ComputeIo, PsInput, RootParam, RootType, Usage, V
 use crate::container::{HwStage, IndexEntry, NativeProgram, StageIo, Wave};
 use crate::ir::Program;
 use crate::isa::{Fields, Inst, Op, Operand, Valu, ValuEnc};
-use crate::translate::{Layout, Refusals, Translated, layout, translate_dumping};
+use crate::translate::{Known, Layout, Refusals, Translated, buffer_places, layout, translate_dumping_known};
 
 /// A compute program and its dispatch: `groups` groups along x of `threads` threads, `user_data` in the user SGPRs, the
 /// group's x id in the SGPR after them and the thread-group info (TG_SIZE) in the next, the thread's index in `v0`. A
@@ -36,7 +36,7 @@ pub struct Case {
     /// Title memory the program can read: ranges of bytes at their GPU addresses.
     pub memory: Vec<(u64, Vec<u8>)>,
     /// The images console slot `i` of the table at [`IMAGE_TABLE`] holds, a compute program's root parameter 0 with its
-    /// address in `s0`; their T#s and texels are in `memory`.
+    /// address in `s0` (as it is wherever `memory` holds that table); their T#s and texels are in `memory`.
     pub images: Vec<Image>,
 }
 
@@ -50,6 +50,36 @@ pub struct Image {
     pub size: [u32; 3],
     pub address: u64,
     pub written: bool,
+}
+
+/// What [`set_ident_nonce`] set.
+pub(crate) static IDENT_NONCE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Puts `n` in every module translated from now on (0 for none), so the same program translates to a module a
+/// driver's cache hasn't seen: the compile lever's cold compiles. A translation remembered from before keeps its own.
+pub fn set_ident_nonce(n: u32) {
+    IDENT_NONCE.store(n, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether translations tally what each console operation costs ([`take_op_costs`]).
+pub(crate) static OP_COSTS_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Per console operation: how many were lowered, and the DXIL instructions they were lowered to.
+pub(crate) static OP_COSTS: std::sync::Mutex<std::collections::BTreeMap<&'static str, (u64, u64)>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// Tallies, in every translation from now on, the DXIL instructions each console operation is lowered to (before the
+/// driver's own optimisation), or stops; the compile lever's per-operation cost.
+pub fn set_op_costs(on: bool) {
+    OP_COSTS_ON.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The tally [`set_op_costs`] keeps, emptied: each operation, how many were lowered and their instructions, most
+/// instructions first.
+pub fn take_op_costs() -> Vec<(&'static str, u64, u64)> {
+    let costs = std::mem::take(&mut *OP_COSTS.lock().unwrap_or_else(|e| e.into_inner()));
+    let mut costs: Vec<_> = costs.into_iter().map(|(op, (n, insts))| (op, n, insts)).collect();
+    costs.sort_by_key(|&(op, _, insts)| (std::cmp::Reverse(insts), op));
+    costs
 }
 
 /// The tests' layout of a linear image (swizzle mode 0): rows of `width` texels padded to 256 bytes, slices and layers
@@ -155,7 +185,7 @@ impl Case {
                 (io, vec![if self.images.is_empty() { user } else { table }])
             }
             None => {
-                let layout = if self.images.is_empty() { Vec::new() } else { vec![table] };
+                let layout = if self.images.is_empty() && !self.has_table() { Vec::new() } else { vec![table] };
                 (StageIo::Cs(ComputeIo { rsrc2: users << 1 | 1 << 7 | 1 << 10, threads: [self.threads, 1, 1] }), layout)
             }
         };
@@ -172,8 +202,30 @@ impl Case {
         }
     }
 
+    /// Translated with the test dump and with the V# words a bind reads from the case's table ([`Case::known`]).
     pub fn translate(&self) -> Result<Translated, Refusals> {
-        translate_dumping(&self.native(), &self.dump)
+        let native = self.native();
+        translate_dumping_known(&native, &self.dump, &self.known(&native))
+    }
+
+    /// Whether `memory` holds a table at [`IMAGE_TABLE`], which a compute program takes as its root parameter 0.
+    fn has_table(&self) -> bool {
+        self.memory.iter().any(|(at, _)| *at == IMAGE_TABLE)
+    }
+
+    /// What a bind reads for `native` from the case's table: each traced V#'s word 3 at its place.
+    pub fn known(&self, native: &NativeProgram) -> Known {
+        let Some((_, table)) = self.memory.iter().find(|(at, _)| *at == IMAGE_TABLE) else { return Known::default() };
+        let places = buffer_places(native).unwrap_or_default();
+        let buffer_word3 = places
+            .into_iter()
+            .filter(|p| p.param == 0)
+            .filter_map(|p| {
+                let at = p.offset as usize + 12;
+                Some((p, u32::from_le_bytes(table.get(at..at + 4)?.try_into().ok()?)))
+            })
+            .collect();
+        Known { buffer_word3 }
     }
 
     /// The console vertex program a pixel case is drawn with, if any: [`draw::console_cover`] or
@@ -1252,6 +1304,45 @@ fn format_cases() -> Vec<Case> {
     let dump: Vec<Operand> = (8..29).map(v).collect();
     for wave in [Wave::W32, Wave::W64] {
         out.push(case(format!("formats-picked-{}", if wave == Wave::W64 { 64 } else { 32 }), wave, code.clone(), dump.clone()));
+    }
+    let vsharps: [(u32, u32, u32); 5] = [
+        (0, 1016, 7 | 6 << 3 | 1 << 6 | 56 << 12 | 3 << 28),
+        (0, 1016, identity | 3 << 28),
+        (12, 50, identity | 74 << 12 | 1 << 28),
+        (6, 100, identity | 27 << 12 | 1 << 28),
+        (0, 1016, 4 | 4 << 3 | 1 << 9 | 13 << 12 | 3 << 28),
+    ];
+    let table: Vec<u8> = vsharps
+        .iter()
+        .flat_map(|&(stride, records, word3)| [RANGE_PAGE as u32, (RANGE_PAGE >> 32) as u32 | stride << 16, records, word3])
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    let mut a = Asm::new();
+    a.sop1("s_mov_b32", s(2), s(0));
+    a.sop1("s_mov_b32", s(3), Literal((IMAGE_TABLE >> 32) as u32));
+    for k in 0..5u8 {
+        a.smem("s_load_dwordx4", 8 + 4 * k, 2, 16 * i32::from(k), None);
+    }
+    a.inst(op("s_waitcnt"), Fields::Sopp { simm16: 0 });
+    a.v("v_lshlrev_b32", 1, &[Int(4), v(0)]);
+    a.buffer("buffer_load_format_xyzw", 8, 1, 8, Null, 0, false, true);
+    a.buffer("tbuffer_load_format_xy", 12, 1, 12, Null, 4, false, true);
+    a.format(29);
+    a.buffer("buffer_load_format_xyz", 14, 0, 16, Null, 0, true, false);
+    a.buffer("buffer_load_format_xy", 17, 0, 20, Null, 0, true, false);
+    a.buffer("buffer_load_format_xyzw", 19, 1, 24, Null, 0, false, true);
+    a.buffer("buffer_load_dword", 23, 1, 12, Null, 8, false, true);
+    let code = a.finish();
+    let dump: Vec<Operand> = (8..24).map(v).collect();
+    let mut memory = memory.clone();
+    memory.push((IMAGE_TABLE, table));
+    for wave in [Wave::W32, Wave::W64] {
+        out.push(Case {
+            name: format!("formats-from-a-table-{}", if wave == Wave::W64 { 64 } else { 32 }),
+            user_data: vec![IMAGE_TABLE as u32],
+            memory: memory.clone(),
+            ..case(String::new(), wave, code.clone(), dump.clone())
+        });
     }
     out.extend(norm_cases());
     out.extend(typed_store_cases());
@@ -3851,8 +3942,19 @@ fn image_cases() -> Vec<Case> {
         a.image("image_gather4_c_lz", 16, 45, 24, 56, 0x1, 5);
         a.image("image_gather4_lz", 20, 46, 24, 52, 0x1, 5);
         a.image("image_gather4_c_lz", 24, 45, 24, 60, 0x1, 5);
-        let dump: Vec<Operand> = (4..28).map(v).collect();
-        let floats = (4..28).map(|r| !(12..16).contains(&r)).collect();
+        a.v("v_mov_b32", 50, &[v(42)]);
+        a.v("v_mov_b32", 51, &[v(43)]);
+        a.v("v_mov_b32", 52, &[Literal(2.5f32.to_bits())]);
+        a.image("image_gather4_l", 28, 50, 8, 48, 0x1, 1);
+        a.image("image_gather4_l", 32, 50, 8, 52, 0x2, 1);
+        a.v("v_mov_b32", 49, &[Literal(1.5f32.to_bits())]);
+        a.image("image_gather4_c_l", 36, 45, 24, 56, 0x1, 5);
+        for (k, x) in [6 | 6 << 3, 0xFFF << 12, 0, 2 << 30].into_iter().enumerate() {
+            a.sop1("s_mov_b32", Sgpr(64 + k as u8), Literal(x));
+        }
+        a.image("image_gather4_l", 40, 50, 8, 64, 0x1, 1);
+        let dump: Vec<Operand> = (4..44).map(v).collect();
+        let floats = (4..44).map(|r| !(12..16).contains(&r)).collect();
         out.push(image_case(format!("image-gathers-{wave:?}"), wave, a.finish(), images, dump, floats));
 
         let images = vec![image(0, 56, 3, [4, 4, 12], false), image(1, 22, 3, [4, 4, 12], false)];

@@ -158,11 +158,13 @@ impl Device {
         let key = desc_key(desc);
         let buffer = desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER;
         let mut views = self.raw_views.lock().unwrap_or_else(|e| e.into_inner());
-        if views.holds(address, &key, buffer) {
+        // A view of a texture made there as it describes, the title's own or one made for a view before, sees that
+        // texture, whose writes it must see: it's used again, after any placed over it since.
+        if !buffer && let Some(r) = super::resource::texture_at(address).filter(|r| desc_key(&r.inner.desc) == key) {
+            self.fills.touch(&r.inner);
             return;
         }
-        // A view of a texture the title made there as it describes sees the title's own, whose writes it must see.
-        if !buffer && super::resource::texture_at(address).is_some_and(|r| desc_key(&r.inner.desc) == key) {
+        if views.holds(address, &key, buffer) {
             return;
         }
         let _scope = owner_scope(Owner::GpuObjects);
@@ -196,8 +198,9 @@ impl Device {
     /// and with the resources its descriptors name.
     pub fn sync_descriptors(&self) {
         let _scope = owner_scope(Owner::GpuObjects);
+        let started = std::time::Instant::now();
         self.small.sweep();
-        let _one = self.syncing.lock().unwrap_or_else(|e| e.into_inner());
+        let _one = super::activity::timed(super::activity::Count::SyncWaitNs, || self.syncing.lock().unwrap_or_else(|e| e.into_inner()));
         self.raw_views.lock().unwrap_or_else(|e| e.into_inner()).begin_sync();
         let heaps: Vec<_> = {
             let mut list = self.mirrored_heaps.lock().unwrap_or_else(|e| e.into_inner());
@@ -223,6 +226,7 @@ impl Device {
             views.release(|work| work.iter().all(|(fence, n)| unsafe { fence.GetCompletedValue() } >= *n))
         };
         drop(released);
+        super::activity::add(super::activity::Count::SyncUs, started.elapsed().as_micros() as u64);
     }
 
     pub fn new(gpu: Arc<Gpu>, params: CreateDeviceParams, raytracing: bool, edition: Edition) -> Result<Device, Hresult> {

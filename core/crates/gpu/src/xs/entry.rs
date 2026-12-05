@@ -229,8 +229,9 @@ pub(crate) mod tests {
     }
 
     /// The console device as a title gets it, through the export: on WARP (`XSEMU_WARP_DLL`'s when
-    /// set, as for the dispatch tests), or on the adapter there is when WARP isn't (Wine). `None`,
-    /// after [`skip`], on a machine with neither.
+    /// set, as for the dispatch tests), or on the adapter there is when WARP isn't (Wine); on the
+    /// hardware adapter first with `XSEMU_TEST_HARDWARE` (for levers that time the GPU's driver).
+    /// `None`, after [`skip`], on a machine with neither.
     pub(crate) fn title_device() -> Option<Unknown> {
         {
             let mut host = HOST.lock().unwrap_or_else(|e| e.into_inner());
@@ -247,7 +248,8 @@ pub(crate) mod tests {
                 if debug {
                     crate::debug_layer::enable().unwrap_or_else(|e| panic!("XSEMU_D3D12_DEBUG is set: {e}"));
                 }
-                match Gpu::new(true).or_else(|_| Gpu::new(false)) {
+                let warp_first = std::env::var_os("XSEMU_TEST_HARDWARE").is_none();
+                match Gpu::new(warp_first).or_else(|_| Gpu::new(!warp_first)) {
                     Ok(gpu) => {
                         if debug {
                             *INFO.lock().unwrap_or_else(|e| e.into_inner()) = Some(crate::debug_layer::Info::new(&gpu.device));

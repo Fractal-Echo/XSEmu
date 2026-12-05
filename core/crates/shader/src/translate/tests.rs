@@ -759,6 +759,38 @@ fn samples_translate_to_valid_dxil() {
     }
 }
 
+/// A static S# whose last two words the code puts in VCC, as a compiler short of SGPRs does, and one carried round a
+/// loop by copies: each folds to its words.
+#[test]
+fn static_samplers_in_vcc_and_copied_round_a_loop_translate_to_valid_dxil() {
+    use crate::container::native::{RootParam, RootType};
+    let param = |root, user_data, slot| RootParam { root, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data, slot };
+    for wave in [Wave::W32, Wave::W64] {
+        let mut a = crate::testing::Asm::new();
+        image_descriptors(&mut a);
+        a.sopk("s_movk_i32", Operand::Sgpr(104), 0x92);
+        a.sop2("s_bfm_b32", Operand::Sgpr(105), Operand::Int(4), Operand::Int(4));
+        a.sop1("s_mov_b64", Operand::VccLo, Operand::Literal(0x9_0000));
+        a.sop1("s_mov_b64", Operand::Sgpr(76), Operand::Sgpr(104));
+        a.sop1("s_mov_b64", Operand::Sgpr(78), Operand::Int(0));
+        let top = a.label();
+        a.place(top);
+        a.sop1("s_mov_b64", Operand::Sgpr(88), Operand::Sgpr(76));
+        a.sop1("s_mov_b64", Operand::Sgpr(90), Operand::Sgpr(78));
+        a.image("image_sample_lz", 4, 0, 8, 88, 0xF, 1);
+        a.sop1("s_mov_b64", Operand::Sgpr(76), Operand::Sgpr(88));
+        a.sop1("s_mov_b64", Operand::Sgpr(78), Operand::Sgpr(90));
+        a.branch("s_cbranch_scc0", top);
+        a.image("image_sample_lz", 8, 0, 8, 104, 0xF, 1);
+        let mut p = cs(a.finish(), 8);
+        p.wave = wave;
+        p.layout = vec![param(RootType::Table, 4, 1), param(RootType::ResourceHeap, 6, 2)];
+        let t = translate(&p).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(t.samplers, [[0x92, 0xF0, 0, 0], [0x92, 0xF0, 0x9_0000, 0]], "{wave:?}");
+        check(&format!("samplers-vcc-loop-{wave:?}"), &t);
+    }
+}
+
 /// Static S#s the code builds with 64-bit scalar operations, as a compiler may: `s_bfm_b64`, the 64-bit shifts and
 /// bitwise operations and `s_not_b64`, each register one half of a 64-bit result. Each folds to its words, a definition
 /// several operands reach once (sixteen `s_or_b64`s of a pair with itself), but a value made through more definitions
@@ -1479,23 +1511,37 @@ fn images_that_arent_heap_indexed_or_taken_are_refused_by_name() {
             "{zero:?}"
         );
     }
-    let deeper = "image_gather4_l with a gather at a level other than 0";
-    assert_eq!(refusal(&|a| gather(a, "image_gather4_l", 8, 0x1, 1)), deeper);
-    assert_eq!(
-        refusal(&|a| {
-            at_level(a, Operand::Float(crate::isa::InlineFloat::One));
-            gather(a, "image_gather4_l", 8, 0x1, 1);
-        }),
-        deeper
-    );
+    assert_eq!(refusal(&|a| gather(a, "image_gather4_l", 8, 0x1, 1)), "translated", "a level the program reads");
+    for name in ["image_gather4_l", "image_gather4_c_l"] {
+        assert_eq!(
+            refusal(&|a| {
+                at_level(a, Operand::Float(crate::isa::InlineFloat::One));
+                gather(a, name, 8, 0x1, 1);
+            }),
+            "translated",
+            "{name} at level 1"
+        );
+    }
     assert_eq!(
         refusal(&|a| {
             at_level(a, Operand::Int(0));
             a.sop1("s_mov_b32", Operand::ExecLo, Operand::Int(1));
             gather(a, "image_gather4_l", 8, 0x1, 1);
         }),
-        deeper,
+        "translated",
         "a level written under another EXEC"
+    );
+    let deeper = |name: &str| {
+        format!("{name} with a gather at a level other than 0 of a cube, with texel offsets or from an image a store may reach")
+    };
+    assert_eq!(refusal(&|a| gather(a, "image_gather4_l_o", 8, 0x1, 1)), deeper("image_gather4_l_o"));
+    assert_eq!(
+        refusal(&|a| {
+            a.image("image_store", 4, 0, 8, 0, 0x1, 1);
+            gather(a, "image_gather4_l", 16, 0x1, 1);
+        }),
+        deeper("image_gather4_l"),
+        "beside a store"
     );
     assert_eq!(refusal(&|a| gather(a, "image_gather4", 8, 0x1, 1)), "image_gather4 with a gather at a level from derivatives or a bias");
     assert_eq!(refusal(&|a| gather(a, "image_gather4_c_lz_o", 8, 0x1, 3)), "image_gather4_c_lz_o with a cube or multisampled image");
@@ -2131,4 +2177,33 @@ fn mesh_programs_translate_to_valid_dxil() {
         let t = translate_dumping_in_pairs(&p, &[]).unwrap_or_else(|e| panic!("{name} in pairs: {e}"));
         check(&format!("{name}-pairs"), &t);
     }
+}
+
+#[test]
+fn programs_that_trace_rays_are_told_apart() {
+    let mut plain = crate::testing::Asm::new();
+    plain.sop1("s_mov_b32", Operand::Sgpr(3), Operand::Int(0));
+    let mut rays = plain.clone();
+    let m = crate::isa::Mimg {
+        dmask: 0xf,
+        dim: 0,
+        unorm: false,
+        glc: false,
+        dlc: false,
+        slc: false,
+        r128: true,
+        tfe: false,
+        lwe: false,
+        a16: false,
+        d16: false,
+        vaddr: vec![0],
+        nsa: false,
+        vdata: 20,
+        srsrc: 8,
+        ssamp: 0,
+    };
+    rays.inst(crate::isa::Op::ImageBvhIntersectRay, crate::isa::Fields::Mimg(m));
+    assert!(!traces_rays(&cs(plain.finish(), 8)));
+    assert!(traces_rays(&cs(rays.finish(), 8)));
+    assert!(!traces_rays(&cs(vec![0xffff_ffff; 3], 8)), "code that doesn't decode traces nothing");
 }
