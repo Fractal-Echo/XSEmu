@@ -71,9 +71,11 @@ fn dxgi(gfx10: u32) -> u32 {
         22 => 41,
         56 => 28,
         60 => 30,
+        61 => 32,
         64 => 16,
         71 => 10,
         75 => 3,
+        77 => 2,
         _ => panic!("no DXGI format for the image cases' format {gfx10}"),
     }
 }
