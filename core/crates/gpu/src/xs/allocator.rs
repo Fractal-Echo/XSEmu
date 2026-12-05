@@ -409,8 +409,12 @@ pub struct Allocator {
     clears: Mutex<Vec<(u32, ID3D12Resource)>>,
 }
 
+/// Diagnostics only: live allocators, resets, timestamp heaps made, gather buffers made.
+pub static DIAG_ALLOC: [std::sync::atomic::AtomicI64; 4] = [const { std::sync::atomic::AtomicI64::new(0) }; 4];
+
 impl Drop for Allocator {
     fn drop(&mut self) {
+        DIAG_ALLOC[0].fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
         self.free_loose();
         self.free_clears();
     }
@@ -487,6 +491,7 @@ impl Allocator {
     pub fn new(device: ComPtr<Device>, kind: Kind) -> windows::core::Result<Allocator> {
         // SAFETY: a valid device and type.
         let host = unsafe { device.inner.gpu.device.CreateCommandAllocator(kind.host())? };
+        DIAG_ALLOC[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(Allocator {
             host,
             kind,
@@ -600,6 +605,7 @@ impl Allocator {
             let mut h: Option<ID3D12QueryHeap> = None;
             // SAFETY: a valid device and description.
             unsafe { gpu.CreateQueryHeap(&D3D12_QUERY_HEAP_DESC { Type: kind, Count: STAMPS, NodeMask: 0 }, &mut h)? };
+            DIAG_ALLOC[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             s.heaps.push(h.ok_or_else(|| windows::core::Error::from(windows::core::HRESULT(super::com::E_FAIL)))?);
         }
         s.used += 1;
@@ -635,6 +641,7 @@ unsafe extern "system" fn reset(p: This) -> Hresult {
     #[allow(clippy::redundant_closure_call)]
     let hr: Hresult = (move || -> Hresult {
         // SAFETY: the table only reaches this through our allocators.
+        DIAG_ALLOC[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         match unsafe { (*p).inner.host.Reset() } {
             Ok(()) => {
                 // SAFETY: as above.

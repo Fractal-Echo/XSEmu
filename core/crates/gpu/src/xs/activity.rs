@@ -244,7 +244,8 @@ pub fn start() {
                 .join(", ");
             let refs = super::resource::diag_refs();
             eprintln!(
-                "xsemu-core: gpu activity: live resources: {live}; lazy {} (own made {}); made {}, releases {} ({} by the Core's own references), refs 0/1/2/3/4+ {refs:?}",
+                "xsemu-core: gpu activity: live resources: {live}; allocators/resets/stamp heaps {:?}; lazy {} (own made {}); made {}, releases {} ({} by the Core's own references), refs 0/1/2/3/4+ {refs:?}",
+                super::allocator::DIAG_ALLOC.iter().map(|a| a.load(Ordering::Relaxed)).collect::<Vec<_>>(),
                 super::resource::DIAG_LAZY.load(Ordering::Relaxed),
                 super::resource::DIAG_OWN.load(Ordering::Relaxed),
                 super::resource::DIAG_MADE.load(Ordering::Relaxed),
