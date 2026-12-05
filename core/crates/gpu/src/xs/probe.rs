@@ -4,8 +4,9 @@
 //! the title resets the allocator (when its fence says the GPU is done). `gpu.activity`'s thread logs every 10 seconds
 //! how many calls were watched, how often the dword went up and down, and the first changes with the call after which
 //! each was seen. The setting is the dword's title GPU address, or 1 to follow the arguments of the indirect dispatch
-//! that took the most GPU time under `gpu.time_calls`. A change seen before a list's first call came from outside the
-//! list: the CPU, or another queue. Plain Rust but for the host's copies.
+//! that took the most GPU time under `gpu.time_calls`. Each list also reads it as it opens, so a change seen there came
+//! from outside the list: the CPU, or another queue. Reads of lists that never ran are left out. It needs enhanced
+//! barriers. Plain Rust but for the host's copies.
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -119,20 +120,18 @@ pub use host::Probes;
 
 #[cfg(windows)]
 mod host {
-    use std::mem::ManuallyDrop;
-
     use windows::Win32::Graphics::Direct3D12::*;
     use xsemu_telemetry::{Charge, Domain, Owner, charge};
 
     use super::What;
     use crate::d3d;
 
-    /// Reads a ring buffer holds.
+    /// Reads a ring buffer holds: two dwords each, the value and a mark the GPU writes after it.
     const PER_RING: u32 = 4096;
 
     struct Ring {
         buffer: ID3D12Resource,
-        mapped: *const u32,
+        mapped: *mut u32,
         _charge: Charge,
     }
 
@@ -140,82 +139,50 @@ mod host {
     #[derive(Default)]
     pub struct Probes {
         rings: Vec<Ring>,
-        reads: Vec<What>,
-        address: u64,
+        /// Each read's address and what it follows, by slot.
+        reads: Vec<(u64, What)>,
+        /// The host buffers read, kept until the allocator's reset, when the GPU is done with them.
+        held: Vec<ID3D12Resource>,
+        /// An upload buffer holding 1, copied as each read's mark.
+        mark: Option<ID3D12Resource>,
         refused: bool,
     }
 
-    // SAFETY: the mapped pointers are only read under the allocator's lock, after the GPU is done.
+    // SAFETY: the mapped pointers are only used under the allocator's lock: written before a read is recorded, read
+    // after the GPU is done.
     unsafe impl Send for Probes {}
 
     impl Probes {
-        /// Records a read of the watched dword after `what` on `list`, one before the list's first call too; `copy`
-        /// for a copy queue's list, which takes no UAV barrier.
-        pub fn after(&mut self, device: &ID3D12Device, list: &ID3D12GraphicsCommandList, copy: bool, what: What) {
+        /// Records a read of the watched dword on `list` after `what`, or with [`What::Start`] as a list opens.
+        pub fn read(&mut self, device: &ID3D12Device, list: &ID3D12GraphicsCommandList, what: What) {
             let Some(address) = super::target() else { return };
             if self.refused {
                 return;
             }
-            if address != self.address {
-                self.reads.clear();
-                self.address = address;
-            }
-            if self.reads.is_empty() {
-                self.read(device, list, copy, What::Start);
-            }
-            self.read(device, list, copy, what);
-        }
-
-        fn read(&mut self, device: &ID3D12Device, list: &ID3D12GraphicsCommandList, copy: bool, what: What) {
-            let Some((target, host, _)) = crate::xs::resource::target_at(self.address, true) else { return };
+            let Some(l7) = crate::xs::commands::enhanced(list) else {
+                eprintln!("xsemu-core: gpu.probe: the host has no enhanced barriers, which its reads need; off");
+                self.refused = true;
+                return;
+            };
+            let Some((target, host, _)) = crate::xs::resource::target_at(address, true) else { return };
             let n = self.reads.len() as u32;
             let (ring, k) = ((n / PER_RING) as usize, n % PER_RING);
             if ring == self.rings.len() {
                 match Self::ring(device) {
                     Ok(r) => self.rings.push(r),
-                    Err(e) => {
-                        eprintln!("xsemu-core: gpu.probe: no readback ring for an allocator: {e}");
-                        self.refused = true;
-                        return;
-                    }
+                    Err(e) => return self.refuse(&e),
                 }
             }
-            let at = target.offset + (self.address - target.viewed.address);
-            barrier(list, copy);
-            // SAFETY: a recording host list; the ring lives until the allocator's reset, the title's buffer until the GPU is done.
-            unsafe { list.CopyBufferRegion(&self.rings[ring].buffer, u64::from(k) * 4, &host, at, 4) };
-            self.reads.push(what);
-        }
-
-        fn ring(device: &ID3D12Device) -> windows::core::Result<Ring> {
-            let bytes = u64::from(PER_RING) * 4;
-            let buffer = d3d::buffer(device, D3D12_HEAP_TYPE_READBACK, bytes, D3D12_RESOURCE_STATE_COPY_DEST)?;
-            let mut mapped = std::ptr::null_mut();
-            // SAFETY: a readback buffer, mapped for its life.
-            unsafe { buffer.Map(0, None, Some(&mut mapped))? };
-            Ok(Ring { buffer, mapped: mapped.cast(), _charge: charge(Owner::GpuObjects, Domain::Ram, bytes) })
-        }
-
-        /// Gives what the reads since the last reset saw to the log, on queue `queue`.
-        pub fn harvest(&mut self, queue: &str) {
-            let reads = std::mem::take(&mut self.reads);
-            if reads.is_empty() {
-                return;
+            if self.mark.is_none() {
+                match Self::mark(device) {
+                    Ok(m) => self.mark = Some(m),
+                    Err(e) => return self.refuse(&e),
+                }
             }
-            let rings = &self.rings;
-            let values = reads.into_iter().enumerate().map(|(n, what)| {
-                let (ring, k) = (n / PER_RING as usize, n % PER_RING as usize);
-                // SAFETY: the ring's mapped readback memory, which the GPU is done writing.
-                (what, unsafe { rings[ring].mapped.add(k).read_volatile() })
-            });
-            super::seen(self.address, queue, values);
-        }
-    }
-
-    /// Every write before it made visible to the copy after it: a global barrier with enhanced barriers, else a UAV
-    /// barrier on every resource (none on a copy queue's list).
-    fn barrier(list: &ID3D12GraphicsCommandList, copy: bool) {
-        if let Some(l7) = crate::xs::commands::enhanced(list) {
+            let (Some(mark), r) = (&self.mark, &self.rings[ring]) else { return };
+            // SAFETY: the read's mark in the ring's mapped memory, which no recorded command writes before this read's.
+            unsafe { r.mapped.add(2 * k as usize + 1).write_volatile(0) };
+            let at = target.offset + (address - target.viewed.address);
             let global = D3D12_GLOBAL_BARRIER {
                 SyncBefore: D3D12_BARRIER_SYNC_ALL,
                 SyncAfter: D3D12_BARRIER_SYNC_ALL,
@@ -227,22 +194,66 @@ mod host {
                 NumBarriers: 1,
                 Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &global },
             };
-            // SAFETY: one global barrier, alive for the call.
-            unsafe { l7.Barrier(&[group]) };
-            return;
+            let slot = u64::from(k) * 8;
+            // SAFETY: a recording host list; the ring, the mark and the buffer read are held until the allocator's reset.
+            unsafe {
+                l7.Barrier(&[group]);
+                list.CopyBufferRegion(&r.buffer, slot, &host, at, 4);
+                list.CopyBufferRegion(&r.buffer, slot + 4, mark, 0, 4);
+            }
+            if self.held.last() != Some(&host) {
+                self.held.push(host);
+            }
+            self.reads.push((address, what));
         }
-        if copy {
-            return;
+
+        fn refuse(&mut self, e: &windows::core::Error) {
+            eprintln!("xsemu-core: gpu.probe: no readback memory for an allocator: {e}");
+            self.refused = true;
         }
-        let uav = D3D12_RESOURCE_BARRIER {
-            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-            Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                UAV: ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: ManuallyDrop::new(None) }),
-            },
-        };
-        // SAFETY: a barrier naming no resource.
-        unsafe { list.ResourceBarrier(&[uav]) };
+
+        fn ring(device: &ID3D12Device) -> windows::core::Result<Ring> {
+            let bytes = u64::from(PER_RING) * 8;
+            let buffer = d3d::buffer(device, D3D12_HEAP_TYPE_READBACK, bytes, D3D12_RESOURCE_STATE_COPY_DEST)?;
+            let mut mapped = std::ptr::null_mut();
+            // SAFETY: a readback buffer, mapped for its life.
+            unsafe { buffer.Map(0, None, Some(&mut mapped))? };
+            Ok(Ring { buffer, mapped: mapped.cast(), _charge: charge(Owner::GpuObjects, Domain::Ram, bytes) })
+        }
+
+        fn mark(device: &ID3D12Device) -> windows::core::Result<ID3D12Resource> {
+            let buffer = d3d::buffer(device, D3D12_HEAP_TYPE_UPLOAD, 256, D3D12_RESOURCE_STATE_GENERIC_READ)?;
+            let mut mapped = std::ptr::null_mut();
+            // SAFETY: an upload buffer of 256 bytes, written once and unmapped.
+            unsafe {
+                buffer.Map(0, None, Some(&mut mapped))?;
+                mapped.cast::<u32>().write(1);
+                buffer.Unmap(0, None);
+            }
+            Ok(buffer)
+        }
+
+        /// Gives what the reads since the last reset saw to the log, on queue `queue`: the reads the GPU ran (a list
+        /// dropped before it was submitted leaves its marks 0), in runs of one address.
+        pub fn harvest(&mut self, queue: &str) {
+            let reads = std::mem::take(&mut self.reads);
+            self.held.clear();
+            let rings = &self.rings;
+            let ran: Vec<(u64, What, u32)> = reads
+                .into_iter()
+                .enumerate()
+                .filter_map(|(n, (address, what))| {
+                    let (ring, k) = (n / PER_RING as usize, n % PER_RING as usize);
+                    // SAFETY: the ring's mapped readback memory, which the GPU is done writing.
+                    let (value, mark) =
+                        unsafe { (rings[ring].mapped.add(2 * k).read_volatile(), rings[ring].mapped.add(2 * k + 1).read_volatile()) };
+                    (mark != 0).then_some((address, what, value))
+                })
+                .collect();
+            for run in ran.chunk_by(|a, b| a.0 == b.0) {
+                super::seen(run[0].0, queue, run.iter().map(|&(_, what, v)| (what, v)));
+            }
+        }
     }
 }
 
