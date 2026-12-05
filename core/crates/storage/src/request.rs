@@ -50,6 +50,36 @@ pub struct Plan {
     pub destination_page_offset: Option<u32>,
 }
 
+/// The file read a request makes: `len` bytes from `start`, its own bytes `head` bytes in. With
+/// `unit` > 1 (an unbuffered file, its sector size) the read starts and ends on whole units, so it
+/// lands in a staging buffer unless it can go `direct`ly into the destination.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileRead {
+    pub start: u64,
+    pub len: u32,
+    pub head: u32,
+    /// Into the destination, with no staging buffer: a plain copy whose offset, size and
+    /// destination all sit on whole units.
+    pub direct: bool,
+}
+
+impl Plan {
+    /// The read of `size` bytes at `offset` for this plan through a file read in whole `unit`s (a
+    /// power of two); `None` when the units take it past 4 GiB.
+    pub fn file_read(&self, offset: u64, unit: u64) -> Option<FileRead> {
+        let start = offset & !(unit - 1);
+        let head = offset - start;
+        let len = (head + u64::from(self.source_size)).next_multiple_of(unit);
+        let on_units = |v: u64| v.is_multiple_of(unit);
+        let direct = self.transform == Transform::Copy
+            && head == 0
+            && on_units(len)
+            && len == u64::from(self.source_size)
+            && on_units(self.destination);
+        Some(FileRead { start, len: u32::try_from(len).ok()?, head: head as u32, direct })
+    }
+}
+
 /// Why a request doesn't run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fails {
@@ -181,6 +211,49 @@ impl Refusals {
 impl Default for Refusals {
     fn default() -> Refusals {
         Refusals::new()
+    }
+}
+
+#[cfg(test)]
+mod read_tests {
+    use super::*;
+
+    fn copy(destination: u64, source_size: u32, transform: Transform) -> Plan {
+        Plan {
+            source: Source::File { offset: 0 },
+            source_size,
+            transform,
+            destination,
+            destination_size: source_size,
+            destination_page_offset: None,
+        }
+    }
+
+    #[test]
+    fn a_buffered_read_is_the_request_itself_and_a_copy_goes_straight_in() {
+        let r = copy(0x1003, 77, Transform::Copy).file_read(0x5005, 1).unwrap();
+        assert_eq!(r, FileRead { start: 0x5005, len: 77, head: 0, direct: true });
+        let r = copy(0x1003, 77, Transform::Zlib).file_read(0x5005, 1).unwrap();
+        assert!(!r.direct, "zlib lands in staging to be inflated");
+    }
+
+    #[test]
+    fn an_unbuffered_read_covers_whole_sectors_and_goes_direct_only_when_all_three_are_aligned() {
+        let unit = 4096;
+        let r = copy(0x10_0000, 100, Transform::Copy).file_read(0x2010, unit).unwrap();
+        assert_eq!(r, FileRead { start: 0x2000, len: 4096, head: 0x10, direct: false });
+        let r = copy(0x10_0000, 4090, Transform::Copy).file_read(0x2010, unit).unwrap();
+        assert_eq!((r.start, r.len, r.head), (0x2000, 8192, 0x10), "crossing a sector boundary takes both sectors");
+        assert!(copy(0x10_0000, 8192, Transform::Copy).file_read(0x4000, unit).unwrap().direct);
+        assert!(!copy(0x10_0010, 8192, Transform::Copy).file_read(0x4000, unit).unwrap().direct, "destination off a sector");
+        assert!(!copy(0x10_0000, 8000, Transform::Copy).file_read(0x4000, unit).unwrap().direct, "size off a sector");
+        assert!(!copy(0x10_0000, 8192, Transform::Zlib).file_read(0x4000, unit).unwrap().direct);
+    }
+
+    #[test]
+    fn a_read_the_units_take_past_4_gib_is_refused() {
+        assert_eq!(copy(0, u32::MAX, Transform::Copy).file_read(0x10, 4096), None);
+        assert!(copy(0, u32::MAX, Transform::Copy).file_read(0x10, 1).is_some());
     }
 }
 

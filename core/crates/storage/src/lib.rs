@@ -30,7 +30,7 @@ pub mod tables_file;
 mod tests;
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use xsemu_settings::{Apply, Def, Kind};
 
@@ -59,7 +59,27 @@ pub const SETTINGS: &[Def] = &[
         kind: Kind::Bool { default: false },
         apply: Apply::Restart,
     },
+    Def {
+        id: "storage.unbuffered",
+        group: "Storage",
+        label: "Unbuffered reads",
+        help: "On: title files are read past the PC's file cache, straight from the drive in whole sectors, as the PC's DirectStorage reads. Off: through the file cache.",
+        kind: Kind::Bool { default: false },
+        apply: Apply::Restart,
+    },
 ];
+
+static UNBUFFERED: AtomicBool = AtomicBool::new(false);
+
+/// Whether files opened from now on are read past the PC's file cache (setting `storage.unbuffered`).
+pub fn set_unbuffered(on: bool) {
+    UNBUFFERED.store(on, Ordering::Relaxed);
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn unbuffered() -> bool {
+    UNBUFFERED.load(Ordering::Relaxed)
+}
 
 /// The choices of `storage.bcpack_tables`.
 pub const BCPACK_TABLES: &[&str] = &["fetch", "off"];

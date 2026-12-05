@@ -1,14 +1,17 @@
 //! The Core's own reads: a few issuing threads and a pool of completion threads around one I/O
 //! completion port. The issuing threads take requests by queue priority (realtime first) and
 //! start each file read as an overlapped `ReadFile`, up to `MAX_IN_FLIGHT` at once; a plain read
-//! goes straight into the destination, a zlib one into a staging buffer charged to storage. The
-//! completion threads finish each read (inflating on the CPU where asked) and report it to its
-//! queue. Memory sources skip the read and go to the completion threads as posted packets. A
+//! goes straight into the destination, a zlib one into a staging buffer charged to storage (and,
+//! for a file read past the file cache, a plain read that doesn't sit on whole sectors). A read
+//! leaves the flight once a completion thread takes it, so the next reads start while it is
+//! inflated, unpacked or copied, and report it to its queue. Memory sources skip the read and go to the completion threads as posted packets. A
 //! destination the CPU can't write (not committed, read-only, a GPU-only resource's range) fails
 //! the request with `E_DSTORAGE_ACCESS_VIOLATION` and is counted, never touched.
 
+use std::alloc::Layout;
 use std::collections::VecDeque;
 use std::ffi::c_void;
+use std::ptr::NonNull;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Instant;
@@ -103,7 +106,59 @@ unsafe impl Send for Job {}
 struct Started {
     ov: OVERLAPPED,
     job: Job,
-    staging: Vec<u8>,
+    staging: Staging,
+    /// Where the request's bytes start in `staging`.
+    head: usize,
+}
+
+/// Where a read lands before it is inflated, unpacked or copied: aligned for a read past the file
+/// cache, and unwritten until the read writes it.
+struct Staging {
+    ptr: NonNull<u8>,
+    layout: Layout,
+}
+
+// SAFETY: the buffer is owned by one job at a time.
+unsafe impl Send for Staging {}
+
+impl Staging {
+    fn none() -> Staging {
+        Staging { ptr: NonNull::dangling(), layout: Layout::new::<()>() }
+    }
+
+    fn new(len: usize, align: usize) -> Option<Staging> {
+        if len == 0 {
+            return Some(Staging::none());
+        }
+        let layout = Layout::from_size_align(len, align).ok()?;
+        let _scope = owner_scope(Owner::Storage);
+        // SAFETY: a layout of non-zero size.
+        let ptr = NonNull::new(unsafe { std::alloc::alloc(layout) })?;
+        Some(Staging { ptr, layout })
+    }
+
+    fn as_mut_ptr(&mut self) -> *mut u8 {
+        self.ptr.as_ptr()
+    }
+
+    /// `len` bytes from `from`.
+    ///
+    /// # Safety
+    /// A read wrote them.
+    unsafe fn bytes(&self, from: usize, len: usize) -> &[u8] {
+        assert!(from + len <= self.layout.size());
+        // SAFETY: inside the buffer (checked) and written, as the caller says.
+        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr().add(from), len) }
+    }
+}
+
+impl Drop for Staging {
+    fn drop(&mut self) {
+        if self.layout.size() > 0 {
+            // SAFETY: allocated by `new` with this layout.
+            unsafe { std::alloc::dealloc(self.ptr.as_ptr(), self.layout) };
+        }
+    }
 }
 
 struct Engine {
@@ -286,7 +341,7 @@ fn begin(engine: &Engine, mut job: Job) -> Result<(), i32> {
     let port = HANDLE(engine.port as *mut c_void);
     let Source::File { offset } = plan.source else {
         job.times.started = stats::stamp();
-        let started = Box::new(Started { ov: OVERLAPPED::default(), job, staging: Vec::new() });
+        let started = Box::new(Started { ov: OVERLAPPED::default(), job, staging: Staging::none(), head: 0 });
         let ov = Box::into_raw(started) as *const OVERLAPPED;
         // SAFETY: the engine's port; the packet carries the job back to a completion thread.
         return match unsafe { PostQueuedCompletionStatus(port, 0, MEMORY, Some(ov)) } {
@@ -299,22 +354,19 @@ fn begin(engine: &Engine, mut job: Job) -> Result<(), i32> {
     if offset.checked_add(u64::from(plan.source_size)).is_none_or(|end| end > file.size) {
         return fail(job, error::END_OF_FILE);
     }
+    let Some(read) = plan.file_read(offset, file.unit) else { return fail(job, E_OUTOFMEMORY) };
+    let staging = if read.direct { Some(Staging::none()) } else { Staging::new(read.len as usize, file.unit.max(16) as usize) };
+    let Some(staging) = staging else { return fail(job, E_OUTOFMEMORY) };
     let Some(handle) = file.start_read() else { return fail(job, error::FILE_NOT_OPEN) };
-    let staging = match plan.transform {
-        Transform::Copy => Vec::new(),
-        _ => vec![0u8; plan.source_size as usize],
-    };
-    let mut started = Box::new(Started { ov: OVERLAPPED::default(), job, staging });
-    started.ov.Anonymous.Anonymous.Offset = offset as u32;
-    started.ov.Anonymous.Anonymous.OffsetHigh = (offset >> 32) as u32;
-    let into = match plan.transform {
-        Transform::Copy => plan.destination as *mut u8,
-        _ => started.staging.as_mut_ptr(),
-    };
+    let mut started = Box::new(Started { ov: OVERLAPPED::default(), job, staging, head: read.head as usize });
+    started.ov.Anonymous.Anonymous.Offset = read.start as u32;
+    started.ov.Anonymous.Anonymous.OffsetHigh = (read.start >> 32) as u32;
+    let into = if read.direct { plan.destination as *mut u8 } else { started.staging.as_mut_ptr() };
     let raw = Box::into_raw(started);
-    // SAFETY: `into` holds `source_size` writable bytes (checked above, or the staging buffer),
-    // kept alive by the job until the completion arrives; `raw`'s OVERLAPPED stays put until then.
-    let buffer = unsafe { std::slice::from_raw_parts_mut(into, plan.source_size as usize) };
+    // SAFETY: `into` holds `read.len` writable bytes (the destination, checked above, when the read
+    // is its own bytes, or the staging buffer), kept alive by the job until the completion arrives;
+    // `raw`'s OVERLAPPED stays put until then.
+    let buffer = unsafe { std::slice::from_raw_parts_mut(into, read.len as usize) };
     // SAFETY: the job is ours until the read starts.
     unsafe { (*raw).job.times.started = stats::stamp() };
     let call = stats::stamp();
@@ -352,30 +404,38 @@ fn complete(engine: &'static Engine) {
             Err(_) => Some(unsafe { GetLastError() }),
         };
         let file = if key == FILE { started.job.file.clone() } else { None };
-        let Started { mut job, staging, .. } = *started;
+        let Started { mut job, staging, head, .. } = *started;
         job.times.arrived = stats::stamp();
-        if unpacks(&job.plan) {
-            if let Some(f) = file {
-                f.read_done();
-            }
-            settle(engine);
-            bcpack::when_ready(Box::new(move || {
-                done(job, staging, key, bytes, failed);
-                unpacked(engine);
-            }));
-            continue;
-        }
-        done(job, staging, key, bytes, failed);
         if let Some(f) = file {
             f.read_done();
         }
         settle(engine);
+        let landed = Landed { staging, head, key, bytes, failed };
+        if unpacks(&job.plan) {
+            bcpack::when_ready(Box::new(move || {
+                done(job, landed);
+                unpacked(engine);
+            }));
+            continue;
+        }
+        done(job, landed);
     }
+}
+
+/// What came back for a job: its staging buffer and where its bytes start there, its completion
+/// key, the bytes read and the read's error.
+struct Landed {
+    staging: Staging,
+    head: usize,
+    key: usize,
+    bytes: u32,
+    failed: Option<windows::Win32::Foundation::WIN32_ERROR>,
 }
 
 /// Finishes a read that came back (or a memory source's packet). BCPack's run once the Core has
 /// the tables or won't ([`bcpack::when_ready`]), counted as unpacking until then.
-fn done(mut job: Job, staging: Vec<u8>, key: usize, bytes: u32, failed: Option<windows::Win32::Foundation::WIN32_ERROR>) {
+fn done(mut job: Job, landed: Landed) {
+    let Landed { staging, head, key, bytes, failed } = landed;
     let plan = job.plan;
     if job.queue.is_closed() {
         return finish(job, S_OK, true, 0, 0);
@@ -385,7 +445,9 @@ fn done(mut job: Job, staging: Vec<u8>, key: usize, bytes: u32, failed: Option<w
         return finish(job, hr, true, u64::from(bytes), 0);
     }
     let read = u64::from(plan.source_size);
-    if key == FILE && bytes != plan.source_size {
+    let staged = key == FILE && staging.layout.size() > 0;
+    let needed = if staged { head as u64 + read } else { read };
+    if key == FILE && u64::from(bytes) < needed {
         return finish(job, error::END_OF_FILE, true, u64::from(bytes), 0);
     }
     let source: &[u8] = match (key, plan.source) {
@@ -397,7 +459,9 @@ fn done(mut job: Job, staging: Vec<u8>, key: usize, bytes: u32, failed: Option<w
             // SAFETY: committed, readable title memory (checked just now) the request names.
             unsafe { std::slice::from_raw_parts(address as *const u8, plan.source_size as usize) }
         }
-        _ => &staging,
+        // SAFETY: the read wrote at least `head + source_size` bytes (checked above).
+        _ if staged => unsafe { staging.bytes(head, plan.source_size as usize) },
+        _ => &[],
     };
     job.times.decoding = stats::stamp();
     // SAFETY: the destination's pages are committed and writable (checked before the read).
@@ -427,7 +491,7 @@ fn done(mut job: Job, staging: Vec<u8>, key: usize, bytes: u32, failed: Option<w
                 }
             }
         }
-        Transform::Copy if key == MEMORY => {
+        Transform::Copy if key == MEMORY || staged => {
             dst.copy_from_slice(source);
             Ok(dst.len())
         }

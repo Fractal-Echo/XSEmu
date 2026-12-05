@@ -9,7 +9,8 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 
 use windows::Win32::Foundation::{CloseHandle, GENERIC_READ, HANDLE, INVALID_HANDLE_VALUE};
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_FLAG_OVERLAPPED, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_READ, GetFileSizeEx, OPEN_EXISTING, ReOpenFile,
+    CreateFileW, FILE_FLAG_NO_BUFFERING, FILE_FLAG_OVERLAPPED, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_READ, FILE_STORAGE_INFO,
+    FileStorageInfo, GetFileInformationByHandleEx, GetFileSizeEx, OPEN_EXISTING, ReOpenFile,
 };
 use windows::core::PCWSTR;
 use xsemu_telemetry::Owner;
@@ -149,6 +150,9 @@ pub struct FileState {
     idle: Condvar,
     pub size: u64,
     pub path: Vec<u16>,
+    /// What its reads start and end on: 1 through the file cache, the drive's sector size (at
+    /// least 4 KiB) for a file read past it.
+    pub unit: u64,
 }
 
 struct FileIo {
@@ -249,12 +253,17 @@ unsafe extern "system" fn open_file(_this: *const FactoryObject, path: *const u1
         Ok(h) => h,
         Err(code) => return from_win32(code),
     };
-    // SAFETY: a NUL-terminated path the sandbox mapped for reading.
-    let handle = match unsafe {
-        CreateFileW(PCWSTR(host.as_ptr()), GENERIC_READ.0, FILE_SHARE_READ, None, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, None)
-    } {
-        Ok(h) => h,
-        Err(e) => return e.code().0,
+    let open = |flags| {
+        // SAFETY: a NUL-terminated path the sandbox mapped for reading.
+        unsafe { CreateFileW(PCWSTR(host.as_ptr()), GENERIC_READ.0, FILE_SHARE_READ, None, OPEN_EXISTING, flags, None) }
+    };
+    let unbuffered = crate::unbuffered().then(|| open(FILE_FLAG_OVERLAPPED | FILE_FLAG_NO_BUFFERING).ok()).flatten();
+    let (handle, unit) = match unbuffered {
+        Some(h) => (h, sector_unit(h)),
+        None => match open(FILE_FLAG_OVERLAPPED) {
+            Ok(h) => (h, 1),
+            Err(e) => return e.code().0,
+        },
     };
     let mut size = 0i64;
     // SAFETY: an open file.
@@ -271,9 +280,20 @@ unsafe extern "system" fn open_file(_this: *const FactoryObject, path: *const u1
         idle: Condvar::new(),
         size: size as u64,
         path: title_path,
+        unit,
     };
     // SAFETY: a new file object and the caller's arguments.
     unsafe { FileObject::hand_out(Object::make(&FILE_TABLE, &FILE, Arc::new(state)), iid, out) }
+}
+
+/// What an unbuffered read of `file` starts and ends on: its drive's sector size, at least 4 KiB.
+fn sector_unit(file: HANDLE) -> u64 {
+    let mut info = FILE_STORAGE_INFO::default();
+    // SAFETY: an open file and a buffer of the class's size.
+    let asked =
+        unsafe { GetFileInformationByHandleEx(file, FileStorageInfo, (&raw mut info).cast(), size_of::<FILE_STORAGE_INFO>() as u32) };
+    let sector = if asked.is_ok() { u64::from(info.LogicalBytesPerSector.max(info.PhysicalBytesPerSectorForPerformance)) } else { 0 };
+    sector.max(4096).next_power_of_two()
 }
 
 unsafe extern "system" fn file_close(this: *const FileObject) {
