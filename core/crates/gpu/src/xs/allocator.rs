@@ -395,6 +395,8 @@ pub struct Allocator {
     /// GPU buffers its lists copy indirect arguments into ([`Allocator::gather_chunk`]).
     gather: Mutex<Gather>,
     stamps: Mutex<Stamps>,
+    /// Its lists' draws and dispatches timed under `gpu.time_calls`, read at each reset.
+    pub calls: Mutex<super::call_times::Timed>,
     /// What its lists' `AllocateFromCommandAllocatorX` hands out.
     blocks: Mutex<Blocks>,
     /// Descriptor tables outside the shader-visible heaps its lists bound: the newest by address and kind, and the
@@ -491,6 +493,7 @@ impl Allocator {
             held: Mutex::default(),
             gather: Mutex::default(),
             stamps: Mutex::default(),
+            calls: Mutex::default(),
             blocks: Mutex::default(),
             loose: Mutex::default(),
             clears: Mutex::default(),
@@ -643,6 +646,8 @@ unsafe extern "system" fn reset(p: This) -> Hresult {
                 unsafe { (*p).inner.free_clears() };
                 // SAFETY: as above.
                 unsafe { (*p).inner.stamps.lock().unwrap_or_else(|e| e.into_inner()).used = 0 };
+                // SAFETY: as above.
+                unsafe { (*p).inner.calls.lock().unwrap_or_else(|e| e.into_inner()).harvest() };
                 // SAFETY: as above.
                 unsafe { (*p).inner.blocks.lock().unwrap_or_else(|e| e.into_inner()).rewind() };
                 S_OK

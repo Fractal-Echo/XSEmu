@@ -5,9 +5,9 @@
 //! (or in the sampler remap). Plain Rust: the lists record into [`Roots`], and the gpu crate's
 //! Windows side uploads what [`user_data`] and [`bindings`] give.
 
-use xsemu_shader::binding::{Bindings, ConstantTable, KnownRun, MAX_TABLES, MAX_USER_SGPRS, TABLES, UNRESOLVED};
+use xsemu_shader::binding::{Bindings, ConstantTable, KnownRun, MAX_TABLES, MAX_USER_SGPRS, RESOURCE_STRIDE, TABLES, UNRESOLVED};
 use xsemu_shader::container::native::{HwStage, RootParam, RootType};
-use xsemu_shader::translate::{BufferPlace, Known};
+use xsemu_shader::translate::{BufferPlace, ImagePair, Known};
 
 use super::rootsig::TableSpan;
 
@@ -169,6 +169,27 @@ pub fn known(
     known
 }
 
+/// Whether each of a program's image pairs (an image read and a store whose T#s are at fixed places of two root slots)
+/// is two different descriptors where the root arguments set put their tables: at least a descriptor's stride apart.
+/// A slot that holds neither a table nor the resource heap of `layout` (or holds the heap while none is set) says no.
+pub fn images_apart(layout: &[RootParam], args: &RootArgs, roots: &Roots, pairs: &[ImagePair]) -> bool {
+    let address = |(k, offset): (u32, i64)| {
+        let base = match layout.iter().find(|p| u32::from(p.slot) == k)?.root {
+            RootType::ResourceHeap => Some(roots.resource_heap).filter(|&h| h != 0)?,
+            RootType::Table => match *args.get(k as usize) {
+                Arg::Table(h) => h,
+                _ => return None,
+            },
+            _ => return None,
+        };
+        base.checked_add_signed(offset)
+    };
+    pairs.iter().all(|p| match (address(p.read), address(p.store)) {
+        (Some(read), Some(store)) => read.abs_diff(store) >= u64::from(RESOURCE_STRIDE),
+        _ => false,
+    })
+}
+
 /// `b1`: the directory's and the remaps' places and the write-view offset (`base`), with each
 /// root slot holding a table resolved: `resolve` gives a CBV/SRV/UAV table's resource remap index,
 /// and `resolve_sampler` a sampler table's sampler remap index, each [`UNRESOLVED`] for an address
@@ -316,6 +337,31 @@ mod tests {
             "the heap, an unset table, a volatile table, an unreadable word and a parameter the layout lacks are left out"
         );
         assert!(known.buffer_runs.is_empty());
+    }
+
+    #[test]
+    fn image_pairs_are_apart_where_their_descriptors_are_a_stride_apart() {
+        let mut args = RootArgs::default();
+        args.set_signature(1);
+        args.set_table(0, 0x2000_0000);
+        args.set_table(1, 0x2000_0040);
+        args.set_constants(3, 0, &[0x2000_0000]);
+        let roots = Roots { resource_heap: 0x2000_0000, ..Roots::default() };
+        let layout = [
+            param(RootType::Table, 1, 0, 0),
+            param(RootType::Table, 1, 1, 1),
+            param(RootType::ResourceHeap, 1, 2, 2),
+            param(RootType::Constants, 1, 3, 3),
+        ];
+        let pair = |read, store| ImagePair { read, store };
+        assert!(images_apart(&layout, &args, &roots, &[pair((0, 0), (1, 0)), pair((0, 0x80), (1, 0))]));
+        assert!(!images_apart(&layout, &args, &roots, &[pair((0, 0), (1, 0)), pair((0, 0x40), (1, 0))]), "one descriptor");
+        assert!(!images_apart(&layout, &args, &roots, &[pair((2, 0x40), (1, 0))]), "the heap's descriptor is the table's");
+        assert!(!images_apart(&layout, &args, &roots, &[pair((0, 0x30), (1, 0))]), "less than a stride apart");
+        assert!(!images_apart(&layout, &args, &roots, &[pair((3, 0), (1, 0))]), "a slot of constants");
+        assert!(!images_apart(&layout, &args, &roots, &[pair((5, 0), (1, 0))]), "a slot the layout lacks");
+        assert!(!images_apart(&layout, &args, &Roots::default(), &[pair((2, 0x80), (1, 0))]), "no heap set");
+        assert!(images_apart(&layout, &args, &roots, &[pair((2, 0x80), (1, 0))]));
     }
 
     #[test]

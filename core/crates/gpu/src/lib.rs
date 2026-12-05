@@ -59,6 +59,14 @@ pub const SETTINGS: &[Def] = &[
         apply: Apply::Restart,
     },
     Def {
+        id: "gpu.time_calls",
+        group: "GPU",
+        label: "Time draws and dispatches",
+        help: "Diagnostics: bracket each draw and dispatch with two GPU timestamps and, with gpu.activity on, log every 10 seconds the programs whose calls took the most GPU time. Costs two timestamps a call.",
+        kind: Kind::Bool { default: false },
+        apply: Apply::Restart,
+    },
+    Def {
         id: "gpu.capture_shaders",
         group: "GPU",
         label: "Capture shaders",

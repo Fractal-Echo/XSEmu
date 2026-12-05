@@ -30,6 +30,7 @@ pub struct Sources<'p> {
     indexed: Vec<Vec<(usize, bool, bool)>>,
     reaching: RefCell<HashMap<Reg, Vec<Option<Source>>>>,
     definitions: RefCell<HashMap<Reg, Vec<Definitions>>>,
+    parts: RefCell<HashMap<(Reg, u8), Vec<Definitions>>>,
 }
 
 /// The most definitions [`Sources::definitions`] lists for one register at one place; past it, none.
@@ -87,7 +88,14 @@ impl<'p> Sources<'p> {
             writes.push(by_reg);
             indexed.push(by_index);
         }
-        Sources { program, writes, indexed, reaching: RefCell::new(HashMap::new()), definitions: RefCell::new(HashMap::new()) }
+        Sources {
+            program,
+            writes,
+            indexed,
+            reaching: RefCell::new(HashMap::new()),
+            definitions: RefCell::new(HashMap::new()),
+            parts: RefCell::new(HashMap::new()),
+        }
     }
 
     /// The definition of `reg` that reaches instruction `index` of block `block` (before it runs).
@@ -109,8 +117,32 @@ impl<'p> Sources<'p> {
             return Some(vec![one]);
         }
         let mut cache = self.definitions.borrow_mut();
-        let start = cache.entry(reg).or_insert_with(|| self.reaching_definitions(reg));
+        let start = cache.entry(reg).or_insert_with(|| self.reaching_definitions(reg, &|_, _| true));
         match &start[block as usize] {
+            Definitions::Some(v) => Some(v.clone()),
+            Definitions::Unreached | Definitions::Past => None,
+        }
+    }
+
+    /// [`Sources::definitions`] of part `part` of `reg` (a lane of a VGPR, say), which only the writes of `reg` that
+    /// `writes` says yes to change: the others leave it as it was. Each part is worked out once, so a part is always
+    /// asked about with the same `writes`.
+    pub fn part_definitions(
+        &self,
+        block: BlockId,
+        index: usize,
+        reg: Reg,
+        part: u8,
+        writes: impl Fn(BlockId, usize) -> bool,
+    ) -> Option<Vec<Source>> {
+        if let Some(i) = self.last_write_where(block, index, reg, &writes) {
+            return Some(vec![Source::At(block, i)]);
+        }
+        if !self.parts.borrow().contains_key(&(reg, part)) {
+            let start = self.reaching_definitions(reg, &writes);
+            self.parts.borrow_mut().insert((reg, part), start);
+        }
+        match &self.parts.borrow()[&(reg, part)][block as usize] {
             Definitions::Some(v) => Some(v.clone()),
             Definitions::Unreached | Definitions::Past => None,
         }
@@ -118,8 +150,15 @@ impl<'p> Sources<'p> {
 
     /// The last of block `block`'s first `end` instructions that writes `reg`.
     fn last_write(&self, block: BlockId, end: usize, reg: Reg) -> Option<usize> {
-        let before = |v: &[usize]| v.partition_point(|&i| i < end).checked_sub(1).map(|k| v[k]);
-        let own = self.writes[block as usize].get(&reg).and_then(|v| before(v));
+        self.last_write_where(block, end, reg, &|_, _| true)
+    }
+
+    /// The last of block `block`'s first `end` instructions that writes `reg` by an index, or writes it and `writes`
+    /// says yes to.
+    fn last_write_where(&self, block: BlockId, end: usize, reg: Reg, writes: &dyn Fn(BlockId, usize) -> bool) -> Option<usize> {
+        let own = self.writes[block as usize]
+            .get(&reg)
+            .and_then(|v| v[..v.partition_point(|&i| i < end)].iter().rev().copied().find(|&i| writes(block, i)));
         let indexed = &self.indexed[block as usize];
         let file = |&(_, s, v): &(usize, bool, bool)| match reg {
             Reg::S(_) => s,
@@ -164,13 +203,13 @@ impl<'p> Sources<'p> {
     }
 
     /// The definitions reaching each block's start, by the same dataflow as [`Sources::reaching`] with sets for its
-    /// values, each capped at [`MAX_DEFINITIONS`].
-    fn reaching_definitions(&self, reg: Reg) -> Vec<Definitions> {
+    /// values, each capped at [`MAX_DEFINITIONS`]; only the writes `writes` says yes to define.
+    fn reaching_definitions(&self, reg: Reg, writes: &dyn Fn(BlockId, usize) -> bool) -> Vec<Definitions> {
         let program = self.program;
         let n = program.blocks.len();
         let out_own: Vec<Option<Definitions>> = (0..n)
             .map(|b| {
-                let last = self.last_write(b as BlockId, program.blocks[b].insts.len(), reg);
+                let last = self.last_write_where(b as BlockId, program.blocks[b].insts.len(), reg, writes);
                 last.map(|i| Definitions::Some(vec![Source::At(b as BlockId, i)]))
             })
             .collect();

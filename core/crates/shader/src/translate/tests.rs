@@ -988,6 +988,36 @@ fn samples_beside_a_store_with_an_s_sharp_from_a_table_or_heap_translate_to_vali
     }
 }
 
+/// A sample and a load beside a store, their T#s at fixed places of the heap and the store's in a table, make image pairs;
+/// a bind that finds them apart reads the image's own view, with no copy that filters the write view in the shader.
+#[test]
+fn reads_beside_a_store_through_another_slot_read_their_own_view_when_apart() {
+    use crate::container::native::{RootParam, RootType};
+    use crate::translate::{ImagePair, image_pairs, translate_on_host};
+    let param = |root, user_data, slot| RootParam { root, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data, slot };
+    for wave in [Wave::W32, Wave::W64] {
+        let mut a = crate::testing::Asm::new();
+        image_descriptors(&mut a);
+        a.sop1("s_mov_b32", Operand::Sgpr(1), Operand::Int(0));
+        a.smem("s_load_dwordx8", 32, 6, 0x40, None);
+        a.smem("s_load_dwordx4", 44, 0, 16, None);
+        a.image("image_store", 4, 0, 24, 0, 0x1, 1);
+        a.image("image_sample_lz", 4, 0, 32, 44, 0xF, 1);
+        a.image("image_load", 8, 0, 32, 0, 0x1, 1);
+        let mut p = cs(a.finish(), 8);
+        p.wave = wave;
+        p.layout = vec![param(RootType::Table, 0, 0), param(RootType::Table, 4, 1), param(RootType::ResourceHeap, 6, 2)];
+        assert_eq!(image_pairs(&p), [ImagePair { read: (2, 0x40), store: (1, 64) }]);
+        let built = |apart| {
+            let known = Known { images_apart: apart, ..Known::default() };
+            translate_on_host(&p, None, &[], &mut |_| Some(0), &known).unwrap_or_else(|e| panic!("{e}"))
+        };
+        let (checked, apart) = (built(false), built(true));
+        assert!(apart.container.len() * 5 < checked.container.len() * 4, "{} against {}", apart.container.len(), checked.container.len());
+        check(&format!("reads-beside-a-store-apart-{wave:?}"), &apart);
+    }
+}
+
 /// Descriptors loaded on two paths, from different places and root parameters, followed as the program runs: a sample's
 /// T# from two places of the table that no store reaches and its S# from the sampler table or the sampler heap, spilled
 /// to VGPR lanes and back, a store's T# from two other places of the table, and loads beside it, from the table and from
@@ -1986,6 +2016,30 @@ fn position_exports_past_pos0_are_the_clip_and_cull_distances_the_register_names
     );
     assert_eq!(outputs(0).unwrap(), [position]);
     assert_eq!(outputs(1 << 22 | 1 << 18).unwrap_err(), "exp with a render target or viewport index from the vertex program");
+}
+
+/// A T# spilled to lanes of a VGPR and read back after more places than a register's definitions are listed at, each on
+/// a path of its own, spill other values to other lanes of that VGPR: only the writes of the T#'s own lanes define it.
+#[test]
+fn a_spill_lane_is_defined_only_by_the_writes_of_that_lane() {
+    let mut a = crate::testing::Asm::new();
+    image_descriptors(&mut a);
+    for k in 0..8u8 {
+        a.v("v_writelane_b32", 60, &[Operand::Sgpr(8 + k), Operand::Int(k as i8)]);
+    }
+    for r in 0..crate::ir::sources::MAX_DEFINITIONS as u8 + 4 {
+        let skip = a.label();
+        a.sopc("s_cmp_eq_u32", Operand::Sgpr(11), Operand::Literal(r as u32));
+        a.branch("s_cbranch_scc1", skip);
+        a.v("v_writelane_b32", 60, &[Operand::Sgpr(0), Operand::Int(8 + r as i8)]);
+        a.place(skip);
+    }
+    for k in 0..8u8 {
+        a.v("v_readlane_b32", 32 + k, &[Operand::Vgpr(60), Operand::Int(k as i8)]);
+    }
+    a.image("image_load", 4, 0, 32, 0, 0x1, 1);
+    let t = translate(&with_images(a.finish())).unwrap_or_else(|e| panic!("{e}"));
+    check("spill-lane-defined-by-its-lane", &t);
 }
 
 /// A program of about `insts` instructions with one image load per 25 of them, each in a block of its own behind a
