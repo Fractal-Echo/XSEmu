@@ -133,7 +133,7 @@ pub fn dispatch(mip: &Mip, bytes: u64, out: u64, pitch: u64, row_bytes: u64, row
 pub const PROGRAM: &str = r"
 ByteAddressBuffer tiled : register(t0);
 ByteAddressBuffer terms : register(t1);
-RWByteAddressBuffer linear : register(u0);
+RWByteAddressBuffer untiled : register(u0);
 cbuffer Mip : register(b0) {
     uint base; uint low; uint element; uint run; uint columns_at; uint rows_at;
     uint row_bytes; uint height; uint out_at; uint pitch; uint bytes;
@@ -166,7 +166,7 @@ void main(uint3 id : SV_DispatchThreadID) {
             }
         }
     }
-    linear.Store(out_at + id.y * pitch + at, word);
+    untiled.Store(out_at + id.y * pitch + at, word);
 }
 ";
 
