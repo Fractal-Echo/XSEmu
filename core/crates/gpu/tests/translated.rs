@@ -229,6 +229,17 @@ fn programs_in_parts_compute_what_the_reference_does() {
                 run_parts(warp, &split.parts[0], &rest, split.group_bytes(), &case).and_then(|got| case.check(&got.dump, &got.ranges, &got.targets))
             });
             eprintln!("PROBE {set:?}: {}", match r { Ok(()) => "ok".to_string(), Err(e) => e.replace('\n', " ") });
+            if set.len() == 1 && set[0] == (Cut { block: 7, index: 4 }) {
+                let split = case.translate_split(2).unwrap();
+                let rest: Vec<&[u8]> = split.parts[1..].iter().map(|p| &p.container[..]).collect();
+                let got = run_parts(warp, &split.parts[0], &rest, split.group_bytes(), &case).unwrap();
+                let want = case.reference().unwrap();
+                for (m, (g, w)) in got.ranges.iter().zip(&want.memory).enumerate() {
+                    let diff: Vec<usize> = (0..w.len()).filter(|&k| g.get(k) != w.get(k)).collect();
+                    eprintln!("PROBE memory {m}: {} bytes differ, cells {:?}", diff.len(), diff.iter().map(|k| (k / 16, k % 16)).take(40).collect::<Vec<_>>());
+                }
+                eprintln!("PROBE regs: {}", case.check(&got.dump, &want.memory, &got.targets).err().unwrap_or_default().replace('\n', " | "));
+            }
         }
         *FORCE.lock().unwrap() = None;
         panic!("probe done");
