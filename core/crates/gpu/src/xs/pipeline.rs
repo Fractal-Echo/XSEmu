@@ -387,7 +387,7 @@ impl PipelineState {
                 && let (Some(order), Some(recipe)) = (record::order(), self.recipe.clone())
             {
                 // built at creation: recorded at its first bind all the same, off the title's thread
-                drop(Pending::make(Need::Ahead, move || {
+                drop(Pending::make(Need::Bound, move || {
                     let _scope = owner_scope(Owner::GpuObjects);
                     note(Some(order), &recipe, &[]);
                 }));
