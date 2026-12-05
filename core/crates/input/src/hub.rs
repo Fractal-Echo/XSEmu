@@ -74,8 +74,10 @@ fn the_hub() -> *const Hub {
         let hub = Hub::new(made.and_then(Result::ok).unwrap_or(0));
         // SAFETY: just made; hubs are never freed.
         if unsafe { (*hub).host } != 0 {
-            // SAFETY: as above.
-            report_devices(unsafe { &*hub }, "before the process is confined");
+            if trace::on() {
+                // SAFETY: as above.
+                report_devices(unsafe { &*hub }, "before the process is confined");
+            }
             follow_focus(hub as usize);
         }
         hub as usize
@@ -155,7 +157,7 @@ fn pc_devices(hub: &Hub, kind: u32) -> Option<u32> {
     Some(COUNTED.load(Ordering::Relaxed))
 }
 
-/// Logs how many gamepads and keyboards the PC's GameInput has connected, and when.
+/// Logs how many gamepads and keyboards the PC's GameInput has connected, and when (with `input.trace`).
 fn report_devices(hub: &Hub, when: &str) {
     let n = |kind| pc_devices(hub, kind).map_or("refused".to_string(), |n| n.to_string());
     eprintln!("xsemu-core: GameInput: the PC's has {} gamepads and {} keyboards connected, {when}", n(GAMEPAD), n(KEYBOARD));
@@ -601,7 +603,7 @@ unsafe extern "system" fn register_device_callback(
     // SAFETY: a hub.
     let hub = unsafe { hub(this) };
     static REPORTED: std::sync::Once = std::sync::Once::new();
-    if hub.host != 0 && kind & GAMEPAD != 0 {
+    if hub.host != 0 && kind & GAMEPAD != 0 && trace::on() {
         REPORTED.call_once(|| report_devices(hub, "when the title first looks for gamepads"));
     }
     let scripted = scripted::answers(kind, device);
