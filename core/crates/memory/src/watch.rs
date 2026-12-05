@@ -443,6 +443,9 @@ impl Pages {
         let _scope = owner_scope(Owner::CoreHeap);
         let t0 = std::time::Instant::now();
         d(2, 1);
+        if range.end == u64::MAX {
+            d(15, 1);
+        }
         DIAG[11].fetch_max(self.pending.len() as u64, Ordering::Relaxed);
         DIAG[12].fetch_max(self.writes.len() as u64, Ordering::Relaxed);
         DIAG[13].fetch_max(self.written.len() as u64, Ordering::Relaxed);
