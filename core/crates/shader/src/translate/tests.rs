@@ -759,6 +759,38 @@ fn samples_translate_to_valid_dxil() {
     }
 }
 
+/// A static S# whose last two words the code puts in VCC, as a compiler short of SGPRs does, and one carried round a
+/// loop by copies: each folds to its words.
+#[test]
+fn static_samplers_in_vcc_and_copied_round_a_loop_translate_to_valid_dxil() {
+    use crate::container::native::{RootParam, RootType};
+    let param = |root, user_data, slot| RootParam { root, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data, slot };
+    for wave in [Wave::W32, Wave::W64] {
+        let mut a = crate::testing::Asm::new();
+        image_descriptors(&mut a);
+        a.sopk("s_movk_i32", Operand::Sgpr(104), 0x92);
+        a.sop2("s_bfm_b32", Operand::Sgpr(105), Operand::Int(4), Operand::Int(4));
+        a.sop1("s_mov_b64", Operand::VccLo, Operand::Literal(0x9_0000));
+        a.sop1("s_mov_b64", Operand::Sgpr(76), Operand::Sgpr(104));
+        a.sop1("s_mov_b64", Operand::Sgpr(78), Operand::Int(0));
+        let top = a.label();
+        a.place(top);
+        a.sop1("s_mov_b64", Operand::Sgpr(88), Operand::Sgpr(76));
+        a.sop1("s_mov_b64", Operand::Sgpr(90), Operand::Sgpr(78));
+        a.image("image_sample_lz", 4, 0, 8, 88, 0xF, 1);
+        a.sop1("s_mov_b64", Operand::Sgpr(76), Operand::Sgpr(88));
+        a.sop1("s_mov_b64", Operand::Sgpr(78), Operand::Sgpr(90));
+        a.branch("s_cbranch_scc0", top);
+        a.image("image_sample_lz", 8, 0, 8, 104, 0xF, 1);
+        let mut p = cs(a.finish(), 8);
+        p.wave = wave;
+        p.layout = vec![param(RootType::Table, 4, 1), param(RootType::ResourceHeap, 6, 2)];
+        let t = translate(&p).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(t.samplers, [[0x92, 0xF0, 0, 0], [0x92, 0xF0, 0x9_0000, 0]], "{wave:?}");
+        check(&format!("samplers-vcc-loop-{wave:?}"), &t);
+    }
+}
+
 /// Static S#s the code builds with 64-bit scalar operations, as a compiler may: `s_bfm_b64`, the 64-bit shifts and
 /// bitwise operations and `s_not_b64`, each register one half of a 64-bit result. Each folds to its words, a definition
 /// several operands reach once (sixteen `s_or_b64`s of a pair with itself), but a value made through more definitions
