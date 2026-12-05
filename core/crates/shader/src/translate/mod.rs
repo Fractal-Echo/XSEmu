@@ -565,16 +565,10 @@ fn translate_with(
         entry.features |= 0x20000;
     }
     entry.metadata(&mut m, main);
-    Ok(Translated {
-        container: crate::dxil::container::build(&m, &entry),
-        user_sgprs,
-        code_address,
-        heap_slots,
-        constant_tables,
-        uav_loads,
-        samplers,
-        samples,
-    })
+    let container = crate::dxil::container::build(&m, &entry);
+    #[cfg(test)]
+    tests::LAST.with(|last| *last.borrow_mut() = Some((m, main)));
+    Ok(Translated { container, user_sgprs, code_address, heap_slots, constant_tables, uav_loads, samplers, samples })
 }
 
 /// How a console wave sits on the host's 32-lane waves.
@@ -1194,6 +1188,7 @@ impl<'m, 'p> Ctx<'m, 'p> {
                     let not = self.b.bin(BinOp::Xor, c, yes);
                     self.group_barriers_where(not, pads[1] - both);
                 }
+                let c = self.uniform(c);
                 self.b.cond_br(c, self.first[taken as usize], self.first[next as usize]);
             }
             Term::End if let Some(exit) = self.mesh_exit => {
@@ -1296,6 +1291,16 @@ impl<'m, 'p> Ctx<'m, 'p> {
             self.set(slot, v);
         }
         Ok(())
+    }
+
+    /// A branch condition as the host's compiler can see it is the same in every lane: it is, being scalar state, but
+    /// a branch it can't prove uniform it must reconverge, and it gives up on large programs of the console's
+    /// multi-exit regions (NVIDIA's with E_OUTOFMEMORY).
+    fn uniform(&mut self, c: Value) -> Value {
+        let w = self.b.cast(CastOp::ZExt, c, self.t.i32);
+        let w = self.op_call("dx.op.waveReadLaneFirst.i32", 118, self.t.i32, &[self.t.i32], NU, &[w]);
+        let zero = self.i32(0);
+        self.b.cmp(Pred::INe, w, zero)
     }
 
     /// Program control: branches are the block's terminator, waits and hints have nothing to do on the host.
