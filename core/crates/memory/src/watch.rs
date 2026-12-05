@@ -479,6 +479,11 @@ impl Pages {
         let _scope = owner_scope(Owner::CoreHeap);
         self.settle();
         let shadows: Vec<u64> = self.written.range(range.clone()).copied().filter(|a| self.pages[a].arms == 0 && !self.held(*a)).collect();
+        let open: Vec<u64> = shadows.iter().copied().filter(|a| self.pages[a].state == State::Written).collect();
+        for at in &open {
+            self.written.remove(at);
+        }
+        self.arm_pages(os, &open);
         for at in shadows {
             self.guard(os, at);
             if self.pages.get(&at).is_some_and(|p| p.state != State::Written) {
@@ -1359,6 +1364,21 @@ mod tests {
             assert!(written.iter().all(|&at| p.fault(&os, at)), "and each first write is seen again");
             assert_eq!(os.protection(0x6000), Some(RWX), "with its own protection back");
         }
+    }
+
+    #[test]
+    fn written_shadows_are_armed_again_a_run_at_a_time() {
+        let os = Counted { fake: os(&[(A, RW), (A + 0x1000, RW), (B, RW), (B + 0x1000, RW)]), changes: Cell::new(0), refuse_runs: false };
+        let mut p = Pages::default();
+        p.mapped(&os, A, UNIT, 0x100_0000);
+        p.mapped(&os, B, UNIT, 0x100_0000);
+        p.arm(&os, A, 0x2000);
+        assert!(p.fault(&os, B) && p.fault(&os, B + 0x1000), "written through the shadows");
+        os.changes.set(0);
+        assert_eq!(p.take_all_written(&os), [A, A + 0x1000]);
+        assert_eq!(os.changes.get(), 1, "one change for both shadows; the watched pages stayed read-only");
+        assert_eq!((os.protection(B), os.protection(B + 0x1000)), (Some(RO), Some(RO)), "the shadows armed again");
+        assert!(p.written.is_empty());
     }
 
     #[test]
