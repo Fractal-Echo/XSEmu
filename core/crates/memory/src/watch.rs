@@ -26,7 +26,7 @@
 //! memory is watched, every other address of it is armed too, as a shadow nobody takes from: a
 //! write through any of them counts as written at every watched one.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -169,7 +169,21 @@ pub struct Pages {
     /// The memory each mapped 64 KiB unit holds, and the units holding each memory.
     memory: BTreeMap<u64, u64>,
     units: BTreeMap<u64, Vec<u64>>,
+    /// Takes of every range so far ([`Pages::take_all_written`]): the clock pages are hot or cold by.
+    takes: u64,
+    /// Pages written by the last take of every range, with how many such takes in a row they were written by.
+    streaks: HashMap<u64, (u64, u32)>,
+    /// Pages written by [`HOT`] takes in a row, left writable and watched by the OS's record of their writes or by
+    /// their bytes, with the take they were last written by; armed again once [`COOL`] takes find them unwritten.
+    hot: BTreeMap<u64, u64>,
 }
+
+/// Takes of every range in a row that find a page written before it is left writable: a page the title writes
+/// between most submits costs a fault and a protection change at each, and a look at its record or bytes costs less.
+const HOT: u32 = 4;
+
+/// Takes of every range that find a hot page unwritten before it is armed again, and how often that is looked at.
+const COOL: u64 = 64;
 
 /// Runs of consecutive pages.
 fn runs(pages: &BTreeSet<u64>) -> Vec<std::ops::Range<u64>> {
@@ -221,6 +235,8 @@ impl Pages {
 
     /// Stops tracking the page at `at`, as it is.
     fn forget(&mut self, at: u64) {
+        self.streaks.remove(&at);
+        self.hot.remove(&at);
         self.set(at, State::Unarmed);
         self.written.remove(&at);
         self.pages.remove(&at);
@@ -501,21 +517,92 @@ impl Pages {
             }
         }
         taken.sort_unstable();
+        let clock = (range == (0..u64::MAX)).then(|| {
+            self.takes += 1;
+            self.takes
+        });
         for &at in &taken {
             self.written.remove(&at);
-            match self.pages[&at].state {
+            if let (Some(now), Some(last)) = (clock, self.hot.get_mut(&at)) {
+                *last = now;
+            }
+            let state = self.pages[&at].state;
+            match state {
                 State::Armed => {}
                 State::Logged if !lost.contains(&at) => {}
                 State::Compared(_) => match digests.get(&at).copied().unwrap_or_else(|| os.digest(at)) {
                     Some(now) => self.set(at, State::Compared(now)),
                     None => self.arm_page(os, at),
                 },
+                State::Written if clock.is_some_and(|now| self.heats(at, now)) && self.keep_open(os, at) => {}
                 _ => self.arm_page(os, at),
             }
             self.guard(os, at);
         }
+        if let Some(now) = clock {
+            self.cool(os, now);
+        }
         self.publish();
         taken
+    }
+
+    /// Whether the page at `at`, written by the take of every range at `now`, has been by [`HOT`] such takes in a row.
+    /// One with another address (an alias) stays armed: a write at one address only reaches the other's record
+    /// through a fault.
+    fn heats(&mut self, at: u64, now: u64) -> bool {
+        let streak = match self.streaks.get(&at) {
+            Some(&(last, n)) if last + 1 == now => n + 1,
+            _ => 1,
+        };
+        if streak < HOT {
+            self.streaks.insert(at, (now, streak));
+            return false;
+        }
+        self.streaks.remove(&at);
+        self.twins(at).is_empty()
+    }
+
+    /// Leaves the written page at `at` writable, watched by the OS's record of its writes, cleared now, or else by its
+    /// bytes as they are now; false when it has neither.
+    fn keep_open(&mut self, os: &impl Os, at: u64) -> bool {
+        let to = match os.take_log(at, P) {
+            Some(_) => State::Logged,
+            None => match os.digest(at) {
+                Some(now) => State::Compared(now),
+                None => return false,
+            },
+        };
+        self.set(at, to);
+        self.hot.insert(at, self.takes);
+        true
+    }
+
+    /// Every [`COOL`] takes of every range: arms again the hot pages none of the last [`COOL`] wrote, each written
+    /// since it was last looked at still counted, and drops the streaks that ended.
+    fn cool(&mut self, os: &impl Os, now: u64) {
+        if !now.is_multiple_of(COOL) {
+            return;
+        }
+        let cold: Vec<u64> = self.hot.iter().filter(|&(_, &last)| now - last >= COOL).map(|(&a, _)| a).collect();
+        for at in cold {
+            self.hot.remove(&at);
+            let was = self.pages[&at].state;
+            if !matches!(was, State::Logged | State::Compared(_)) {
+                continue;
+            }
+            self.arm_page(os, at);
+            if self.pages[&at].state != State::Armed {
+                continue;
+            }
+            let written = match was {
+                State::Compared(before) => os.digest(at) != Some(before),
+                _ => os.take_log(at, P).is_none_or(|log| !log.is_empty()),
+            };
+            if written {
+                self.written.insert(at);
+            }
+        }
+        self.streaks.retain(|_, &mut (last, _)| last + 1 >= now);
     }
 
     /// A write to `address` faulted: true when it was the first write to an armed page, which is
@@ -1167,6 +1254,115 @@ mod tests {
 
     fn os(pages: &[(u64, u32)]) -> Fake {
         Fake(RefCell::new(pages.iter().copied().collect()))
+    }
+
+    /// Pages whose protection the OS changes, with one word of contents each, and with write watching or not.
+    struct Open {
+        protections: RefCell<HashMap<u64, u32>>,
+        words: RefCell<HashMap<u64, u64>>,
+        log: Option<RefCell<BTreeSet<u64>>>,
+    }
+
+    impl Open {
+        fn new(pages: &[u64], logged: bool) -> Open {
+            Open {
+                protections: RefCell::new(pages.iter().map(|&p| (p, RW)).collect()),
+                words: RefCell::default(),
+                log: logged.then(RefCell::default),
+            }
+        }
+
+        /// The title writes `word` to the page at `at`: through a fault first where it is armed.
+        fn write(&self, p: &mut Pages, at: u64, word: u64) {
+            if self.protection(at) == Some(RO) {
+                assert!(p.fault(self, at), "an armed page's first write");
+            }
+            assert_eq!(self.protection(at), Some(RW), "the write lands");
+            self.words.borrow_mut().insert(at, word);
+            if let Some(log) = &self.log {
+                log.borrow_mut().insert(at);
+            }
+        }
+    }
+
+    impl Os for Open {
+        fn protection(&self, page: u64) -> Option<u32> {
+            self.protections.borrow().get(&page).copied()
+        }
+
+        fn protect(&self, page: u64, protection: u32) -> bool {
+            self.protections.borrow_mut().get_mut(&page).map(|p| *p = protection).is_some()
+        }
+
+        fn digest(&self, page: u64) -> Option<u64> {
+            self.protection(page)?;
+            Some(digest_of(self.words.borrow().get(&page).copied().into_iter()))
+        }
+
+        fn take_log(&self, start: u64, len: u64) -> Option<Vec<u64>> {
+            let mut log = self.log.as_ref()?.borrow_mut();
+            let taken: Vec<u64> = log.range(start..start + len).copied().collect();
+            taken.iter().for_each(|a| _ = log.remove(a));
+            Some(taken)
+        }
+
+        fn peek_log(&self, start: u64, len: u64) -> Option<Vec<u64>> {
+            Some(self.log.as_ref()?.borrow().range(start..start + len).copied().collect())
+        }
+    }
+
+    /// A page written between every take is left writable after [`HOT`] takes, its writes still taken once each from
+    /// the OS's record or else its bytes, and armed again after [`COOL`] takes find it unwritten, with a write that
+    /// lands just before still taken.
+    #[test]
+    fn a_page_written_between_every_take_is_left_open_until_it_cools() {
+        for logged in [true, false] {
+            let os = Open::new(&[0x1000, 0x2000], logged);
+            let mut p = Pages::default();
+            p.arm(&os, 0x1000, 0x2000);
+            for word in 1..=HOT as u64 {
+                os.write(&mut p, 0x1000, word);
+                assert_eq!(p.take_all_written(&os), [0x1000], "take {word}, logged {logged}");
+            }
+            assert_eq!(os.protection(0x1000), Some(RW), "left open, logged {logged}");
+            assert_eq!(os.protection(0x2000), Some(RO), "a page never written stays armed");
+            for word in 10..20 {
+                assert_eq!(os.protection(0x1000), Some(RW), "still open, logged {logged}");
+                os.write(&mut p, 0x1000, word);
+                assert_eq!(p.take_all_written(&os), [0x1000], "written while open, logged {logged}");
+                assert_eq!(p.take_all_written(&os), Vec::<u64>::new(), "taken once, logged {logged}");
+            }
+            for _ in 0..COOL / 2 {
+                assert_eq!(p.take_all_written(&os), Vec::<u64>::new());
+            }
+            assert_eq!(os.protection(0x1000), Some(RW), "not cold yet, logged {logged}");
+            os.write(&mut p, 0x1000, 99);
+            p.cool(&os, (p.takes / COOL + 2) * COOL);
+            assert_eq!(os.protection(0x1000), Some(RO), "armed again once cold, logged {logged}");
+            assert_eq!(p.take_all_written(&os), [0x1000], "the write before arming is taken, logged {logged}");
+            assert_eq!(p.take_all_written(&os), Vec::<u64>::new());
+            os.write(&mut p, 0x1000, 100);
+            assert_eq!(p.take_all_written(&os), [0x1000], "and the next one faults, logged {logged}");
+        }
+    }
+
+    /// Takes of one range don't count toward a page's streak, and neither do takes that skip it.
+    #[test]
+    fn only_takes_of_every_range_in_a_row_make_a_page_hot() {
+        let os = Open::new(&[0x1000], true);
+        let mut p = Pages::default();
+        p.arm(&os, 0x1000, 0x1000);
+        for word in 0..2 * HOT as u64 {
+            os.write(&mut p, 0x1000, word);
+            assert_eq!(p.take_written(&os, 0x1000, 0x1000), [0x1000]);
+        }
+        assert_eq!(os.protection(0x1000), Some(RO), "ranged takes");
+        for word in 0..2 * HOT as u64 {
+            os.write(&mut p, 0x1000, word);
+            assert_eq!(p.take_all_written(&os), [0x1000]);
+            assert_eq!(p.take_all_written(&os), Vec::<u64>::new());
+        }
+        assert_eq!(os.protection(0x1000), Some(RO), "every other take");
     }
 
     #[test]
