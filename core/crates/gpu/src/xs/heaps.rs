@@ -1066,6 +1066,14 @@ impl Bindless {
         self.lock().directory.lookup(address)
     }
 
+    /// At a list's submit, before the GPU can read the directory for it: settles the runs the maps and unmaps since
+    /// left behind ([`Directory::settle`]) and writes what changed.
+    pub fn publish(&self) {
+        let mut s = self.lock();
+        s.directory.settle();
+        self.write_pages(&mut s);
+    }
+
     /// At a list's submit, after the sync: rewrites each of its known runs whose range the directory now holds
     /// otherwise, with the run covering it now or, where none does, the null pair, named under `gpu.log_failures`.
     pub fn recheck(&self, checks: &mut [KnownCheck]) {
@@ -1073,7 +1081,7 @@ impl Bindless {
             return;
         }
         let null = KnownRun { srv: NULL_PAIR, uav: NULL_PAIR + self.uav_offset, delta: 0, reserved: 0 };
-        let s = self.lock();
+        let mut s = self.lock();
         for c in checks {
             let now = s.directory.run_covering(c.base, c.bytes).map_or(null, |(srv, uav, delta)| KnownRun { srv, uav, delta, reserved: 0 });
             if now == c.run {
