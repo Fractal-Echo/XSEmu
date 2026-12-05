@@ -14,10 +14,10 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_FEATURE_D3D12_OPTIONS6, D3D12_FEATURE_DATA_D3D12_OPTIONS6, D3D12_PREDICATION_OP, D3D12_PREDICATION_OP_EQUAL_ZERO,
-    D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATES, D3D12_SHADING_RATE, D3D12_SHADING_RATE_2X2,
-    D3D12_SHADING_RATE_2X4, D3D12_SHADING_RATE_4X2, D3D12_SHADING_RATE_4X4, D3D12_SHADING_RATE_COMBINER,
-    D3D12_VARIABLE_SHADING_RATE_TIER_1, D3D12_VARIABLE_SHADING_RATE_TIER_2, ID3D12Device, ID3D12Fence, ID3D12GraphicsCommandList,
-    ID3D12GraphicsCommandList5, ID3D12QueryHeap, ID3D12Resource,
+    D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_BARRIER_TYPE_UAV, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+    D3D12_RESOURCE_STATES, D3D12_SHADING_RATE, D3D12_SHADING_RATE_2X2, D3D12_SHADING_RATE_2X4, D3D12_SHADING_RATE_4X2,
+    D3D12_SHADING_RATE_4X4, D3D12_SHADING_RATE_COMBINER, D3D12_VARIABLE_SHADING_RATE_TIER_1, D3D12_VARIABLE_SHADING_RATE_TIER_2,
+    ID3D12Device, ID3D12Fence, ID3D12GraphicsCommandList, ID3D12GraphicsCommandList5, ID3D12QueryHeap, ID3D12Resource,
 };
 use windows::core::Interface;
 
@@ -524,13 +524,15 @@ impl Recorder {
 
     /// Records a dispatch of the pipeline set, which `issue` records on the host list given the program's thread-group
     /// size, after the host pipeline and root signature, the bindless heaps, `b0` and `b1` from the compute root
-    /// arguments by the program's root layout. A closed list drops it, as the console does; `Err` says why an open
-    /// list couldn't record it.
+    /// arguments by the program's root layout. A pipeline run in parts ([`super::split`]) has `issue` record each part
+    /// in turn, for each run of the groups `launch` gives for the thread-group size. A closed list drops it, as the
+    /// console does; `Err` says why an open list couldn't record it.
     pub fn dispatch(
         &self,
-        issue: impl FnOnce(&ID3D12GraphicsCommandList, [u32; 3]) -> super::call_times::Shape,
+        launch: impl Fn([u32; 3]) -> super::split::Launch,
+        issue: impl Fn(&ID3D12GraphicsCommandList, [u32; 3]) -> super::call_times::Shape,
     ) -> Result<(), (Hresult, String)> {
-        let r = self.dispatch_bound(issue);
+        let r = self.dispatch_bound(launch, issue);
         self.note_dropped(super::call_times::Kind::Dispatch, &r);
         r
     }
@@ -548,7 +550,8 @@ impl Recorder {
 
     fn dispatch_bound(
         &self,
-        issue: impl FnOnce(&ID3D12GraphicsCommandList, [u32; 3]) -> super::call_times::Shape,
+        launch: impl Fn([u32; 3]) -> super::split::Launch,
+        issue: impl Fn(&ID3D12GraphicsCommandList, [u32; 3]) -> super::call_times::Shape,
     ) -> Result<(), (Hresult, String)> {
         let pipeline = {
             let r = self.lock();
@@ -560,10 +563,12 @@ impl Recorder {
         let Some(pipeline) = pipeline else { return Err((E_INVALIDARG, "no pipeline is set".into())) };
         let pso = &pipeline.inner;
         let runs = RefCell::new(Vec::new());
-        let (programs, host) = pso.bind(&|layout, places, pairs| self.known(true, pso.static_tables(), layout, places, pairs, &runs))?;
+        let (programs, host, parts) =
+            pso.bind(&|layout, places, pairs| self.known(true, pso.static_tables(), layout, places, pairs, &runs))?;
         let Programs::Compute { program, threads } = programs else {
             return Err((E_INVALIDARG, "the pipeline set is a graphics pipeline".into()));
         };
+        let chunks = parts.map(|p| p.runs(launch(*threads))).transpose().map_err(|why| (E_NOTIMPL, why))?;
         let (user, mut bindings) = self
             .bind(true, &program.layout, HwStage::Cs, &program.heap_slots, &program.constant_tables, pso.table_spans())
             .map_err(|why| (E_NOTIMPL, why))?;
@@ -574,7 +579,10 @@ impl Recorder {
         for (entry, (run, ..)) in bindings.known_runs.iter_mut().zip(&runs) {
             *entry = *run;
         }
-        let root = host_root(&self.device.inner).map_err(|hr| (hr, "the host has no binding contract root signature".to_string()))?;
+        let root = match parts {
+            Some(p) => p.root.clone(),
+            None => host_root(&self.device.inner).map_err(|hr| (hr, "the host has no binding contract root signature".to_string()))?,
+        };
         let _scope = owner_scope(Owner::GpuObjects);
         let mut r = self.lock();
         let Recording { current: Some(segment), allocator: Some(allocator), known, .. } = &mut *r else { return Ok(()) };
@@ -583,10 +591,17 @@ impl Recorder {
         let [b0] = allocator.inner.constants([&b0]).map_err(no_room)?;
         let (b1, cpu) = allocator.inner.bindings(&bindings.dwords()).map_err(no_room)?;
         known.extend(checks(cpu, runs));
+        let mut held = Vec::new();
+        for header in chunks.iter().flatten() {
+            let (scratch, _) = allocator.inner.gather_chunk(parts.map_or(4, |p| p.scratch_bytes(header))).map_err(no_room)?;
+            let [at] = allocator.inner.constants([&header[..]]).map_err(no_room)?;
+            // SAFETY: a live buffer.
+            held.push((unsafe { scratch.GetGPUVirtualAddress() }, at));
+        }
         let bindless = &self.device.inner.bindless;
         let l = segment.list();
         // SAFETY: a recording host list; every object it is given lives until the GPU is done with it (the device's,
-        // the pipeline the title keeps, the constants until the allocator's reset).
+        // the pipeline the title keeps, the constants and scratch until the allocator's reset).
         unsafe {
             l.SetDescriptorHeaps(&[Some(bindless.heap.clone()), Some(bindless.sampler_heap.clone())]);
             l.SetComputeRootSignature(&root);
@@ -596,7 +611,27 @@ impl Recorder {
         }
         let call = super::call_times::Call::new(super::call_times::Kind::Dispatch, [program.code.program]);
         let gpu = &self.device.inner.gpu.device;
-        allocator.inner.calls.lock().unwrap_or_else(|e| e.into_inner()).around(gpu, l, call, || issue(l, *threads));
+        let issue_parts = || {
+            let Some(parts) = parts else { return issue(l, *threads) };
+            let mut shape = super::call_times::Shape::Groups([0; 3]);
+            let all = D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() };
+            for (k, (scratch, header)) in held.iter().enumerate() {
+                for (i, part) in parts.pipelines.iter().enumerate() {
+                    // SAFETY: as above; the parts live with the pipeline the title keeps.
+                    unsafe {
+                        if k > 0 || i > 0 {
+                            l.ResourceBarrier(std::slice::from_ref(&all));
+                        }
+                        l.SetPipelineState(part);
+                        l.SetComputeRootUnorderedAccessView(super::split::SCRATCH_PARAM, *scratch);
+                        l.SetComputeRootConstantBufferView(super::split::HEADER_PARAM, *header);
+                    }
+                    shape = issue(l, *threads);
+                }
+            }
+            shape
+        };
+        allocator.inner.calls.lock().unwrap_or_else(|e| e.into_inner()).around(gpu, l, call, issue_parts);
         allocator.inner.probes.lock().unwrap_or_else(|e| e.into_inner()).read(gpu, l, super::probe::What::Call(call));
         Ok(())
     }
@@ -634,7 +669,7 @@ impl Recorder {
         let Some(pipeline) = pipeline else { return Err((E_INVALIDARG, "no pipeline is set".into())) };
         let _scope = owner_scope(Owner::GpuObjects);
         let runs = RefCell::new(Vec::new());
-        let (programs, host) = pipeline
+        let (programs, host, _) = pipeline
             .inner
             .bind(&|layout, places, pairs| self.known(false, pipeline.inner.static_tables(), layout, places, pairs, &runs))?;
         let Programs::Graphics(stages) = programs else {

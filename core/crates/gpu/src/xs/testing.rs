@@ -5012,6 +5012,81 @@ mod compute {
         crate::xs::entry::tests::assert_no_debug_errors();
     }
 
+    /// A compute pipeline run in parts (`gpu.split_programs`, here cut ahead for the test) computes, through a direct
+    /// dispatch of two groups along y and an indirect one whose two groups along y its parts read from its arguments,
+    /// what it does whole: the address and value each thread stores, from its group's y id, cross the cut in registers.
+    #[test]
+    fn a_pipeline_in_parts_dispatches_directly_and_indirectly() {
+        let Some(d) = title_device() else { return };
+        if let Some(lacks) = host_lacks() {
+            super::skip(&format!("the host can't run translated programs ({lacks})"));
+            return;
+        }
+        let mut a = Asm::new();
+        a.v("v_mov_b32", 3, &[Sgpr(3)]);
+        a.v("v_lshlrev_b32", 4, &[Int(10), Vgpr(3)]);
+        a.v("v_lshlrev_b32", 3, &[Int(8), Vgpr(3)]);
+        a.v("v_lshlrev_b32", 1, &[Int(2), Vgpr(0)]);
+        a.v("v_add_nc_u32", 1, &[Vgpr(3), Vgpr(1)]);
+        a.v("v_add_nc_u32", 2, &[Sgpr(2), Vgpr(0)]);
+        a.v("v_add_nc_u32", 2, &[Vgpr(4), Vgpr(2)]);
+        a.global("global_store_dword", 0, 2, 1, Some(Sgpr(0)), 0);
+        let io = StageIo::Cs(ComputeIo { rsrc2: 3 << 1 | 1 << 8, threads: [64, 1, 1] });
+        let program = NativeProgram { code: a.finish(), io, ..store_ids() };
+        crate::xs::split::FORCED.lock().unwrap().push(program.code.clone());
+        let cut = crate::xs::split::CUT.load(std::sync::atomic::Ordering::Relaxed);
+        let root = signature(&d);
+        let cs = container(&program);
+        let create: Create = call(d.as_raw(), "CreateComputePipelineState");
+        let mut out = std::ptr::null_mut();
+        // SAFETY: the method's shape.
+        let pipeline = take(unsafe { create(d.as_raw(), &desc(&root, &cs), &IID_PIPELINE_STATE, &mut out) }, out);
+        let memory = committed(&d, D3D12_HEAP_TYPE_DEFAULT, &buffer_uav(1024), 0x8);
+        let at = gpu_address(&memory);
+        let back = committed(&d, D3D12_HEAP_TYPE_READBACK, &buffer(1024), 0x400);
+        let arguments = committed(&d, D3D12_HEAP_TYPE_UPLOAD, &buffer(256), 0xAC3);
+        // SAFETY: a mapped upload buffer of 256 bytes: two groups along y, at offset 16.
+        unsafe { std::ptr::copy_nonoverlapping([1u32, 2, 1].as_ptr(), map(&arguments).add(16).cast(), 3) };
+        let dispatches = super::graphics::command_signature(&d, &[[D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH.0 as u32, 0, 0, 0]], 12);
+        for _ in 0..2 {
+            super::resources::run(&d, DIRECT, |l| {
+                let raw = l.as_raw();
+                let set_signature: unsafe extern "system" fn(*mut c_void, *mut c_void) = call(raw, "SetComputeRootSignature");
+                let set_constants: unsafe extern "system" fn(*mut c_void, u32, u32, *const u32, u32) =
+                    call(raw, "SetComputeRoot32BitConstants");
+                let set_pipeline: unsafe extern "system" fn(*mut c_void, *mut c_void) = call(raw, "SetPipelineState");
+                let dispatch: unsafe extern "system" fn(*mut c_void, u32, u32, u32) = call(raw, "Dispatch");
+                let indirect: unsafe extern "system" fn(*mut c_void, *mut c_void, u32, *mut c_void, u64, *mut c_void, u64) =
+                    call(raw, "ExecuteIndirect");
+                // SAFETY: the methods' shapes, with the test's objects.
+                unsafe {
+                    set_signature(raw, root.as_raw());
+                    set_pipeline(raw, pipeline.as_raw());
+                    set_constants(raw, 0, 3, [at as u32, (at >> 32) as u32, 100].as_ptr(), 0);
+                    dispatch(raw, 1, 2, 1);
+                    set_constants(raw, 0, 3, [(at + 512) as u32, ((at + 512) >> 32) as u32, 300].as_ptr(), 0);
+                    indirect(raw, dispatches.as_raw(), 1, arguments.as_raw(), 16, std::ptr::null_mut(), 0);
+                }
+            });
+        }
+        run(&d, DIRECT, |l| {
+            let raw = l.as_raw();
+            let barrier: unsafe extern "system" fn(*mut c_void, u32, *const crate::xs::commands::Barrier) = call(raw, "ResourceBarrier");
+            let copy: unsafe extern "system" fn(*mut c_void, *mut c_void, u64, *mut c_void, u64, u64) = call(raw, "CopyBufferRegion");
+            // SAFETY: the methods' shapes, with the test's objects.
+            unsafe {
+                barrier(raw, 1, &crate::xs::commands::Barrier::transition(memory.as_raw(), 0xffff_ffff, 0x8, 0x800));
+                copy(raw, back.as_raw(), 0, memory.as_raw(), 0, 1024);
+            }
+        });
+        // SAFETY: a mapped readback buffer of 1024 bytes the GPU is done with.
+        let got = unsafe { std::slice::from_raw_parts(map(&back).cast::<u32>(), 256) };
+        let want: Vec<u32> = [100, 1124, 300, 1324].into_iter().flat_map(|base| base..base + 64).collect();
+        assert_eq!(got, &want[..]);
+        assert!(crate::xs::split::CUT.load(std::sync::atomic::Ordering::Relaxed) > cut, "the pipeline ran whole");
+        crate::xs::entry::tests::assert_no_debug_errors();
+    }
+
     /// An indirect mesh dispatch's group counts are copied into a gather buffer and flattened there into the one row of
     /// groups `DispatchMesh` issues, and into nothing past the row the host takes; the bytes between commands stay.
     #[test]

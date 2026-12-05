@@ -725,21 +725,24 @@ unsafe extern "system" fn execute_indirect(
     // SAFETY: a recording host list; the buffers are the title's, live until the GPU is done with them, or the
     // allocator's, kept until it is reset.
     let issue = |l: &ID3D12GraphicsCommandList| unsafe { l.ExecuteIndirect(&host, max, &a, a_at, c.as_ref(), c_at) };
+    // SAFETY: the title's resource pointers, which the planning above found to be the Core's.
+    let address = |raw: *mut c_void, at: u64| unsafe { downcast::<Resource>(raw) }.map(|r| r.inner.address + at);
     match kind {
         Indirect::Draw | Indirect::DrawIndexed => draw_with(p, SITE, 0, 0, false, issue),
         Indirect::DispatchMesh => draw_with(p, SITE, 0, 0, true, issue),
-        Indirect::Dispatch => match rec.dispatch(|l, _| {
-            issue(l);
-            // SAFETY: the title's resource pointers, which the planning above found to be the Core's.
-            let address = |raw: *mut c_void, at: u64| unsafe { downcast::<Resource>(raw) }.map(|r| r.inner.address + at);
-            super::call_times::Shape::Indirect {
-                args: address(arguments, at).unwrap_or(0),
-                max,
-                count: (!count.is_null()).then(|| address(count, count_at)).flatten(),
-                held: None,
-                counted: None,
-            }
-        }) {
+        Indirect::Dispatch => match rec.dispatch(
+            |_| super::split::Launch::Indirect { args: address(arguments, at).unwrap_or(0), max },
+            |l, _| {
+                issue(l);
+                super::call_times::Shape::Indirect {
+                    args: address(arguments, at).unwrap_or(0),
+                    max,
+                    count: (!count.is_null()).then(|| address(count, count_at)).flatten(),
+                    held: None,
+                    counted: None,
+                }
+            },
+        ) {
             Ok(()) => super::activity::add(super::activity::Count::Dispatch, 1),
             Err((super::compile::COMPILING, _)) => {}
             Err((super::compile::RAYS_OFF, _)) => {
