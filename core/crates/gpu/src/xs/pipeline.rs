@@ -84,6 +84,8 @@ pub struct PipelineState {
     name: Arc<Mutex<Option<Vec<u16>>>>,
     /// Whether a draw or dispatch has bound it yet.
     bound_once: AtomicBool,
+    /// Its programs as `gpu.time_calls` names them, worked out the first time they're asked for.
+    named: OnceLock<Vec<super::call_times::Program>>,
     device: ComPtr<Device>,
 }
 
@@ -306,12 +308,32 @@ impl PipelineState {
             root_signature: None,
             name: Arc::default(),
             bound_once: AtomicBool::new(false),
+            named: OnceLock::new(),
             device,
         }
     }
 }
 
 impl PipelineState {
+    /// Its programs as `gpu.time_calls` names them, worked out once: from what it was made of, or for one built at
+    /// creation, from its build once that's made (nothing until then).
+    pub fn programs_named(&self) -> &[super::call_times::Program] {
+        if let Some(named) = self.named.get() {
+            return named;
+        }
+        let named: Vec<super::call_times::Program> = match &self.recipe {
+            Some(r) => r.programs().iter().map(|s| super::call_times::Program::of(&s.native.code)).collect(),
+            None => match self.built.get().and_then(|b| b.try_get()) {
+                Some(Ok(built)) => match &built.programs {
+                    Programs::Compute { program, .. } => vec![program.code.program],
+                    Programs::Graphics(stages) => stages.iter().map(|(_, p)| p.code.program).collect(),
+                },
+                _ => return &[],
+            },
+        };
+        self.named.get_or_init(|| named)
+    }
+
     /// What each of its root signature's parameters spans as a descriptor table; nothing without one.
     pub fn table_spans(&self) -> &[Option<TableSpan>] {
         self.root_signature.as_ref().map_or(&[], |r| &r.inner.tables)
@@ -685,6 +707,7 @@ unsafe fn make(
         root_signature,
         name: Arc::default(),
         bound_once: AtomicBool::new(false),
+        named: OnceLock::new(),
         device,
     };
     // SAFETY: the caller's contract.

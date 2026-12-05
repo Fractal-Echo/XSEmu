@@ -90,19 +90,33 @@ pub struct Roots {
     pub sampler_heap: u64,
 }
 
-/// User SGPRs a stage's hardware loads; the driver spills root layout dwords past them into a table
-/// in memory, which the Core doesn't make yet.
+/// User SGPRs a stage's hardware loads. A compute program's layout dwords past them are spilled ([`SPILL_FROM`]).
 pub fn user_registers(stage: HwStage) -> u32 {
     if stage == HwStage::Cs { 16 } else { MAX_USER_SGPRS }
 }
 
-/// A program's user SGPRs, `b0`'s dwords, from the root arguments its layout names: constants as
-/// set, a root descriptor's 64-bit address as two dwords, a table's or a dynamic heap's 32-bit
-/// address (shader-visible heaps are below 4 GiB). `Err` with the user-data dword a layout entry
-/// needs past the stage's registers: the console spills those, and the Core doesn't yet.
-pub fn user_data(layout: &[RootParam], stage: HwStage, args: &RootArgs, roots: &Roots) -> Result<[u32; MAX_USER_SGPRS as usize], u32> {
-    let mut out = [0; MAX_USER_SGPRS as usize];
+/// The first user-data dword the console's driver spills for a compute program: it writes the layout's dwords from
+/// here on into a table in memory, dword `SPILL_FROM + k` at byte `4 * k`, and passes the table's address in user
+/// SGPRs 0 and 1, from which the program loads them.
+pub const SPILL_FROM: u32 = 16;
+
+/// A program's user data: its user SGPRs, and the dwords spilled to a table in memory, whose address goes in SGPRs 0
+/// and 1 (none for a layout within the stage's registers).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UserData {
+    pub sgprs: [u32; MAX_USER_SGPRS as usize],
+    pub spilled: Vec<u32>,
+}
+
+/// A program's user data, `b0`'s dwords, from the root arguments its layout names: constants as set, a root
+/// descriptor's 64-bit address as two dwords, a table's or a dynamic heap's 32-bit address (shader-visible heaps are
+/// below 4 GiB). A compute layout's dwords past the stage's registers are spilled ([`SPILL_FROM`]); `Err` says why a
+/// layout can't be bound: a graphics stage's past its registers, or a spilling compute layout that also puts a dword in
+/// SGPR 0 or 1, where the table's address goes.
+pub fn user_data(layout: &[RootParam], stage: HwStage, args: &RootArgs, roots: &Roots) -> Result<UserData, String> {
+    let mut out = UserData { sgprs: [0; MAX_USER_SGPRS as usize], spilled: Vec::new() };
     let registers = user_registers(stage);
+    let mut low = false;
     for p in layout {
         let mut held = [0u32; 2];
         let words: &[u32] = match (p.root, args.get(usize::from(p.slot))) {
@@ -126,12 +140,24 @@ pub fn user_data(layout: &[RootParam], stage: HwStage, args: &RootArgs, roots: &
             _ => continue,
         };
         for (k, &w) in words.iter().enumerate() {
+            let dword = u32::from(p.user_data) + k as u32;
             let sgpr = u32::from(stage.user_sgpr(p.user_data)) + k as u32;
-            if sgpr >= registers {
-                return Err(u32::from(p.user_data) + k as u32);
+            if sgpr < registers {
+                low |= sgpr < 2;
+                out.sgprs[sgpr as usize] = w;
+            } else if stage == HwStage::Cs {
+                let at = (dword - SPILL_FROM) as usize;
+                if out.spilled.len() <= at {
+                    out.spilled.resize(at + 1, 0);
+                }
+                out.spilled[at] = w;
+            } else {
+                return Err(format!("the program's root layout reaches user-data dword {dword}, past its stage's registers"));
             }
-            out[sgpr as usize] = w;
         }
+    }
+    if low && !out.spilled.is_empty() {
+        return Err("the program's root layout spills past user-data dword 15 and also puts a dword in SGPR 0 or 1, where the spilled table's address goes".into());
     }
     Ok(out)
 }
@@ -285,10 +311,11 @@ mod tests {
             param(RootType::StaticSampler, 0, 8, 3),
         ];
         let d = user_data(&layout, HwStage::Cs, &args, &roots).unwrap();
-        assert_eq!(d[..9], [6, 7, 8, 0x9abc_def0, 0x1234_5678, 0x2000_0040, 0x3000_0000, 0x3100_0000, 0]);
+        assert!(d.spilled.is_empty());
+        assert_eq!(d.sgprs[..9], [6, 7, 8, 0x9abc_def0, 0x1234_5678, 0x2000_0040, 0x3000_0000, 0x3100_0000, 0]);
 
         let merged = user_data(&layout[..1], HwStage::Gs, &args, &roots).unwrap();
-        assert_eq!(merged[8..11], [6, 7, 8], "merged stages take 8 system SGPRs first");
+        assert_eq!(merged.sgprs[8..11], [6, 7, 8], "merged stages take 8 system SGPRs first");
     }
 
     #[test]
@@ -365,12 +392,31 @@ mod tests {
     }
 
     #[test]
-    fn a_layout_past_the_stages_registers_is_refused_by_its_dword() {
+    fn a_compute_layout_past_the_registers_spills_from_dword_16() {
+        let mut args = RootArgs::default();
+        args.set_signature(1);
+        args.set_address(0, 0x0000_0012_3456_7000);
+        args.set_constants(1, 0, &[1, 2, 3, 4]);
+        let layout = [param(RootType::Descriptor, 2, 16, 0), param(RootType::Constants, 4, 20, 1)];
+        let d = user_data(&layout, HwStage::Cs, &args, &Roots::default()).unwrap();
+        assert_eq!(d.spilled, [0x3456_7000, 0x12, 0, 0, 1, 2, 3, 4], "dword 16 + k at k, a gap left 0");
+        assert_eq!(d.sgprs, [0; MAX_USER_SGPRS as usize], "SGPRs 0 and 1 take the table's address when it is made");
+    }
+
+    #[test]
+    fn a_layout_past_the_registers_that_cant_spill_is_refused() {
         let mut args = RootArgs::default();
         args.set_constants(0, 0, &[1; 4]);
-        let layout = [param(RootType::Constants, 4, 14, 0)];
-        assert_eq!(user_data(&layout, HwStage::Cs, &args, &Roots::default()), Err(16));
-        assert!(user_data(&layout, HwStage::Ps, &args, &Roots::default()).is_ok(), "graphics stages have 32");
+        args.set_constants(1, 0, &[1; 2]);
+        let past = [param(RootType::Constants, 4, 14, 0)];
+        assert!(user_data(&past, HwStage::Ps, &args, &Roots::default()).is_ok(), "graphics stages have 32");
+        let low = [param(RootType::Constants, 2, 0, 1), param(RootType::Constants, 4, 14, 0)];
+        assert!(user_data(&low, HwStage::Cs, &args, &Roots::default()).unwrap_err().contains("SGPR 0 or 1"));
+        let ok = [param(RootType::Constants, 2, 2, 1), param(RootType::Constants, 4, 14, 0)];
+        let d = user_data(&ok, HwStage::Cs, &args, &Roots::default()).unwrap();
+        assert_eq!((d.sgprs[2..4].to_vec(), d.sgprs[14..16].to_vec(), d.spilled), (vec![1, 1], vec![1, 1], vec![1, 1]));
+        let gs = [param(RootType::Constants, 4, 30, 0)];
+        assert!(user_data(&gs, HwStage::Gs, &args, &Roots::default()).unwrap_err().contains("dword 30"), "8 system SGPRs first");
     }
 
     #[test]

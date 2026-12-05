@@ -5,7 +5,10 @@
 //! (`Bindings::null_view`), which read 0 and drop writes, so no access waits behind a branch: branches in every load
 //! and store made programs the host's compiler took tens of seconds over. A page with a write view is read through
 //! it, never its read view: the dispatch may write it, so it stays in UNORDERED_ACCESS, where a read through an SRV
-//! is invalid. A read loads through both views, the one it doesn't use being the null one, and ORs them.
+//! is invalid. A read loads through both views, the one it doesn't use being the null one, and ORs them. The dwords of
+//! one access span at most two pages, and each dword takes its own page's: the first page's views are loaded four
+//! dwords at a time, the last page's (where the access runs over into it) a dword at a time; a dword the access
+//! doesn't read is 0.
 //!
 //! Scalar loads: `s_load_dword*` from an address in an SGPR pair, `s_buffer_load_dword*` from a V#'s range, each dword
 //! checked against it (bytes `num_records`, times the stride when it has one); a dword out of range, unmapped, or past
@@ -444,26 +447,33 @@ impl Ctx<'_, '_> {
         self.b.cmp(Pred::INe, page.uav, none)
     }
 
-    /// The dword at `address` (i64, dword-aligned) of title memory in `page`, or 0 where `read` is false or the page
-    /// is unmapped.
-    fn read_dword(&mut self, page: &Page, address: Value, read: Value, non_uniform: bool) -> Value {
+    /// `n` dwords of title memory through `page`'s views from `at` (its place in them) on, four to a load, each read
+    /// through the write view where the page has one and else through the read view; 0 where the page is unmapped. A
+    /// dword past the views reads 0, as D3D's raw buffers read out of range.
+    fn page_dwords(&mut self, page: &Page, at: Value, n: u32, width: u32, non_uniform: bool) -> Vec<Value> {
         let Memory { null_srv, null_uav, .. } = self.memory.expect("the prologue binds the directory of a program that reads memory");
-        let ok = self.b.bin(BinOp::And, read, page.mapped);
         let writable = self.writable(page);
-        let through_uav = self.b.bin(BinOp::And, ok, writable);
+        let through_uav = self.b.bin(BinOp::And, page.mapped, writable);
         let yes = self.b.module.i1(true);
         let read_only = self.b.bin(BinOp::Xor, writable, yes);
-        let through_srv = self.b.bin(BinOp::And, ok, read_only);
-        let at = self.in_page(page, address);
-        let mut value = None;
+        let through_srv = self.b.bin(BinOp::And, page.mapped, read_only);
+        let mut values: Vec<Option<Value>> = vec![None; n as usize];
         for (through, index, null, uav) in [(through_uav, page.uav, null_uav, true), (through_srv, page.srv, null_srv, false)] {
             let index = self.b.select(through, index, null);
             let view = self.heap_view(index, shape::RAW_BUFFER, uav, 0, non_uniform);
-            let v = self.raw_load(view, at, None, 1);
-            let v = self.b.extract_value(v, 0);
-            value = Some(value.map_or(v, |other| self.b.bin(BinOp::Or, other, v)));
+            for first in (0..n).step_by(width as usize) {
+                let count = (n - first).min(width);
+                let k = self.i32(i64::from(4 * first));
+                let place = self.b.bin(BinOp::Add, at, k);
+                let loaded = self.raw_load(view, place, None, (1u8 << count) - 1);
+                for c in 0..count {
+                    let v = self.b.extract_value(loaded, c);
+                    let slot = &mut values[(first + c) as usize];
+                    *slot = Some(slot.map_or(v, |other| self.b.bin(BinOp::Or, other, v)));
+                }
+            }
         }
-        value.expect("two views")
+        values.into_iter().map(|v| v.expect("two views")).collect()
     }
 
     /// The write view of `page` where `enable` holds and the page has one, for `f` to write through at `address`'s place;
@@ -535,15 +545,41 @@ impl Ctx<'_, '_> {
             .collect()
     }
 
-    /// `n` dwords from `address` (i64) on, dword `i` read where `read(i)` holds (an i1).
+    /// `n` dwords from `address` (i64) on, aligned down to a dword, dword `i` read where `read(i)` holds (an i1). They
+    /// span at most two pages, the first dword's and the last's, and each dword takes its own page's: the first page's
+    /// views are read four dwords to a load from the access's place, past the page's end where it runs over; the last
+    /// page's a dword to a load, each at its own place, since the access starts before the page and so, in its views,
+    /// before their start.
     fn read_dwords(&mut self, address: Value, n: u32, non_uniform: bool, mut read: impl FnMut(&mut Self, u32) -> Value) -> Vec<Value> {
-        let pages = self.dword_pages(address, n);
-        pages
+        let m = self.i64(!3);
+        let address = self.b.bin(BinOp::And, address, m);
+        let first = self.page(address);
+        let at = self.in_page(&first, address);
+        let mut values = self.page_dwords(&first, at, n, 4, non_uniform);
+        if !first.whole && n > 1 {
+            let k = self.i64(i64::from(4 * (n - 1)));
+            let end = self.b.bin(BinOp::Add, address, k);
+            let last = self.page(end);
+            let at = self.in_page(&last, address);
+            let page = self.i32(directory::PAGE_BYTES as i64);
+            let at = self.b.bin(BinOp::Sub, at, page);
+            let later = self.page_dwords(&last, at, n, 1, non_uniform);
+            let k = self.i32((directory::PAGE_BYTES - 1) as i64);
+            let low = self.b.cast(CastOp::Trunc, address, self.t.i32);
+            let low = self.b.bin(BinOp::And, low, k);
+            for (i, (v, later)) in values.iter_mut().zip(later).enumerate().skip(1) {
+                let k = self.i32(directory::PAGE_BYTES as i64 - 4 * i as i64);
+                let same = self.b.cmp(Pred::IUlt, low, k);
+                *v = self.b.select(same, *v, later);
+            }
+        }
+        let zero = self.i32(0);
+        values
             .into_iter()
             .enumerate()
-            .map(|(i, (page, a))| {
+            .map(|(i, v)| {
                 let r = read(self, i as u32);
-                self.read_dword(&page, a, r, non_uniform)
+                self.b.select(r, v, zero)
             })
             .collect()
     }

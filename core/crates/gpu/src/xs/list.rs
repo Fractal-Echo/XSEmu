@@ -426,8 +426,9 @@ impl Recorder {
     }
 
     /// What one translated program of `stage` gets bound now, from the compute or the graphics
-    /// root arguments: `b0`'s user SGPRs and `b1`. `Err` with the user-data dword the program's
-    /// layout needs past the stage's registers (the console spills those; the Core doesn't yet).
+    /// root arguments: `b0`'s user SGPRs and `b1`. A compute layout's dwords past the stage's
+    /// registers go into a table of the list's allocator, whose address SGPRs 0 and 1 take, as the
+    /// console's driver spills them ([`binder::SPILL_FROM`]). `Err` says why the layout can't be bound.
     pub fn bind(
         &self,
         compute: bool,
@@ -436,10 +437,20 @@ impl Recorder {
         heap_slots: &[u32],
         constant_tables: &[ConstantTable],
         spans: &[Option<TableSpan>],
-    ) -> Result<([u32; MAX_USER_SGPRS as usize], Bindings), u32> {
+    ) -> Result<([u32; MAX_USER_SGPRS as usize], Bindings), String> {
+        let _scope = owner_scope(Owner::GpuObjects);
         let r = self.lock();
         let args = if compute { &r.roots.compute } else { &r.roots.graphics };
-        let user = binder::user_data(layout, stage, args, &r.roots)?;
+        let binder::UserData { sgprs: mut user, spilled } = binder::user_data(layout, stage, args, &r.roots)?;
+        if !spilled.is_empty() {
+            let allocator = r.allocator.as_ref().ok_or("no allocator to spill the root layout's user data into")?;
+            let bytes = spilled.len() as u64 * 4;
+            let at = allocator.inner.allocate(bytes, 16).map_err(|e| format!("no allocator memory for the spilled user data: {e}"))?;
+            // SAFETY: `bytes` of the allocator's title memory at `at`, ours until the title resets it, after the GPU is done.
+            unsafe { std::ptr::copy_nonoverlapping(spilled.as_ptr(), at as *mut u32, spilled.len()) };
+            user[0] = at as u32;
+            user[1] = (at >> 32) as u32;
+        }
         let b = &self.device.inner.bindless;
         let mut bindings =
             binder::bindings(args, &r.roots, layout, constant_tables, &b.bindings(), |a| b.resolve(a), |a| b.resolve_sampler(a));
@@ -501,6 +512,26 @@ impl Recorder {
         &self,
         issue: impl FnOnce(&ID3D12GraphicsCommandList, [u32; 3]) -> super::call_times::Shape,
     ) -> Result<(), (Hresult, String)> {
+        let r = self.dispatch_bound(issue);
+        self.note_dropped(super::call_times::Kind::Dispatch, &r);
+        r
+    }
+
+    /// Under `gpu.time_calls`, a draw or dispatch of the pipeline set that didn't record, by its programs and why.
+    fn note_dropped(&self, kind: super::call_times::Kind, r: &Result<(), (Hresult, String)>) {
+        let Err((_, why)) = r else { return };
+        if !super::call_times::on() {
+            return;
+        }
+        let _scope = owner_scope(Owner::GpuObjects);
+        let Some(pipeline) = self.lock().pipeline.clone() else { return };
+        super::call_times::dropped(super::call_times::Call::new(kind, pipeline.inner.programs_named().iter().copied()), why);
+    }
+
+    fn dispatch_bound(
+        &self,
+        issue: impl FnOnce(&ID3D12GraphicsCommandList, [u32; 3]) -> super::call_times::Shape,
+    ) -> Result<(), (Hresult, String)> {
         let pipeline = {
             let r = self.lock();
             if r.current.is_none() {
@@ -517,9 +548,7 @@ impl Recorder {
         };
         let (user, mut bindings) = self
             .bind(true, &program.layout, HwStage::Cs, &program.heap_slots, &program.constant_tables, pso.table_spans())
-            .map_err(|dword| {
-                (E_NOTIMPL, format!("the program's root layout reaches user-data dword {dword}, past the compute stage's registers"))
-            })?;
+            .map_err(|why| (E_NOTIMPL, why))?;
         if let Some(k) = binder::unresolved_image_slot(&bindings, &program.heap_slots) {
             return Err((E_INVALIDARG, format!("the program reads images through root slot {k}, which names no shader-visible heap")));
         }
@@ -564,6 +593,18 @@ impl Recorder {
         mesh: bool,
         issue: impl FnOnce(&ID3D12GraphicsCommandList),
     ) -> Result<(), (Hresult, String)> {
+        let r = self.draw_bound(start_instance, first_vertex, mesh, issue);
+        self.note_dropped(if mesh { super::call_times::Kind::Mesh } else { super::call_times::Kind::Draw }, &r);
+        r
+    }
+
+    fn draw_bound(
+        &self,
+        start_instance: u32,
+        first_vertex: i32,
+        mesh: bool,
+        issue: impl FnOnce(&ID3D12GraphicsCommandList),
+    ) -> Result<(), (Hresult, String)> {
         let pipeline = {
             let r = self.lock();
             if r.current.is_none() {
@@ -589,10 +630,7 @@ impl Recorder {
         for (stage, program) in stages.iter() {
             let (user, bindings) = self
                 .bind(false, &program.layout, hardware(*stage), &program.heap_slots, &program.constant_tables, pipeline.inner.table_spans())
-                .map_err(|dword| {
-                    let name = stage.name();
-                    (E_NOTIMPL, format!("the {name} program's root layout reaches user-data dword {dword}, past its stage's registers"))
-                })?;
+                .map_err(|why| (E_NOTIMPL, format!("the {} program: {why}", stage.name())))?;
             if let Some(k) = binder::unresolved_image_slot(&bindings, &program.heap_slots) {
                 let name = stage.name();
                 return Err((
