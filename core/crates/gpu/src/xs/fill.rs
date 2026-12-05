@@ -342,11 +342,14 @@ impl Fills {
         // SAFETY: a valid fence.
         self.tiles.sweep(unsafe { host.fence.GetCompletedValue() });
         if !due.is_empty() {
+            let f0 = diag_faults();
             match host.fill(device, &due, &self.watched) {
                 Ok(()) => counted.textures = due.len() as u64,
                 Err(e) => eprintln!("xsemu-core: d3d12_xs: filling placed textures: {e}"),
             }
+            DIAG_FILL_FAULTS.fetch_add(diag_faults() - f0, std::sync::atomic::Ordering::Relaxed);
         }
+        diag_report();
         drop(counted);
         // SAFETY: a valid fence.
         (unsafe { host.fence.GetCompletedValue() } < host.value).then(|| (host.fence.clone(), host.value))
@@ -873,5 +876,30 @@ mod tests {
         let read: Vec<usize> = (0..copy.len()).filter(|&i| copy[i] == 7).collect();
         let want: Vec<usize> = (0x100..0x300).chain(2 * PAGE as usize..2 * PAGE as usize + 16).collect();
         assert_eq!(read, want, "the spans, merged where they overlap, and nothing past the end");
+    }
+}
+
+static DIAG_FILL_FAULTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DIAG_LAST: Mutex<Option<(std::time::Instant, u64)>> = Mutex::new(None);
+
+fn diag_faults() -> u64 {
+    use windows::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    let mut c = PROCESS_MEMORY_COUNTERS::default();
+    // SAFETY: this process's counters into `c`, of the size given.
+    let _ = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, size_of::<PROCESS_MEMORY_COUNTERS>() as u32) };
+    u64::from(c.PageFaultCount)
+}
+
+fn diag_report() {
+    let mut last = DIAG_LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let now = diag_faults();
+    match *last {
+        Some((at, before)) if at.elapsed().as_secs() >= 10 => {
+            let fills = DIAG_FILL_FAULTS.swap(0, std::sync::atomic::Ordering::Relaxed);
+            eprintln!("xsemu-core: fill diag: process faults {} in {} ms, {fills} of them in fills", now - before, at.elapsed().as_millis());
+            *last = Some((std::time::Instant::now(), now));
+        }
+        Some(_) => {}
+        None => *last = Some((std::time::Instant::now(), now)),
     }
 }
