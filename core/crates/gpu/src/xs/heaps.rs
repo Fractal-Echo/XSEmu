@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
-use xsemu_shader::binding::{Bindings, PLAIN_SAMPLERS, RESOURCE_STRIDE, SAMPLER_STRIDE, TABLES, UavFormats};
+use xsemu_shader::binding::{Bindings, KnownRun, PLAIN_SAMPLERS, RESOURCE_STRIDE, SAMPLER_STRIDE, TABLES, UavFormats};
 use xsemu_telemetry::alloc::owner_scope;
 use xsemu_telemetry::ranges::{Span, span};
 use xsemu_telemetry::{Charge, Domain, Owner, charge};
@@ -147,6 +147,15 @@ impl State {
         self.ranges.free(start, len);
         self.freed = true;
     }
+}
+
+/// A known run a recorded draw's or dispatch's `b1` holds ([`KnownRun`]): where its entry sits in upload memory, the
+/// range it covers and what the entry holds now.
+pub struct KnownCheck {
+    pub at: usize,
+    pub base: u64,
+    pub bytes: u64,
+    pub run: KnownRun,
 }
 
 /// The device's bindless heap and directory.
@@ -288,7 +297,7 @@ impl Bindless {
         let top_bytes = (TOP_ENTRIES * 4) as u64;
         let block_bytes = (BLOCKS * BLOCK_PAGES * size_of::<Entry>()) as u64;
         let remap_bytes = u64::from(REMAP_ENTRIES) * 4;
-        let resource_remap_bytes = u64::from(RESOURCE_REMAP_ENTRIES) * 4;
+        let resource_remap_bytes = u64::from(RESOURCE_REMAP_ENTRIES) * 8;
         let (top, blocks, remap) = (Upload::new(device, top_bytes)?, Upload::new(device, block_bytes)?, Upload::new(device, remap_bytes)?);
         let resource_remap = Upload::new(device, resource_remap_bytes)?;
         // SAFETY: each index is inside its buffer.
@@ -303,7 +312,7 @@ impl Bindless {
                 remap.write(i, NONE);
             }
             for i in 0..RESOURCE_REMAP_ENTRIES as usize {
-                resource_remap.write(i, NULL_PAIR);
+                resource_remap.write(i, [NULL_PAIR, NULL_PAIR + descriptors / 2]);
             }
         }
         let b = Bindless {
@@ -352,7 +361,7 @@ impl Bindless {
         b.structured(TOP, &b.top.buffer, TOP_ENTRIES as u32, 4);
         b.structured(DIRECTORY, &b.blocks.buffer, (BLOCKS * BLOCK_PAGES) as u32, size_of::<Entry>() as u32);
         b.structured(REMAP, &b.remap.buffer, REMAP_ENTRIES, 4);
-        b.structured(RESOURCE_REMAP, &b.resource_remap.buffer, RESOURCE_REMAP_ENTRIES, 4);
+        b.structured(RESOURCE_REMAP, &b.resource_remap.buffer, RESOURCE_REMAP_ENTRIES, 8);
         b.null_pair(NULL_PAIR);
         Ok(b)
     }
@@ -426,7 +435,7 @@ impl Bindless {
                     super::activity::slot_changed(s.kinds.remove(&i), None);
                     s.give_back(pair, 1);
                     // SAFETY: inside the resource remap.
-                    unsafe { self.resource_remap.write(i as usize, NULL_PAIR) };
+                    unsafe { self.resource_remap.write(i as usize, self.remap_pair(NULL_PAIR)) };
                 }
             }
             s.dependents.forget(start..start + t.bytes);
@@ -474,7 +483,7 @@ impl Bindless {
             directory_top: TOP,
             directory: DIRECTORY,
             sampler_remap: REMAP,
-            uav_offset: self.uav_offset,
+            null_write_view: NULL_PAIR + self.uav_offset,
             resource_remap: RESOURCE_REMAP,
             tables: [UNRESOLVED; TABLES],
             start_instance: 0,
@@ -483,6 +492,7 @@ impl Bindless {
             null_view: NULL_PAIR,
             reserved: [0; 2],
             vertex_buffers: [[0; 4]; xsemu_shader::binding::VERTEX_BUFFER_SLOTS as usize],
+            known_runs: Default::default(),
         }
     }
 
@@ -552,18 +562,15 @@ impl Bindless {
             whole = s.directory.map(address + at, len, srv, srv + 1, (o % VIEW_BYTES) as u32);
             at += len;
         }
-        self.write_pages(&mut s, address, at);
+        self.write_pages(&mut s);
         whole
     }
 
     pub fn unmap_pages(&self, address: u64, bytes: u64) {
         let _scope = owner_scope(Owner::GpuObjects);
         let mut s = self.lock();
-        for i in s.directory.unmap(address, bytes) {
-            // SAFETY: inside the blocks buffer.
-            unsafe { self.blocks.write(i, Entry::UNMAPPED) };
-        }
-        self.write_pages(&mut s, address, bytes);
+        s.directory.unmap(address, bytes);
+        self.write_pages(&mut s);
     }
 
     /// Makes `bytes` of `host` reachable by address from `address` on: raw views over it, at most
@@ -591,7 +598,7 @@ impl Bindless {
             let uav = if writable { srv + 1 } else { NONE };
             self.raw_views(host, at, len, srv, writable);
             let whole = s.directory.map(address + at, len, srv, uav, 0);
-            self.write_pages(&mut s, address + at, len);
+            self.write_pages(&mut s);
             if !whole {
                 eprintln!("xsemu-core: d3d12_xs: the GPU address directory is full; a buffer at {:#x} can't be made", address + at);
                 drop(s);
@@ -612,11 +619,8 @@ impl Bindless {
     pub fn unmap(&self, bound: Bound) {
         let _scope = owner_scope(Owner::GpuObjects);
         let mut s = self.lock();
-        for i in s.directory.unmap(bound.address, bound.bytes) {
-            // SAFETY: inside the blocks buffer.
-            unsafe { self.blocks.write(i, Entry::UNMAPPED) };
-        }
-        self.write_pages(&mut s, bound.address, bound.bytes);
+        s.directory.unmap(bound.address, bound.bytes);
+        self.write_pages(&mut s);
         super::activity::raw_views(-(bound.views.len() as i64));
         for v in bound.views {
             s.give_back(v, 2);
@@ -659,23 +663,24 @@ impl Bindless {
         }
     }
 
-    /// Copies the entries of `[address, address + bytes)` (and the top level, if it changed) to
-    /// the buffers the GPU reads.
-    fn write_pages(&self, s: &mut State, address: u64, bytes: u64) {
+    /// Copies the directory's entries that changed, last first, then the top level if it changed, to the buffers the
+    /// GPU reads.
+    fn write_pages(&self, s: &mut State) {
+        for i in s.directory.take_dirty() {
+            // SAFETY: inside the blocks buffer: the directory never hands out more than BLOCKS blocks.
+            unsafe { self.blocks.write(i, s.directory.entry(i)) };
+        }
         if s.directory.take_top_dirty() {
             for (i, b) in s.directory.top.iter().enumerate() {
                 // SAFETY: inside the top buffer.
                 unsafe { self.top.write(i, *b) };
             }
         }
-        let mut page = address & !(PAGE - 1);
-        while page < address + bytes {
-            if let Some(i) = s.directory.slot(page) {
-                // SAFETY: inside the blocks buffer: the directory never hands out more than BLOCKS blocks.
-                unsafe { self.blocks.write(i, s.directory.lookup(page)) };
-            }
-            page += PAGE;
-        }
+    }
+
+    /// A resource remap entry naming host pair `pair`: its read view and its write twin.
+    fn remap_pair(&self, pair: u32) -> [u32; 2] {
+        [pair, pair + self.uav_offset]
     }
 
     /// Brings the host descriptors of the console CBV/SRV/UAV slot at `address` up to date with
@@ -808,7 +813,7 @@ impl Bindless {
                 s.twin_views.remove(&index);
                 super::activity::slot_changed(s.kinds.remove(&index), None);
                 // SAFETY: inside the resource remap; the entry stops naming the pair before it's freed.
-                unsafe { self.resource_remap.write(index as usize, NULL_PAIR) };
+                unsafe { self.resource_remap.write(index as usize, self.remap_pair(NULL_PAIR)) };
                 s.give_back(pair, 1);
             }
             return None;
@@ -861,7 +866,7 @@ impl Bindless {
             *s.twin_writes.entry(index).or_default() += 1;
         }
         // SAFETY: inside the resource remap; written under the state lock, after the views it names are made.
-        unsafe { self.resource_remap.write(index as usize, pair) };
+        unsafe { self.resource_remap.write(index as usize, self.remap_pair(pair)) };
         found
     }
 
@@ -934,7 +939,7 @@ impl Bindless {
                 s.twin_views.remove(&i);
                 super::activity::slot_changed(s.kinds.remove(&i), None);
                 // SAFETY: inside the resource remap; the entry stops naming the pair before it's freed.
-                unsafe { self.resource_remap.write(i as usize, NULL_PAIR) };
+                unsafe { self.resource_remap.write(i as usize, self.remap_pair(NULL_PAIR)) };
                 s.give_back(pair, 1);
             }
         }
@@ -958,7 +963,7 @@ impl Bindless {
     #[cfg(test)]
     pub fn host_index(&self, index: u32) -> u32 {
         // SAFETY: inside the mapped resource remap.
-        unsafe { self.resource_remap.at.cast::<u32>().add(index as usize).read_unaligned() }
+        unsafe { self.resource_remap.at.cast::<u32>().add(2 * index as usize).read_unaligned() }
     }
 
     /// Takes every free index of the pool but `leave`, for a test of a full pool; give them back
@@ -1059,6 +1064,39 @@ impl Bindless {
     /// The directory entry a shader would read for `address`.
     pub fn lookup(&self, address: u64) -> Entry {
         self.lock().directory.lookup(address)
+    }
+
+    /// At a list's submit, after the sync: rewrites each of its known runs whose range the directory now holds
+    /// otherwise, with the run covering it now or, where none does, the null pair, named under `gpu.log_failures`.
+    pub fn recheck(&self, checks: &mut [KnownCheck]) {
+        if checks.is_empty() {
+            return;
+        }
+        let null = KnownRun { srv: NULL_PAIR, uav: NULL_PAIR + self.uav_offset, delta: 0, reserved: 0 };
+        let s = self.lock();
+        for c in checks {
+            let now = s.directory.run_covering(c.base, c.bytes).map_or(null, |(srv, uav, delta)| KnownRun { srv, uav, delta, reserved: 0 });
+            if now == c.run {
+                continue;
+            }
+            if now == null {
+                super::failures::failed(
+                    super::com::E_NOTIMPL,
+                    "ExecuteCommandLists (a known run of a recorded draw or dispatch is no longer one run: its V# reads null)",
+                    || format!("{:#x}+{:#x}", c.base, c.bytes),
+                );
+            }
+            // SAFETY: the entry's 16 bytes in the list's `b1`, in upload memory that lives until its allocator's reset,
+            // which the title may not do while the list can still run.
+            unsafe { (c.at as *mut [u32; 4]).write_unaligned([now.srv, now.uav, now.delta, now.reserved]) };
+            c.run = now;
+            super::activity::add(super::activity::Count::KnownRunsRewritten, 1);
+        }
+    }
+
+    /// [`Directory::run_covering`] on the directory as it is now.
+    pub fn run_covering(&self, address: u64, bytes: u64) -> Option<(u32, u32, u32)> {
+        self.lock().directory.run_covering(address, bytes)
     }
 
     pub fn gpu_handle(&self, index: u32) -> D3D12_GPU_DESCRIPTOR_HANDLE {

@@ -78,6 +78,8 @@ struct Page {
     srv: Value,
     uav: Value,
     offset: Value,
+    /// A known run's ([`Ctx::known_run`]): every address in it is at `offset` plus its low 32 bits, whatever its page.
+    whole: bool,
 }
 
 /// Whether a program reaches title memory, so its prologue binds `b1` and the directory.
@@ -295,7 +297,7 @@ impl Ctx<'_, '_> {
             let row = self.i32((dword / 4).into());
             let row = self.op_call("dx.op.cbufferLoadLegacy.i32", 59, ret, &[self.t.handle, self.t.i32], RO, &[b1, row]);
             let remap = self.b.extract_value(row, dword % 4);
-            self.heap_view(remap, shape::STRUCTURED_BUFFER, false, 4, false)
+            self.heap_view(remap, shape::STRUCTURED_BUFFER, false, 8, false)
         });
         let samplers = self.program.blocks.iter().flat_map(|b| &b.insts).any(|i| super::images::reads_sampler(i.op)).then(|| {
             let remap = self.b.extract_value(row, 2);
@@ -307,8 +309,7 @@ impl Ctx<'_, '_> {
             let row = self.op_call("dx.op.cbufferLoadLegacy.i32", 59, ret, &[self.t.handle, self.t.i32], RO, &[b1, row]);
             self.b.extract_value(row, dword % 4)
         };
-        let uav_offset = self.b.extract_value(row, 3);
-        let null_uav = self.b.bin(BinOp::Add, null_srv, uav_offset);
+        let null_uav = self.b.extract_value(row, 3);
         self.memory = Some(Memory { top, blocks, bindings: b1, remap, samplers, null_srv, null_uav });
     }
 
@@ -358,18 +359,22 @@ impl Ctx<'_, '_> {
         self.op_call("dx.op.annotateHandle", 216, self.t.handle, &[self.t.handle, props_ty], RN, &[h, props])
     }
 
-    /// The `ResourceDescriptorHeap` index of the write view whose read view is at `read`.
-    pub(super) fn write_view(&mut self, read: Value) -> Value {
-        let Memory { bindings, .. } = self.memory.expect("the prologue binds b1 in a program with images");
-        let ret = self.b.module.ty(Type::Struct(Some("dx.types.CBufRet.i32".into()), vec![self.t.i32; 4]));
-        let row = self.i32(0);
-        let row = self.op_call("dx.op.cbufferLoadLegacy.i32", 59, ret, &[self.t.handle, self.t.i32], RO, &[bindings, row]);
-        let offset = self.b.extract_value(row, 3);
-        self.b.bin(BinOp::Add, read, offset)
+    /// The `ResourceDescriptorHeap` index of the write view at remap position `at` (the entry's `.y`), read once per
+    /// wave.
+    pub(super) fn write_view(&mut self, at: Value) -> Value {
+        let Memory { remap, .. } = self.memory.expect("the prologue binds b1 in a program with images");
+        let remap = remap.expect("the prologue binds the resource remap in a program with images");
+        let four = self.i32(4);
+        let entry = self.raw_load(remap, at, Some(four), 1);
+        let entry = self.b.extract_value(entry, 0);
+        self.op_call("dx.op.waveReadLaneFirst.i32", 118, self.t.i32, &[self.t.i32], NU, &[entry])
     }
 
     /// The directory entry of the page holding `address` (i64).
     fn page(&mut self, address: Value) -> Page {
+        if let Some(k) = self.known_run {
+            return self.known_run_page(k);
+        }
         let Memory { top, blocks, .. } = self.memory.expect("the prologue binds the directory of a program that reads memory");
         let limit = self.i64(1 << 47);
         let inside = self.b.cmp(Pred::IUlt, address, limit);
@@ -396,7 +401,17 @@ impl Ctx<'_, '_> {
         let has_view = self.b.cmp(Pred::INe, srv, none);
         let mapped = self.b.bin(BinOp::And, inside, has_block);
         let mapped = self.b.bin(BinOp::And, mapped, has_view);
-        Page { mapped, srv, uav, offset }
+        Page { mapped, srv, uav, offset, whole: false }
+    }
+
+    /// `Bindings::known_runs` entry `k` as the page every address of the current access is in.
+    fn known_run_page(&mut self, k: u8) -> Page {
+        let Memory { bindings, .. } = self.memory.expect("the prologue binds b1 in a program that reads memory");
+        let ret = self.b.module.ty(Type::Struct(Some("dx.types.CBufRet.i32".into()), vec![self.t.i32; 4]));
+        let row = self.i32((Bindings::KNOWN_RUNS_DWORD / 4 + u32::from(k)).into());
+        let row = self.op_call("dx.op.cbufferLoadLegacy.i32", 59, ret, &[self.t.handle, self.t.i32], RO, &[bindings, row]);
+        let (srv, uav, offset) = (self.b.extract_value(row, 0), self.b.extract_value(row, 1), self.b.extract_value(row, 2));
+        Page { mapped: self.b.module.i1(true), srv, uav, offset, whole: true }
     }
 
     /// Runs `f` where `ok` holds (an i1), and gives its value there and 0 elsewhere.
@@ -416,6 +431,9 @@ impl Ctx<'_, '_> {
     /// Where `address` (i64) is in its page's views.
     fn in_page(&mut self, page: &Page, address: Value) -> Value {
         let low = self.b.cast(CastOp::Trunc, address, self.t.i32);
+        if page.whole {
+            return self.b.bin(BinOp::Add, page.offset, low);
+        }
         let m = self.i32((directory::PAGE_BYTES - 1) as i64);
         let low = self.b.bin(BinOp::And, low, m);
         self.b.bin(BinOp::Add, page.offset, low)
@@ -475,6 +493,15 @@ impl Ctx<'_, '_> {
         let m = self.i64(!3);
         let address = self.b.bin(BinOp::And, address, m);
         let first = self.page(address);
+        if first.whole {
+            return (0..n)
+                .map(|i| {
+                    let k = self.i64(i64::from(4 * i));
+                    let a = self.b.bin(BinOp::Add, address, k);
+                    (Page { ..first }, a)
+                })
+                .collect();
+        }
         let last = if n > 1 {
             let k = self.i64(i64::from(4 * (n - 1)));
             let a = self.b.bin(BinOp::Add, address, k);
@@ -498,9 +525,10 @@ impl Ctx<'_, '_> {
                             srv: self.b.select(same, first.srv, last.srv),
                             uav: self.b.select(same, first.uav, last.uav),
                             offset: self.b.select(same, first.offset, last.offset),
+                            whole: false,
                         }
                     }
-                    _ => Page { mapped: first.mapped, srv: first.srv, uav: first.uav, offset: first.offset },
+                    _ => Page { ..first },
                 };
                 (page, a)
             })
