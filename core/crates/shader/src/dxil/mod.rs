@@ -9,6 +9,7 @@ pub mod entry;
 pub mod md5;
 pub mod mesh;
 pub mod module;
+mod reads;
 mod simplify;
 
 #[cfg(test)]
