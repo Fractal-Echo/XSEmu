@@ -38,8 +38,8 @@
 //! gathers, at the store's slot, the write view's four texels in the shader as a bilinear sample's at level 0 would
 //! read them, with the S#'s addressing, border colour and comparison. The host gathers from the view's first level
 //! only, so a gather whose level is the constant 0 ([`level_is_zero`]) is lowered as the host's gather, and one at
-//! another level loads the same four texels from the read view's level nearest it ([`gather_mip`]), with the S#'s
-//! addressing, border colour and comparison, as a store's gather does from its write view.
+//! another level loads the same four texels from the read view's level nearest it ([`gather_mip`]), moved by its texel
+//! offsets, with the S#'s addressing, border colour and comparison, as a store's gather does from its write view.
 //! `image_get_resinfo` reads no view: it works the size out from the T#'s own fields in SGPRs ([`resinfo`]), and
 //! `image_get_lod` reads none either: it works the level out in the shader from the quad's derivatives, the T#'s size
 //! and the S#'s and T#'s clamps ([`lod_query`]). A view's
@@ -54,7 +54,7 @@
 //! the program also stores to, a compared sample with a bias or derivatives or one with texel offsets from one a store
 //! may reach through another descriptor, a gather from one it also stores to, a gather
 //! with texel offsets from one a store may reach through another descriptor, a gather of other than one channel, at a
-//! level other than the constant 0 of a cube, with texel offsets or from an image a store may reach, at a level from
+//! level other than the constant 0 of a cube or from an image a store may reach, at a level from
 //! derivatives or a bias, a sample with texel offsets, a compared
 //! sample with a bias or derivatives (shader model 6.8), a load beside
 //! a store through a T# at an SGPR offset, loads and stores of cube images and every access to a multisampled one, TFE
@@ -617,7 +617,7 @@ pub(super) fn lower(cx: &mut Ctx<'_, '_>, op: Op, m: &Mimg) -> Result<()> {
         at_level = !level_is_zero(cx, at.0, at.1);
     }
     let bound = cx.images.get(&(cx.cur, cx.index)).cloned().ok_or(Refusal::Form(op, "a T# the binding pass didn't place"))?;
-    if at_level && (cube || sampled.is_some_and(|s| s.offset) || bound.view != View::Read) {
+    if at_level && (cube || bound.view != View::Read) {
         return Err(Refusal::Form(op, GATHER_LEVEL_REFUSED));
     }
     let clamped = sampled.is_some_and(|s| s.clamp);
@@ -736,14 +736,16 @@ pub(super) fn lower(cx: &mut Ctx<'_, '_>, op: Op, m: &Mimg) -> Result<()> {
                         let word3 = word3.expect("a write view's T# word 3");
                         let filter = Filter::read(cx, m.ssamp);
                         let against = reference.filter(|_| compared).map(|r| Against::read(cx, m, r));
-                        gathered_loaded(cx, view, &filter, at, m.dim, channel, Texels::Written(word3), against.as_ref(), float)
+                        let texels = Texels::Written(word3);
+                        gathered_loaded(cx, view, &filter, at, m.dim, channel, texels, None, against.as_ref(), float)
                     }
                     _ if at_level => {
                         let filter = Filter::read(cx, m.ssamp);
                         let against = reference.filter(|_| compared).map(|r| Against::read(cx, m, r));
                         let mip = gather_mip(cx, view, address[coords]);
                         let word3 = cx.get(Slot::from(m.srsrc) + 3);
-                        gathered_loaded(cx, view, &filter, at, m.dim, channel, Texels::Level(mip, word3), against.as_ref(), float)
+                        let texels = Texels::Level(mip, word3);
+                        gathered_loaded(cx, view, &filter, at, m.dim, channel, texels, offsets, against.as_ref(), float)
                     }
                     (true, true) => never_or_compared(cx, m.ssamp, |cx| gathered(cx, view, sampler, at, offsets, channel, reference, true)),
                     (false, _) => gathered(cx, view, sampler, at, offsets, channel, None, float),
@@ -1364,9 +1366,9 @@ enum Texels {
     Level(Value, Value),
 }
 
-/// Why a gather at a level other than 0 is refused: a cube's, one with texel offsets, or one from an image a store may
-/// reach (a write view is one level).
-const GATHER_LEVEL_REFUSED: &str = "a gather at a level other than 0 of a cube, with texel offsets or from an image a store may reach";
+/// Why a gather at a level other than 0 is refused: a cube's, or one from an image a store may reach (a write view is
+/// one level).
+const GATHER_LEVEL_REFUSED: &str = "a gather at a level other than 0 of a cube or from an image a store may reach";
 
 /// The level of `view` a gather at level `lod` (f32) reads: `lod` rounded to the nearest level, clamped to the view's
 /// levels (a NaN to level 0).
@@ -1432,6 +1434,7 @@ fn gathered_loaded(
     dim: u8,
     channel: u32,
     texels: Texels,
+    offsets: Option<(Value, Value)>,
     compared: Option<&Against>,
     float: bool,
 ) -> Vec<Value> {
@@ -1440,7 +1443,7 @@ fn gathered_loaded(
         Texels::Written(_) => undef,
         Texels::Level(mip, _) => mip,
     };
-    let taps = taps(cx, view, f, true, c, dim, mip);
+    let taps = taps(cx, view, f, true, c, dim, mip, offsets);
     let border: Vec<Value> = border_colour(cx, f)
         .into_iter()
         .map(|b| if float { cx.bitcast(b, cx.t.i32) } else { cx.b.cast(CastOp::FPToSI, b, cx.t.i32) })
@@ -1920,10 +1923,11 @@ fn filtered(
     bilinear.into_iter().zip(point).map(|(a, b)| cx.b.select(linear, a, b)).collect()
 }
 
-/// The texels a sample at level 0 through `view` reads at the float coordinates `c` as `f` addresses them, point or
-/// bilinear: each one's coordinates (the layer last), whether it is inside the image where its mode has a border,
-/// and its weight where bilinear. In the order the reference interpreter sums them: the first axis outermost.
-#[allow(clippy::type_complexity)]
+/// The texels a sample through `view` reads at the float coordinates `c` as `f` addresses them, point or bilinear, at
+/// level `mip` (undefined for level 0 of a write view), moved by the texel offsets `offsets` where given: each one's
+/// coordinates (the layer last), whether it is inside the image where its mode has a border, and its weight where
+/// bilinear. In the order the reference interpreter sums them: the first axis outermost.
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
 fn taps(
     cx: &mut Ctx<'_, '_>,
     view: Value,
@@ -1932,6 +1936,7 @@ fn taps(
     c: &[Value],
     dim: u8,
     mip: Value,
+    offsets: Option<(Value, Value)>,
 ) -> Vec<(Vec<Value>, Option<Value>, Option<Value>)> {
     let (spatial, layer) = match dim {
         0 => (1, None),
@@ -1956,6 +1961,10 @@ fn taps(
             let one = cx.f32(1.0);
             let rest = cx.b.bin(BinOp::Sub, one, fraction);
             let i = cx.b.cast(CastOp::FPToSI, below, cx.t.i32);
+            let i = match offsets {
+                Some((x, y)) if d < 2 => cx.b.bin(BinOp::Add, i, if d == 0 { x } else { y }),
+                _ => i,
+            };
             let k = cx.i32(1);
             let next = cx.b.bin(BinOp::Add, i, k);
             vec![(i, Some(rest)), (next, Some(fraction))]
@@ -2028,7 +2037,7 @@ fn filtered_as(
     compared: Option<(&Against, Value)>,
 ) -> Vec<Value> {
     let undef = cx.b.module.undef(cx.t.i32);
-    let taps = taps(cx, view, f, linear, c, dim, undef);
+    let taps = taps(cx, view, f, linear, c, dim, undef, None);
     let border = border_colour(cx, f);
     let mut sum: Vec<Value> = Vec::new();
     for (at, inside, w) in taps {

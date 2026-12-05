@@ -4009,8 +4009,14 @@ fn image_cases() -> Vec<Case> {
             a.sop1("s_mov_b32", Sgpr(64 + k as u8), Literal(x));
         }
         a.image("image_gather4_l", 40, 50, 8, 64, 0x1, 1);
-        let dump: Vec<Operand> = (4..44).map(v).collect();
-        let floats = (4..44).map(|r| !(12..16).contains(&r)).collect();
+        a.v("v_mov_b32", 53, &[Literal(0x3F | 2 << 8)]);
+        a.v("v_mov_b32", 54, &[v(42)]);
+        a.v("v_mov_b32", 55, &[v(43)]);
+        a.v("v_mov_b32", 56, &[Literal(2.5f32.to_bits())]);
+        a.image("image_gather4_l_o", 44, 53, 8, 52, 0x1, 1);
+        a.image("image_gather4_l_o", 48, 53, 8, 64, 0x2, 1);
+        let dump: Vec<Operand> = (4..52).map(v).collect();
+        let floats = (4..52).map(|r| !(12..16).contains(&r)).collect();
         out.push(image_case(format!("image-gathers-{wave:?}"), wave, a.finish(), images, dump, floats));
 
         let images = vec![image(0, 56, 3, [4, 4, 12], false), image(1, 22, 3, [4, 4, 12], false)];
