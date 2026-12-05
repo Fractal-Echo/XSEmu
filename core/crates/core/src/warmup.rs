@@ -161,6 +161,8 @@ pub fn run(opts: &crate::cli::WarmUpOptions) -> std::process::ExitCode {
     use xsemu_gpu::xs::record::Record;
     use xsemu_gpu::xs::warm::{Built, Warmer};
     use xsemu_settings::Store;
+    use xsemu_telemetry::Owner;
+    use xsemu_telemetry::alloc::owner_scope;
     use xsemu_telemetry::sampler::{self, Sampler};
     use xsemu_telemetry::thread::{Role, spawn};
 
@@ -203,10 +205,12 @@ pub fn run(opts: &crate::cli::WarmUpOptions) -> std::process::ExitCode {
         Err(e) => return fail(1, e.to_string()),
     };
     let Some(id) = package.folder_id() else { return nothing("the package names no title id to keep a record under") };
+    let record_scope = owner_scope(Owner::GpuObjects);
     let record = match Record::read(&xsemu_gpu::xs::record::path(&sandbox, id)) {
         Ok(r) => r,
         Err(e) => return fail(1, format!("the pipeline record: {e}")),
     };
+    drop(record_scope);
     if record.pipelines.is_empty() {
         return nothing("the title has no pipeline record yet: one run of it records what it builds");
     }
@@ -257,6 +261,7 @@ pub fn run(opts: &crate::cli::WarmUpOptions) -> std::process::ExitCode {
             let (warmer, pipelines, counts, next, keys, cancel, said) =
                 (warmer.clone(), pipelines.clone(), counts.clone(), next.clone(), keys.clone(), cancel.clone(), said.clone());
             spawn(&format!("warm-up-{k}"), Role::ShaderCompile, move || {
+                let _scope = owner_scope(Owner::GpuObjects);
                 while !cancel.load(Ordering::Relaxed) {
                     let n = next.fetch_add(1, Ordering::Relaxed) as usize;
                     let Some(p) = pipelines.get(n) else { break };
@@ -267,13 +272,14 @@ pub fn run(opts: &crate::cli::WarmUpOptions) -> std::process::ExitCode {
                             let giant = t.dxil >= GIANT_DXIL;
                             counts.in_flight.fetch_add(1, Ordering::Relaxed);
                             counts.giants.fetch_add(u64::from(giant), Ordering::Relaxed);
-                            let built = warmer.compile(t);
+                            let built = warmer.compile(t, &cancel);
                             counts.giants.fetch_sub(u64::from(giant), Ordering::Relaxed);
                             counts.in_flight.fetch_sub(1, Ordering::Relaxed);
                             built.map(Some)
                         }
                     });
                     match outcome {
+                        Ok(Some(Built::Cancelled)) => break,
                         Ok(None) => counts.same.fetch_add(1, Ordering::Relaxed),
                         Ok(Some(Built::Kept)) => counts.kept.fetch_add(1, Ordering::Relaxed),
                         Ok(Some(Built::RaysOff)) => counts.rays_off.fetch_add(1, Ordering::Relaxed),

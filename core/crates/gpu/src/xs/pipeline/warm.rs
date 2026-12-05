@@ -7,7 +7,11 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
+
+use xsemu_telemetry::Owner;
+use xsemu_telemetry::alloc::owner_scope;
 
 use xsemu_shader::translate::Known;
 
@@ -31,6 +35,8 @@ pub enum Built {
     Compiled { ms: f64, dxil: usize },
     /// Its programs trace rays, and `gpu.raytracing` is off.
     RaysOff,
+    /// Not compiled: the warm-up was cancelled while it waited for memory.
+    Cancelled,
 }
 
 /// A translated pipeline's compile.
@@ -58,6 +64,7 @@ unsafe impl Sync for Warmer {}
 impl Warmer {
     /// A console device on `gpu` with `record`'s static samplers placed, and its programs.
     pub fn new(gpu: Arc<Gpu>, raytracing: bool, record: &Record) -> Result<Warmer, Hresult> {
+        let _scope = owner_scope(Owner::GpuObjects);
         let params = CreateDeviceParams { version: 0x0002_0004, ..Default::default() };
         let device = Device::new(gpu, params, raytracing, Edition::Marked)?;
         let samplers_placed = device.bindless.place_static_samplers(&record.samplers);
@@ -120,12 +127,17 @@ impl Warmer {
     }
 
     /// Compiles `t` unless the pipeline cache holds its compiled form, starting once the compile memory gate
-    /// ([`compile::admit`]) lets it.
-    pub fn compile(&self, t: Translated) -> Result<Built, String> {
+    /// ([`compile::admit`]) lets it, unless `cancelled` is set by then.
+    pub fn compile(&self, t: Translated, cancelled: &AtomicBool) -> Result<Built, String> {
         if pipeline_cache::has(&t.key) {
             return Ok(Built::Kept);
         }
-        let _admitted = compile::admit(t.dxil);
+        let Some(_admitted) = compile::admit_unless(t.dxil, || cancelled.load(Ordering::Relaxed)) else {
+            return Ok(Built::Cancelled);
+        };
+        if cancelled.load(Ordering::Relaxed) {
+            return Ok(Built::Cancelled);
+        }
         let started = Instant::now();
         (t.compile)(&self.device.inner).map_err(|(hr, why)| format!("{why} ({hr:#010x})"))?;
         Ok(Built::Compiled { ms: started.elapsed().as_secs_f64() * 1e3, dxil: t.dxil })
