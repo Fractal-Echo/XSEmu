@@ -584,6 +584,10 @@ fn diag_heaps(summaries: &[(usize, HANDLE, u64, u64)]) {
     let Some(&(i, h, _, _)) = summaries.iter().max_by_key(|s| s.3) else { return };
     let mut buckets = [(0u64, 0u64); 32];
     let mut free = (0u64, 0u64);
+    let mut sizes = std::collections::BTreeMap::new();
+    let mut small = std::collections::BTreeMap::new();
+    let mut samples: Vec<(u64, Vec<u8>)> = Vec::new();
+    let mut small_samples: Vec<(u64, Vec<u8>)> = Vec::new();
     let started = std::time::Instant::now();
     // SAFETY: walks a heap of this process while it is locked.
     unsafe {
@@ -597,6 +601,17 @@ fn diag_heaps(summaries: &[(usize, HANDLE, u64, u64)]) {
                 let b = (64 - size.max(1).leading_zeros() as usize).min(31);
                 buckets[b].0 += 1;
                 buckets[b].1 += size;
+                if size >= 512 << 10 && size < 2 << 20 {
+                    *sizes.entry(size).or_insert(0u64) += 1;
+                    if samples.len() < 6 && sizes[&size] % 97 == 1 {
+                        samples.push((size, std::slice::from_raw_parts(e.lpData as *const u8, 64).to_vec()));
+                    }
+                } else if (2048..4096).contains(&size) {
+                    *small.entry(size).or_insert(0u64) += 1;
+                    if small_samples.len() < 3 && small[&size] % 997 == 1 {
+                        small_samples.push((size, std::slice::from_raw_parts(e.lpData as *const u8, 64).to_vec()));
+                    }
+                }
             } else if e.wFlags == 0 {
                 free.0 += 1;
                 free.1 += size;
@@ -616,4 +631,18 @@ fn diag_heaps(summaries: &[(usize, HANDLE, u64, u64)]) {
         }
     }
     eprintln!("xsemu-core: {line}");
+    let top = |m: &std::collections::BTreeMap<u64, u64>| {
+        let mut v: Vec<(u64, u64)> = m.iter().map(|(&s, &n)| (n, s)).collect();
+        v.sort_unstable_by(|a, b| b.cmp(a));
+        v.iter().take(8).map(|(n, s)| format!("{s}x{n}")).collect::<Vec<_>>().join(" ")
+    };
+    eprintln!("xsemu-core: heaps diag: 0.5-2 MB sizes: {}; 2-4 KB sizes: {}", top(&sizes), top(&small));
+    let show = |v: &[u8]| -> String {
+        let hex: String = v.iter().map(|b| format!("{b:02x}")).collect();
+        let text: String = v.iter().map(|&b| if (0x20..0x7f).contains(&b) { b as char } else { '.' }).collect();
+        format!("{hex} |{text}|")
+    };
+    for (size, bytes) in samples.iter().chain(&small_samples) {
+        eprintln!("xsemu-core: heaps diag: sample {size}: {}", show(bytes));
+    }
 }
