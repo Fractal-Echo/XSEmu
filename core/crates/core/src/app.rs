@@ -166,6 +166,7 @@ fn main_loop(
     let label = if game.is_some() { "XSEmu Core" } else { "XSEmu Core harness" };
     let window = Window::open(opts.host_hwnd, label, store.get(store.key::<bool>("window.maximized").map_err(invalid)?))
         .map_err(|e| windows::core::Error::new(windows::Win32::Foundation::E_FAIL, e.to_string()))?;
+    xsemu_input::set_window(window.raw());
     send(protocol::hello(
         std::process::id(),
         env!("CARGO_PKG_VERSION"),
@@ -229,6 +230,7 @@ fn main_loop(
             let input: Key<u32> = store.key("input.gameinput").map_err(invalid)?;
             xsemu_input::set_mode(xsemu_input::Mode::from_choice(store.get(input)));
             xsemu_input::trace::set(store.get(store.key::<bool>("input.trace").map_err(invalid)?));
+            xsemu_input::set_background(store.get(store.key::<bool>("input.background").map_err(invalid)?));
             xsemu_input::set_title_thread(xsemu_kernel::start::ready_thread);
             let traps: Key<u32> = store.key("kernel.traps").map_err(invalid)?;
             let traps = xsemu_kernel::unimplemented::Mode::from_choice(store.get(traps));

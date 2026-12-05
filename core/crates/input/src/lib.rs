@@ -17,6 +17,11 @@
 //!
 //! In either mode, an input script (`script.rs`, played by `scripted.rs`) adds a gamepad and a
 //! keyboard of the Core's own that the title finds and reads as it does a real device's.
+//!
+//! The PC's GameInput sends a process input only while the process is in front, and the title's windows are the
+//! Core's own, never in front: the Core's window, or under `--host-hwnd` the launcher's that holds it, is. So the
+//! PC's GameInput gets background input while that window is in front ([`host_policy`]), and the title's own focus
+//! policy otherwise; with `input.background`, always.
 
 pub mod abi;
 #[cfg(windows)]
@@ -32,7 +37,7 @@ pub mod trace;
 pub use hub::prepare;
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, Ordering};
 
 use xsemu_settings::{Apply, Def, Kind};
 
@@ -53,7 +58,48 @@ pub const SETTINGS: &[Def] = &[
         kind: Kind::Bool { default: false },
         apply: Apply::Restart,
     },
+    Def {
+        id: "input.background",
+        group: "Input",
+        label: "Controllers in the background",
+        help: "Sends the PC's controllers to the title even while another window is in front. Off: only while the Core's window, or the launcher holding it, is in front.",
+        kind: Kind::Bool { default: false },
+        apply: Apply::Restart,
+    },
 ];
+
+/// GameInput's focus policy flag that sends a process input whatever window is in front.
+pub const ENABLE_BACKGROUND_INPUT: u32 = 0x40;
+
+/// The focus policy the PC's GameInput gets: the title's own, and background input while the window the title is
+/// shown in is in front, or always with `background`.
+pub fn host_policy(title: u32, in_front: bool, background: bool) -> u32 {
+    if in_front || background { title | ENABLE_BACKGROUND_INPUT } else { title }
+}
+
+static WINDOW: AtomicIsize = AtomicIsize::new(0);
+static BACKGROUND: AtomicBool = AtomicBool::new(false);
+
+/// Sets the window the title is shown in (the Core's, a child of the launcher's under `--host-hwnd`), whose top-level
+/// window being in front sends the PC's controllers to the title.
+pub fn set_window(hwnd: isize) {
+    WINDOW.store(hwnd, Ordering::Relaxed);
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn window() -> isize {
+    WINDOW.load(Ordering::Relaxed)
+}
+
+/// Sets `input.background`, before the title starts.
+pub fn set_background(on: bool) {
+    BACKGROUND.store(on, Ordering::Relaxed);
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn background() -> bool {
+    BACKGROUND.load(Ordering::Relaxed)
+}
 
 /// Whose GameInput answers the title (setting `input.gameinput`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -150,6 +196,16 @@ mod tests {
         assert_eq!(Mode::from_choice(1), Mode::Core);
         let Kind::Choice { options, default } = SETTINGS[0].kind else { panic!("a choice") };
         assert_eq!((options, Mode::from_choice(default)), (Mode::OPTIONS, Mode::Host), "the PC's by default");
+    }
+
+    #[test]
+    fn the_pcs_gameinput_gets_background_input_while_the_titles_window_is_in_front() {
+        assert_eq!(host_policy(0, false, false), 0, "the title's own, in the background");
+        assert_eq!(host_policy(0, true, false), ENABLE_BACKGROUND_INPUT);
+        assert_eq!(host_policy(0x2, true, false), 0x2 | ENABLE_BACKGROUND_INPUT, "keeping the title's flags");
+        assert_eq!(host_policy(0x2, false, true), 0x2 | ENABLE_BACKGROUND_INPUT, "always, with input.background");
+        let Some(Def { kind: Kind::Bool { default }, .. }) = SETTINGS.iter().find(|d| d.id == "input.background") else { panic!("a bool") };
+        assert!(!default);
     }
 
     #[test]
