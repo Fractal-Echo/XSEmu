@@ -742,7 +742,8 @@ pub fn unbacked() -> u64 {
 /// `VirtualProtect` needs before it changes them.
 pub fn back(address: u64, len: u64) {
     let (start, end) = (address / PAGE * PAGE, address.saturating_add(len));
-    for va in (start..end).step_by(PAGE as usize) {
+    let pages = sections::within(start, end - start).into_iter().flat_map(|v| (v.address..v.address + v.len).step_by(PAGE as usize));
+    for va in pages {
         let committed = if HOLDING.get() { commit_at(va) } else { CHANGING.outside(va, || commit_at(va)) };
         if let Some(Ok(Some(page))) = committed {
             watch::backed(page * PAGE, PAGE);
