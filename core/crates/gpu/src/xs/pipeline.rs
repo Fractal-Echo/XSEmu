@@ -430,9 +430,8 @@ impl PipelineState {
                         if shape.iter().any(|k| k.images_apart) { ", its images apart" } else { "" }
                     ),
                 };
-                failed_each(*hr, site, why, || {
-                    format!("{why}, built for {built_for}; each draw and dispatch that binds the pipeline is dropped")
-                });
+                let why = format!("{why}, built for {built_for}");
+                failed_each(*hr, site, &why, || format!("{why}; each draw and dispatch that binds the pipeline is dropped"));
             }
             built
         });
