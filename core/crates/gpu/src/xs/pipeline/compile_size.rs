@@ -27,6 +27,29 @@ fn compile_size() {
             }
             println!("  wave {:?}, layout {:?}, cross {kinds:?}", native.wave, xsemu_shader::translate::layout(&p));
         }
+        if std::env::var_os("XSEMU_SIZE_ORIGINS").is_some()
+            && let Ok(p) = xsemu_shader::ir::Program::build(&native.code, native.stage, native.wave)
+        {
+            use xsemu_shader::translate::descriptors::{Origin, trace};
+            let sources = xsemu_shader::ir::sources::Sources::new(&p);
+            let mut kinds = std::collections::BTreeMap::new();
+            for (b, block) in p.blocks.iter().enumerate() {
+                for (i, inst) in block.insts.iter().enumerate() {
+                    let xsemu_shader::isa::Fields::Buf(buf) = &inst.fields else { continue };
+                    let kind = match trace(&sources, &native, b as u32, i, buf.srsrc, 4) {
+                        Origin::Indexed { root, soffset, address, .. } => {
+                            format!("indexed {root:?} soffset {:?} address {}", soffset, address.is_some())
+                        }
+                        Origin::Followed { loads, .. } => format!("followed {} loads", loads.len()),
+                        Origin::Other(s) => format!("other {s}"),
+                    };
+                    *kinds.entry(format!("{} {kind}", inst.op.name())).or_insert(0) += 1;
+                }
+            }
+            for (k, n) in kinds {
+                println!("  origin {n} x {k}");
+            }
+        }
         if let Ok(range) = std::env::var("XSEMU_SIZE_CFG") {
             let r: Vec<u32> = range.split(',').filter_map(|x| x.parse().ok()).collect();
             if let Ok(p) = xsemu_shader::ir::Program::build(&native.code, native.stage, native.wave) {
