@@ -147,7 +147,7 @@ mod tests {
 
     #[test]
     fn only_the_outermost_entry_on_a_thread_is_timed() {
-        std::thread::spawn(|| {
+        xsemu_telemetry::thread::spawn("cpu_times test", xsemu_telemetry::thread::Role::Other, || {
             set_on(true);
             let before = SUMS.calls[Call::Indirect as usize].load(Ordering::Relaxed);
             let draws = SUMS.calls[Call::Clear as usize].load(Ordering::Relaxed);
@@ -161,6 +161,7 @@ mod tests {
             let again = time(Call::Clear);
             assert!(again.0.is_some());
         })
+        .expect("a test thread")
         .join()
         .unwrap();
     }
