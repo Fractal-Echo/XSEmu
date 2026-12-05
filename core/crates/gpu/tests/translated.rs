@@ -37,8 +37,8 @@ fn run(warp: &Warp, translated: &Translated, case: &Case) -> Result<Drawn, Strin
     bound.tables[0] = 0;
     let vertex_buffers = case.vertex_buffers();
     let bound = if images.is_empty() { Bound::default() } else { bound };
-    let known_runs = case.known_runs();
-    let bound = Bound { vertex_buffers: &vertex_buffers, known_runs: &known_runs, ..bound };
+    let (known_runs, typed_views) = (case.known_runs(), case.typed_views());
+    let bound = Bound { vertex_buffers: &vertex_buffers, known_runs: &known_runs, typed_views: &typed_views, ..bound };
     match case.stage() {
         HwStage::Ps => {
             let attributes = case.pixel.as_ref().map(|p| p.attributes.clone()).unwrap_or_default();

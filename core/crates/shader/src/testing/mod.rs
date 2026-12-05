@@ -12,7 +12,7 @@ pub mod reference;
 #[cfg(test)]
 mod tests;
 
-use crate::binding::{KNOWN_RUNS, KnownRun};
+use crate::binding::{KNOWN_RUNS, KnownRun, TYPED_VIEWS, TypedView};
 use crate::container::native::{ComputeIo, PsInput, RootParam, RootType, Usage, VsInput, VsOutput};
 use crate::container::{HwStage, IndexEntry, NativeProgram, StageIo, Wave};
 use crate::ir::Program;
@@ -138,6 +138,8 @@ impl Image {
 pub const LDS_BYTES: u32 = 4096;
 /// Every case's VGPR allocation, which a relative move's index is checked against.
 pub const CASE_VGPRS: u16 = 256;
+/// A typed view's range and its V#'s GFX10 buffer format: base, bytes, format.
+pub type ViewRange = (u64, u64, u32);
 /// Where the image cases' table of T#s is, and their texels after it, 64 KiB an image.
 pub const IMAGE_TABLE: u64 = 0x4_0000_0000;
 pub const IMAGE_TEXELS: u64 = IMAGE_TABLE + 0x1_0000;
@@ -226,9 +228,10 @@ impl Case {
         self.memory.iter().any(|(at, _)| *at == IMAGE_TABLE)
     }
 
-    /// What a bind reads for `native` from the case's table: each traced V#'s word 3 at its place, and a known run
+    /// What a bind reads for `native` from the case's table: each traced V#'s word 3 at its place, a known run
     /// (`Bindings::known_runs` entry `k`, in place order) for each V# with a range ([`KnownRun::range`]), every range of
-    /// a case's memory being one run of the dispatch runner's packed pages.
+    /// a case's memory being one run of the dispatch runner's packed pages, and a typed view (`Bindings::typed_views`
+    /// entry `k`, in place order) for each V# one stands for ([`TypedView::range`]) over a range inside the case's memory.
     pub fn known(&self, native: &NativeProgram) -> Known {
         self.bound(native).0
     }
@@ -238,10 +241,16 @@ impl Case {
         self.bound(&self.native()).1
     }
 
-    fn bound(&self, native: &NativeProgram) -> (Known, Vec<(u64, u64)>) {
+    /// [`Case::known`]'s typed views, entry by entry.
+    pub fn typed_views(&self) -> Vec<ViewRange> {
+        self.bound(&self.native()).2
+    }
+
+    fn bound(&self, native: &NativeProgram) -> (Known, Vec<(u64, u64)>, Vec<ViewRange>) {
         let Some((_, table)) = self.memory.iter().find(|(at, _)| *at == IMAGE_TABLE) else { return Default::default() };
         let mut known = Known::default();
-        let mut runs = Vec::new();
+        let (mut runs, mut views) = (Vec::new(), Vec::new());
+        let inside = |(base, bytes): &(u64, u64)| self.memory.iter().any(|(at, m)| *at <= *base && base + bytes <= at + m.len() as u64);
         for p in buffer_places(native).unwrap_or_default().into_iter().filter(|p| p.param == 0) {
             let word = |i: usize| {
                 let at = p.offset as usize + 4 * i;
@@ -253,8 +262,12 @@ impl Case {
                 known.buffer_runs.push((p, runs.len() as u8));
                 runs.push(range);
             }
+            if let Some((base, bytes)) = TypedView::range(words).filter(|r| views.len() < TYPED_VIEWS as usize && inside(r)) {
+                known.buffer_views.push((p, views.len() as u8));
+                views.push((base, bytes, words[3] >> 12 & 0x7F));
+            }
         }
-        (known, runs)
+        (known, runs, views)
     }
 
     /// The console vertex program a pixel case is drawn with, if any: [`draw::console_cover`] or
@@ -1376,6 +1389,152 @@ fn format_cases() -> Vec<Case> {
     }
     out.extend(norm_cases());
     out.extend(typed_store_cases());
+    out.extend(typed_view_cases());
+    out
+}
+
+/// Typed loads and stores through V#s a bind reads from a table that typed views stand for (`binding::TypedView`): by
+/// index alone, in 8-, 16- and 32-bit formats of one, two and four channels, the last lanes past each V#'s records,
+/// DST_SEL picking channels, constants and a missing alpha, D16 loads into VGPRs holding a marker, a range across a
+/// page boundary, stores scattering channels, from halves and under a partial EXEC; and beside them V#s no view stands
+/// for or no access at their place lets one: one read at a VGPR offset as well, one at an immediate offset, a raw one.
+fn typed_view_cases() -> Vec<Case> {
+    use Operand::*;
+    let (s, v) = (Sgpr, Vgpr);
+    let identity = 4 | 5 << 3 | 6 << 6 | 7 << 9;
+    let mut r = generate::Rng::new(53);
+    let mut memory: Vec<u8> = (0..0x2000).map(|_| r.word() as u8).collect();
+    let mut floats: Vec<u32> = PACKED_FLOATS.to_vec();
+    while floats.len() < 256 {
+        let x = (r.word() % (1 << 24)) as f32 / (1 << 22) as f32 - 2.0;
+        floats.push(x.to_bits());
+    }
+    memory[..0x400].copy_from_slice(&floats.iter().flat_map(|f| f.to_le_bytes()).collect::<Vec<u8>>());
+    let mut halves: Vec<u16> = PACKED_HALVES.to_vec();
+    while halves.len() < 256 {
+        halves.push(r.word() as u16);
+    }
+    memory[0x1C00..0x1E00].copy_from_slice(&halves.iter().flat_map(|h| h.to_le_bytes()).collect::<Vec<u8>>());
+    let case = |name: &str, wave: Wave, vsharps: &[(u32, u32, u32, u32)], body: &dyn Fn(&mut Asm), dump: Vec<Operand>| {
+        let table: Vec<u8> = vsharps
+            .iter()
+            .flat_map(|&(at, stride, records, word3)| {
+                let a = RANGE_PAGE + u64::from(at);
+                [a as u32, (a >> 32) as u32 | stride << 16, records, word3]
+            })
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        let mut a = Asm::new();
+        a.sop1("s_mov_b32", s(2), s(0));
+        a.sop1("s_mov_b32", s(3), Literal((IMAGE_TABLE >> 32) as u32));
+        for k in 0..vsharps.len() as u8 {
+            a.smem("s_load_dwordx4", 8 + 4 * k, 2, 16 * i32::from(k), None);
+        }
+        a.inst(op("s_waitcnt"), Fields::Sopp { simm16: 0 });
+        a.v("v_lshlrev_b32", 1, &[Int(4), v(0)]);
+        a.v("v_lshlrev_b32", 2, &[Int(3), v(0)]);
+        a.sop1("s_mov_b32", s(4), Literal(RANGE_PAGE as u32));
+        a.sop1("s_mov_b32", s(5), Literal((RANGE_PAGE >> 32) as u32));
+        a.sop1("s_mov_b32", s(6), Literal(0x2000));
+        a.sop1("s_mov_b32", s(7), Literal(identity | 3 << 28));
+        body(&mut a);
+        Case {
+            name: format!("{name}-{}", wave.lanes()),
+            code: a.finish(),
+            pixel: None,
+            wave,
+            threads: 64,
+            groups: 1,
+            user_data: vec![IMAGE_TABLE as u32],
+            floats: vec![false; dump.len()],
+            dump,
+            memory: vec![(RANGE_PAGE, memory.clone()), (IMAGE_TABLE, table)],
+            images: Vec::new(),
+        }
+    };
+    let loads = [
+        (0x400, 4, 60, identity | 22 << 12),
+        (0x500, 4, 50, 6 | 5 << 3 | 4 << 6 | 1 << 9 | 56 << 12 | 1 << 28),
+        (0x600, 4, 64, identity | 57 << 12),
+        (0, 16, 30, identity | 77 << 12 | 1 << 28),
+        (0x700, 8, 40, 7 | 6 << 3 | 5 << 6 | 4 << 9 | 65 << 12),
+        (0x800, 4, 64, 4 | 5 << 3 | 7 << 9 | 61 << 12),
+        (0x902, 2, 50, identity | 13 << 12),
+        (0x980, 2, 60, identity | 12 << 12 | 1 << 28),
+    ];
+    let load_body = |a: &mut Asm| {
+        for r in [24, 25, 32] {
+            a.v("v_add_nc_u32", r, &[Literal(0xA5A5_0000 | u32::from(r) << 8), v(0)]);
+        }
+        for (name, vdata, srsrc) in [
+            ("buffer_load_format_xyzw", 8, 8),
+            ("buffer_load_format_xyzw", 12, 12),
+            ("buffer_load_format_xyzw", 16, 16),
+            ("buffer_load_format_xyzw", 20, 20),
+            ("buffer_load_format_d16_xyzw", 24, 24),
+            ("buffer_load_format_xyzw", 26, 28),
+            ("buffer_load_format_xy", 30, 32),
+            ("buffer_load_format_d16_hi_x", 32, 36),
+        ] {
+            a.buffer(name, vdata, 0, srsrc, Null, 0, true, false);
+        }
+    };
+    let stores = [
+        (0x1000, 4, 48, 6 | 5 << 3 | 4 << 6 | 7 << 9 | 56 << 12),
+        (0x1100, 16, 40, identity | 77 << 12 | 1 << 28),
+        (0x1400, 2, 60, identity | 13 << 12),
+        (0x1480, 4, 64, identity | 20 << 12 | 1 << 28),
+        (0x1600, 4, 64, identity | 57 << 12),
+        (0x1700, 8, 50, identity | 65 << 12),
+        (0x1900, 4, 64, identity | 22 << 12),
+        (0x1A00, 4, 60, 5 | 4 << 3 | 6 << 6 | 7 << 9 | 24 << 12 | 1 << 28),
+    ];
+    let store_body = |a: &mut Asm| {
+        a.buffer("buffer_load_dwordx4", 4, 1, 4, Null, 0, false, true);
+        a.sop1("s_mov_b32", s(40), Literal(0x1C00));
+        a.buffer("buffer_load_dwordx2", 12, 2, 4, Sgpr(40), 0, false, true);
+        for (name, vdata, srsrc) in [
+            ("buffer_store_format_xyzw", 4, 8),
+            ("buffer_store_format_xyzw", 4, 12),
+            ("buffer_store_format_x", 5, 16),
+            ("buffer_store_format_x", 6, 20),
+            ("buffer_store_format_xy", 4, 24),
+            ("buffer_store_format_d16_xyzw", 12, 28),
+        ] {
+            a.buffer(name, vdata, 0, srsrc, Null, 0, true, false);
+        }
+        a.sop1("s_mov_b64", s(42), ExecLo);
+        a.sop1("s_mov_b32", ExecLo, Literal(0x5555_5555));
+        a.sop1("s_mov_b32", ExecHi, Literal(0x0F0F_0F0F));
+        a.buffer("buffer_store_format_x", 7, 0, 32, Null, 0, true, false);
+        a.sop1("s_mov_b64", ExecLo, s(42));
+        a.buffer("buffer_store_format_xy", 4, 0, 36, Null, 0, true, false);
+    };
+    let apart = [
+        (0xA00, 4, 64, identity | 24 << 12),
+        (0xB00, 8, 33, identity | 63 << 12 | 1 << 28),
+        (0xC00, 2, 64, identity | 14 << 12),
+        (0xC80, 2, 64, identity | 7 << 12 | 1 << 28),
+        (0x400, 4, 60, identity | 22 << 12),
+        (0x500, 4, 50, identity | 56 << 12 | 3 << 28),
+        (0x600, 4, 64, identity | 57 << 12),
+    ];
+    let apart_body = |a: &mut Asm| {
+        a.buffer("buffer_load_format_xy", 8, 0, 8, Null, 0, true, false);
+        a.buffer("buffer_load_format_xyzw", 10, 0, 12, Null, 0, true, false);
+        a.buffer("buffer_load_format_xy", 14, 0, 16, Null, 0, true, false);
+        a.buffer("buffer_load_format_x", 16, 0, 20, Null, 0, true, false);
+        a.buffer("buffer_load_format_x", 17, 0, 24, Null, 0, true, false);
+        a.buffer("buffer_load_format_x", 18, 1, 24, Null, 0, false, true);
+        a.buffer("buffer_load_format_xyzw", 19, 0, 28, Null, 0, true, false);
+        a.buffer("buffer_load_format_xyzw", 23, 0, 32, Null, 4, true, false);
+    };
+    let mut out = Vec::new();
+    for wave in [Wave::W32, Wave::W64] {
+        out.push(case("typed-views-loads", wave, &loads, &load_body, (8..33).map(v).collect()));
+        out.push(case("typed-views-stores", wave, &stores, &store_body, (4..8).chain(12..14).map(v).collect()));
+        out.push(case("typed-views-apart", wave, &apart, &apart_body, (8..27).map(v).collect()));
+    }
     out
 }
 

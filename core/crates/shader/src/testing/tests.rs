@@ -1049,3 +1049,31 @@ fn the_op_cost_tally_counts_each_operation_and_its_instructions() {
     assert!(costs.iter().all(|c| c.lowered > 0) && costs.iter().any(|c| c.made > 0), "{costs:?}");
     assert!(costs.iter().all(|c| c.kept <= c.made) && costs.iter().any(|c| c.kept < c.made), "{costs:?}");
 }
+
+#[test]
+fn the_reference_reads_a_missing_alpha_as_one_inside_a_vsharps_records_and_0_past_them() {
+    let case = cases().into_iter().find(|c| c.name == "typed-views-loads-32").unwrap();
+    let f32_at = |at: usize| u32::from_le_bytes(case.memory[0].1[at..at + 4].try_into().unwrap());
+    assert_eq!(dump_of(&case, 0, 1)[..4], [f32_at(0x404), 0, 0, 1.0f32.to_bits()], "32 FLOAT: y and z 0, alpha 1.0");
+    assert_eq!(dump_of(&case, 0, 60)[..4], [0; 4], "past the records, alpha too");
+    let case = cases().into_iter().find(|c| c.name == "typed-views-apart-64").unwrap();
+    let u32_at = |at: usize| u32::from_le_bytes(case.memory[0].1[at..at + 4].try_into().unwrap());
+    assert_eq!(dump_of(&case, 0, 2)[2..6], [u32_at(0xB10), u32_at(0xB14), 0, 1], "32_32 SINT: z 0, alpha the integer 1");
+    assert_eq!(dump_of(&case, 0, 40)[2..6], [0; 4], "past the records, alpha too");
+}
+
+#[test]
+fn typed_views_take_the_accesses_by_index_alone_at_places_none_reads_otherwise() {
+    use crate::testing::accesses::descriptor_census;
+    for case in cases().into_iter().filter(|c| c.name.starts_with("typed-views-")) {
+        let native = case.native();
+        let known = case.known(&native);
+        let viewed: Vec<bool> =
+            descriptor_census(&native, None, &known).unwrap().iter().map(|a| a.parts.iter().any(|(p, _)| *p == "view")).collect();
+        let want = match case.name.strip_prefix("typed-views-").unwrap() {
+            n if n.starts_with("apart") => vec![true, true, true, true, false, false, false, false],
+            _ => vec![true; 8],
+        };
+        assert_eq!(viewed, want, "{}: {known:?}", case.name);
+    }
+}
