@@ -510,6 +510,7 @@ impl Recorder {
         };
         let mut known = binder::known(layout, args, static_tables, places, |at| bindless.heap_word(at), run);
         if known.buffer_word3.len() < places.len() {
+            let _scope = owner_scope(Owner::GpuObjects);
             for &place in places {
                 if let Some(why) = binder::unread(layout, args, static_tables, place, |at| bindless.heap_word(at)) {
                     say_unread(why);
