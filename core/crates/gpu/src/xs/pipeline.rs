@@ -689,7 +689,7 @@ unsafe fn create(
     let device = device_of(p)?;
     let named = format!("the compute shader (container {})", container_id(container));
     let refusal = |r: compute::Refused| (r.hr, format!("{named}: {}", r.why));
-    let shader = compute::parse(container).map_err(refusal)?;
+    let shader = pipeline_stats::parse(container, || compute::parse(container)).map_err(refusal)?;
     let native = compute::program_of(&shader, &[HwStage::Cs], "compute").map_err(refusal)?;
     let StageIo::Cs(io) = &native.io else { return Err((E_INVALIDARG, format!("{named}: the compute program has no dispatch settings"))) };
     let threads = io.threads;
@@ -973,7 +973,7 @@ unsafe fn create_graphics_from(
     };
     let shaders = containers
         .iter()
-        .map(|&(stage, container)| Ok((stage, compute::parse(container).map_err(named(stage))?)))
+        .map(|&(stage, container)| Ok((stage, pipeline_stats::parse(container, || compute::parse(container)).map_err(named(stage))?)))
         .collect::<Result<Vec<_>, Refusal>>()?;
     let natives = shaders
         .iter()

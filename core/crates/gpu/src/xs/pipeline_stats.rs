@@ -3,6 +3,8 @@
 //! totals, longest and spread, and the whole of each creation call, which runs on the title's thread that
 //! asked for it. Always on: a few clock reads per pipeline. Plain Rust.
 
+use std::collections::HashSet;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -53,6 +55,8 @@ pub struct Stats {
     pub bound: AtomicU64,
     /// Each creation call, on the title's thread that made it.
     pub calls: Timed,
+    /// Of those calls' time: each shader container parsed into its program.
+    pub parses: Timed,
     /// Each program translated, from its container to signed DXIL.
     pub translations: Timed,
     /// Each host pipeline's driver compile.
@@ -78,6 +82,7 @@ pub static STATS: Stats = Stats {
     refused: AtomicU64::new(0),
     bound: AtomicU64::new(0),
     calls: Timed::new(),
+    parses: Timed::new(),
     translations: Timed::new(),
     compiles: Timed::new(),
     waits: Timed::new(),
@@ -88,6 +93,17 @@ pub static STATS: Stats = Stats {
     rays_off: AtomicU64::new(0),
     rays_skipped: AtomicU64::new(0),
 };
+
+/// The distinct shader containers creation calls parsed, by the hash each carries.
+static CONTAINERS: Mutex<Option<HashSet<[u8; 16]>>> = Mutex::new(None);
+
+/// `container` parsed into its program by `parse`, the time added to the parses and the container to those seen.
+pub fn parse<T>(container: &[u8], parse: impl FnOnce() -> T) -> T {
+    if let Some(id) = container.get(4..20).and_then(|h| <[u8; 16]>::try_from(h).ok()) {
+        CONTAINERS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashSet::new).insert(id);
+    }
+    time(&STATS.parses, parse)
+}
 
 /// One creation call, timed from `start` until it is dropped; counted as made once `made` is called, else refused.
 pub struct Call {
@@ -158,6 +174,11 @@ pub fn status() -> Vec<String> {
             s.bound.load(Ordering::Relaxed),
             s.refused.load(Ordering::Relaxed),
             s.calls.describe()
+        ),
+        format!(
+            "pipelines: container parses in creation calls {}, {} distinct containers",
+            s.parses.describe(),
+            CONTAINERS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, HashSet::len)
         ),
         format!("pipelines: translations {}", s.translations.describe()),
         format!("pipelines: driver compiles {}", s.compiles.describe()),
