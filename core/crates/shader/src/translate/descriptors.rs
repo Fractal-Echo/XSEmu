@@ -208,11 +208,13 @@ fn walk(sources: &Sources, block: BlockId, index: usize, reg: u8) -> Result<Walk
         }
         seen.push(at);
         let (block, index, holder) = at;
-        let reg = match holder {
-            Holder::Sgpr(r) => Reg::S(r),
-            Holder::Lane(v, _) => Reg::V(v),
+        let definitions = match holder {
+            Holder::Sgpr(r) => sources.definitions(block, index, Reg::S(r)),
+            Holder::Lane(v, l) => {
+                sources.part_definitions(block, index, Reg::V(v), l, |b, i| !matches!(moved_from(sources, (b, i), holder), Ok(Step::Past)))
+            }
         };
-        let Some(definitions) = sources.definitions(block, index, reg) else {
+        let Some(definitions) = definitions else {
             return Err("definitions past the walk's limit".into());
         };
         for s in definitions {
