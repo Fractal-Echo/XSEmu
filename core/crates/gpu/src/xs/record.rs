@@ -10,7 +10,7 @@
 //! places the samplers it holds and records nothing. Nothing leaves the PC. Plain Rust.
 //!
 //! ```text
-//! file   "XPR1", then frames
+//! file   "XPR2", then frames
 //! frame  u8 kind, u32 payload length, payload, the first 8 bytes of the MD5 of kind, length and payload
 //!        1 program:  the program as `codec.rs` writes it, its parameter links (u8 some, pairs), its attributes, its name,
 //!                    u8 whether it traces rays
@@ -38,7 +38,7 @@ use super::graphics::{Blend, Bytecode, DepthStencil, Face, Graphics, Rasterizer,
 
 mod codec;
 
-const MAGIC: &[u8; 4] = b"XPR1";
+const MAGIC: &[u8; 4] = b"XPR2";
 const PROGRAM: u8 = 1;
 const PIPELINE: u8 = 2;
 const SAMPLER: u8 = 3;

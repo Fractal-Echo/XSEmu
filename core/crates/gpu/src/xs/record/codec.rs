@@ -435,7 +435,7 @@ fn read_place(r: &mut Reader<'_>) -> Option<BufferPlace> {
 
 /// Writes `k`.
 pub fn known(w: &mut Writer, k: &Known) {
-    let Known { buffer_word3, buffer_runs, images_apart } = k;
+    let Known { buffer_word3, buffer_runs, buffer_guarded, images_apart } = k;
     w.list(buffer_word3, |w, (p, word)| {
         place(w, p);
         w.u32(*word);
@@ -444,6 +444,7 @@ pub fn known(w: &mut Writer, k: &Known) {
         place(w, p);
         w.u8(*run);
     });
+    w.list(buffer_guarded, place);
     w.bool(*images_apart);
 }
 
@@ -452,6 +453,7 @@ pub fn read_known(r: &mut Reader<'_>) -> Option<Known> {
     Some(Known {
         buffer_word3: r.list(12, |r| Some((read_place(r)?, r.u32()?)))?,
         buffer_runs: r.list(9, |r| Some((read_place(r)?, r.u8()?)))?,
+        buffer_guarded: r.list(8, read_place)?,
         images_apart: r.bool()?,
     })
 }
@@ -543,6 +545,7 @@ mod tests {
         let k = Known {
             buffer_word3: vec![(BufferPlace { param: 2, offset: 16 }, 0x3004_DFAC)],
             buffer_runs: vec![(BufferPlace { param: 1, offset: 0 }, 3)],
+            buffer_guarded: vec![BufferPlace { param: 3, offset: 32 }],
             images_apart: true,
         };
         let mut w = Writer::default();
