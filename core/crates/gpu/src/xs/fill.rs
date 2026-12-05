@@ -896,13 +896,57 @@ fn diag_report() {
     match *last {
         Some((at, before)) if at.elapsed().as_secs() >= 10 => {
             let fills = DIAG_FILL_FAULTS.swap(0, std::sync::atomic::Ordering::Relaxed);
-            eprintln!("xsemu-core: fill diag: process faults {} in {} ms, {fills} of them in fills", now - before, at.elapsed().as_millis());
+            let av = DIAG_AV.swap(0, std::sync::atomic::Ordering::Relaxed);
+            let guard = DIAG_GUARD.swap(0, std::sync::atomic::Ordering::Relaxed);
+            let st = &xsemu_memory::pages::STATS;
+            let remapped = st.mapped.load(std::sync::atomic::Ordering::Relaxed) + st.unmapped.load(std::sync::atomic::Ordering::Relaxed);
+            let pages = remapped - DIAG_REMAPPED.swap(remapped, std::sync::atomic::Ordering::Relaxed);
+            eprintln!(
+                "xsemu-core: fill diag: process faults {} in {} ms, {fills} of them in fills; access violations {av}, guard pages {guard}; remapped pages {pages}",
+                now - before,
+                at.elapsed().as_millis()
+            );
             *last = Some((std::time::Instant::now(), now));
         }
         Some(_) => {}
         None => {
             *last = Some((std::time::Instant::now(), now));
             let _ = xsemu_telemetry::thread::spawn("diag.ws-watch", xsemu_telemetry::thread::Role::Telemetry, ws_watch);
+            // SAFETY: a handler that only counts, for the life of the process.
+            unsafe { windows::Win32::System::Diagnostics::Debug::AddVectoredExceptionHandler(1, Some(diag_count)) };
+        }
+    }
+}
+
+static DIAG_AV: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DIAG_GUARD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DIAG_REMAPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+unsafe extern "system" fn diag_count(info: *mut windows::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS) -> i32 {
+    // SAFETY: Windows hands the handler a valid record.
+    let code = unsafe { (*(*info).ExceptionRecord).ExceptionCode.0 } as u32;
+    match code {
+        0xC000_0005 => _ = DIAG_AV.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        0x8000_0001 => _ = DIAG_GUARD.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        _ => {}
+    }
+    0
+}
+
+fn thread_name(tid: u32) -> String {
+    use windows::Win32::System::Threading::{GetThreadDescription, OpenThread, THREAD_QUERY_LIMITED_INFORMATION};
+    // SAFETY: a thread of this process by id, its description read and freed.
+    unsafe {
+        let Ok(h) = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, false, tid) else { return format!("tid {tid}") };
+        let name = GetThreadDescription(h).ok().map(|p| {
+            let s = p.to_string().unwrap_or_default();
+            let _ = windows::Win32::Foundation::LocalFree(Some(windows::Win32::Foundation::HLOCAL(p.0.cast())));
+            s
+        });
+        let _ = windows::Win32::Foundation::CloseHandle(h);
+        match name {
+            Some(n) if !n.is_empty() => n,
+            _ => format!("tid {tid}"),
         }
     }
 }
@@ -938,20 +982,30 @@ fn region(at: usize) -> String {
 
 fn ws_watch() {
     use windows::Win32::System::ProcessStatus::{InitializeProcessForWsWatch, K32GetWsChangesEx, PSAPI_WS_WATCH_INFORMATION_EX};
+    use windows::Win32::System::Threading::{GetCurrentProcessId, OpenProcess, PROCESS_QUERY_INFORMATION, PROCESS_SET_INFORMATION, PROCESS_VM_READ};
+    // SAFETY: this process, by id.
+    let process = match unsafe { OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_SET_INFORMATION | PROCESS_VM_READ, false, GetCurrentProcessId()) } {
+        Ok(h) => h,
+        Err(e) => {
+            eprintln!("xsemu-core: ws diag: no handle: {e}");
+            return;
+        }
+    };
     // SAFETY: this process.
-    if let Err(e) = unsafe { InitializeProcessForWsWatch(GetCurrentProcess()) } {
+    if let Err(e) = unsafe { InitializeProcessForWsWatch(process) } {
         eprintln!("xsemu-core: ws diag: no watch: {e}");
         return;
     }
     let mut buf = vec![PSAPI_WS_WATCH_INFORMATION_EX::default(); 1 << 16];
     let mut counts: std::collections::HashMap<(String, String), u64> = std::collections::HashMap::new();
+    let mut threads: std::collections::HashMap<usize, u64> = std::collections::HashMap::new();
     let (mut seen, mut full, mut started) = (0u64, 0u64, std::time::Instant::now());
     let mut k = 0u64;
     loop {
         std::thread::sleep(std::time::Duration::from_millis(20));
         let mut cb = (buf.len() * size_of::<PSAPI_WS_WATCH_INFORMATION_EX>()) as u32;
         // SAFETY: `buf` holds `cb` bytes.
-        let mut ok = unsafe { K32GetWsChangesEx(GetCurrentProcess(), buf.as_mut_ptr(), &mut cb) }.as_bool();
+        let mut ok = unsafe { K32GetWsChangesEx(process, buf.as_mut_ptr(), &mut cb) }.as_bool();
         if !ok {
             // SAFETY: this thread's last error.
             let e = unsafe { windows::Win32::Foundation::GetLastError() }.0;
@@ -959,7 +1013,7 @@ fn ws_watch() {
                 buf.resize(cb as usize / size_of::<PSAPI_WS_WATCH_INFORMATION_EX>() * 2 + 1024, PSAPI_WS_WATCH_INFORMATION_EX::default());
                 let mut cb2 = (buf.len() * size_of::<PSAPI_WS_WATCH_INFORMATION_EX>()) as u32;
                 // SAFETY: `buf` holds `cb2` bytes.
-                ok = unsafe { K32GetWsChangesEx(GetCurrentProcess(), buf.as_mut_ptr(), &mut cb2) }.as_bool();
+                ok = unsafe { K32GetWsChangesEx(process, buf.as_mut_ptr(), &mut cb2) }.as_bool();
             }
             if !ok {
                 full += 1;
@@ -973,6 +1027,7 @@ fn ws_watch() {
             seen += 1;
             k += 1;
             if k.is_multiple_of(64) {
+                *threads.entry(r.FaultingThreadId).or_default() += 64;
                 let pc = r.BasicInfo.FaultingPc as usize;
                 let va = r.BasicInfo.FaultingVa as usize & !1;
                 let pc = region(pc);
@@ -988,6 +1043,11 @@ fn ws_watch() {
             eprintln!("xsemu-core: ws diag: {seen} faults in {} ms ({full} full drains)", started.elapsed().as_millis());
             for ((pc, va), n) in top.into_iter().take(12) {
                 eprintln!("xsemu-core: ws diag:   {n} at {pc} on {va}");
+            }
+            let mut by: Vec<_> = threads.drain().collect();
+            by.sort_by(|a, b| b.1.cmp(&a.1));
+            for (tid, n) in by.into_iter().take(6) {
+                eprintln!("xsemu-core: ws diag:   thread {n} by {}", thread_name(tid as u32));
             }
             (seen, full, started) = (0, 0, std::time::Instant::now());
         }
