@@ -12,6 +12,7 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QScopeGuard>
 #include <QSignalSpy>
 #include <QTcpServer>
 #include <QTcpSocket>
@@ -507,6 +508,35 @@ void TestRunnerCatalog::aBrokenInstalledVersionIsOfferedThePinAndNeverRepaired()
     const RunnerManager::Status newer = record(QStringLiteral("v1.2.0"));
     QCOMPARE(newer.state, RunnerManager::State::Installed);
     QVERIFY(!newer.mustUpdate);
+
+    // a broken latest release upstream is never offered to a healthy copy; a healthy one still is
+    FakeServer github;
+    const QByteArray api = qgetenv("XSEMU_GITHUB_API");
+    qputenv("XSEMU_GITHUB_API", github.url().adjusted(QUrl::RemovePath).toString().toUtf8());
+    const auto restore = qScopeGuard([api] { api.isEmpty() ? qunsetenv("XSEMU_GITHUB_API") : qputenv("XSEMU_GITHUB_API", api); });
+    const auto latest = [&](const QString& tag) {
+        github.body = QJsonDocument(QJsonObject{{QStringLiteral("tag_name"), tag},
+                                                {QStringLiteral("published_at"), QStringLiteral("2026-11-28T10:00:00Z")},
+                                                {QStringLiteral("assets"), QJsonArray{QJsonObject{{QStringLiteral("name"), QStringLiteral("mend.zip")},
+                                                                                                  {QStringLiteral("browser_download_url"), QStringLiteral("https://example.com/") + tag + QStringLiteral("/mend.zip")},
+                                                                                                  {QStringLiteral("state"), QStringLiteral("uploaded")},
+                                                                                                  {QStringLiteral("digest"), QStringLiteral("sha256:") + QString(64, QLatin1Char('b'))}}}}})
+                          .toJson();
+        QSignalSpy checked(&manager.updates(), &RunnerUpdate::finished);
+        if (!manager.checkForUpdates() || !checked.wait(10000))
+            return QString();
+        return manager.updates().entry(spec->id).version();
+    };
+    record(QStringLiteral("v1.1.0"));
+    QCOMPARE(latest(QStringLiteral("v2.0.0")), QStringLiteral("v2.0.0"));
+    const RunnerManager::Status skipped = manager.status(spec->id);
+    QCOMPARE(skipped.state, RunnerManager::State::Installed);
+    QVERIFY(skipped.updateVersion.isEmpty());
+    QCOMPARE(latest(QStringLiteral("v1.3.0")), QStringLiteral("v1.3.0"));
+    const RunnerManager::Status offered = manager.status(spec->id);
+    QCOMPARE(offered.state, RunnerManager::State::UpdateAvailable);
+    QCOMPARE(offered.updateVersion, QStringLiteral("v1.3.0"));
+    QVERIFY(offered.updateFromUpstream);
 }
 
 // clearOnVersionChange is emptied once per installed version, before its first run, and only what it
@@ -519,6 +549,22 @@ void TestRunnerCatalog::aVersionChangeEmptiesOnlyTheDeclaredFoldersAndNeverFollo
     QCOMPARE(spec.id, QStringLiteral("tidy"));
     const QDir dir(spec.dataDir());
     const QString elsewhere = m_dir.filePath(QStringLiteral("driver-cache"));
+#ifndef Q_OS_WIN
+    // a folder reached through a link in its path (the cache moved elsewhere) is left whole
+    {
+        RunnerSpec moved = spec;
+        moved.id = QStringLiteral("tidy-moved");
+        const QDir movedDir(moved.dataDir());
+        const QString shared = m_dir.filePath(QStringLiteral("shared-cache"));
+        writeFile(QDir(shared).filePath(QStringLiteral("shaders/x.bin")), "someone else's\n");
+        QVERIFY(movedDir.mkpath(QStringLiteral(".")));
+        QVERIFY(QFile::link(shared, movedDir.filePath(QStringLiteral("cache"))));
+        writeFile(movedDir.filePath(QStringLiteral("runner.json")), QJsonDocument(QJsonObject{{QStringLiteral("version"), QStringLiteral("v1.0.0")}}).toJson());
+        QVERIFY(moved.clearCachesOfOtherVersions().isEmpty());
+        QVERIFY(QFileInfo::exists(QDir(shared).filePath(QStringLiteral("shaders/x.bin"))));
+        QVERIFY(QFileInfo(movedDir.filePath(QStringLiteral("cache"))).isSymLink());
+    }
+#endif
     writeFile(QDir(elsewhere).filePath(QStringLiteral("kept.bin")), "not the runner's\n");
     writeFile(dir.filePath(QStringLiteral("cache/shaders/a/b.bin")), "old\n");
     writeFile(dir.filePath(QStringLiteral("cache/kept/c.bin")), "kept\n");

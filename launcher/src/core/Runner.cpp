@@ -342,6 +342,27 @@ QString RunnerSpec::writeConfig(const QList<QPair<QString, QString>>& values) co
     return {};
 }
 
+namespace {
+
+bool isLink(const QFileInfo& fi) { return fi.isSymLink() || fi.isJunction(); }
+
+// Deletes path and what is under it without going through a link: a link is removed, never what it
+// points at.
+bool removeTree(const QString& path)
+{
+    const QFileInfo fi(path);
+    if (isLink(fi))
+        return QFile::remove(path) || QDir().rmdir(path);
+    if (!fi.isDir())
+        return QFile::remove(path);
+    bool ok = true;
+    for (const QFileInfo& entry : QDir(path).entryInfoList(QDir::AllEntries | QDir::NoDotAndDotDot | QDir::Hidden | QDir::System))
+        ok = removeTree(entry.filePath()) && ok;
+    return QDir().rmdir(path) && ok;
+}
+
+} // namespace
+
 QString RunnerSpec::clearCachesOfOtherVersions() const
 {
     if (clearOnVersionChange.isEmpty())
@@ -358,15 +379,20 @@ QString RunnerSpec::clearCachesOfOtherVersions() const
     if (last.open(QIODevice::ReadOnly) && QString::fromUtf8(last.readAll()).trimmed() == version)
         return {};
     last.close();
-    const QList<QPair<QString, QString>> roots = {{QStringLiteral("runnerDir"), dataDir()}, {QStringLiteral("installDir"), installDir()}};
     for (const QString& folder : clearOnVersionChange) {
-        const QString path = QDir::cleanPath(expand(folder, roots));
+        const bool inInstall = folder.startsWith(QLatin1String("{installDir}/"));
+        QString path = inInstall ? installDir() : dataDir();
+        const QStringList parts = folder.mid(folder.indexOf(QLatin1Char('/')) + 1).split(QRegularExpression(QStringLiteral("[/\\\\]")), Qt::SkipEmptyParts);
+        // a folder reached through a link below the runner's own (a cache moved elsewhere) is left alone
+        bool throughLink = false;
+        for (int i = 0; i < parts.size() && !throughLink; ++i) {
+            path = QDir(path).filePath(parts.at(i));
+            throughLink = i + 1 < parts.size() && isLink(QFileInfo(path));
+        }
         const QFileInfo fi(path);
-        if (!fi.exists() && !fi.isSymLink())
+        if (throughLink || (!fi.exists() && !fi.isSymLink()))
             continue;
-        // a link is removed, never what it points at
-        const bool gone = fi.isSymLink() || fi.isJunction() || !fi.isDir() ? QFile::remove(path) : QDir(path).removeRecursively();
-        if (!gone)
+        if (!removeTree(path))
             return QStringLiteral("XSEmu Launcher could not empty %1 before the first run of %2 %3. Close anything that has files open in it and try again.")
                 .arg(QDir::toNativeSeparators(path), name, version);
     }
