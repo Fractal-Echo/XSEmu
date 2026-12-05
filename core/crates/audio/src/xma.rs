@@ -426,6 +426,23 @@ fn log2(v: usize) -> u32 {
 /// The rotations come from [`Rotations`], built once per subframe size, so
 /// a subframe costs no sines or cosines and no allocation.
 fn imdct_half(input: &[f32], out: &mut [f32], scale: f32) {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx") {
+        // SAFETY: the CPU has AVX.
+        return unsafe { imdct_half_avx(input, out, scale) };
+    }
+    imdct_half_with(input, out, scale)
+}
+
+/// [`imdct_half`] in AVX's lanes: the same operations in the same order, so the same bits.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx")]
+fn imdct_half_avx(input: &[f32], out: &mut [f32], scale: f32) {
+    imdct_half_with(input, out, scale)
+}
+
+#[inline(always)]
+fn imdct_half_with(input: &[f32], out: &mut [f32], scale: f32) {
     let n = input.len();
     let m = n / 2;
     let built;
@@ -529,9 +546,27 @@ impl Rotations {
 
     /// The butterfly stages of an in-place radix-2 forward DFT
     /// (`exp(-2πi nk/N)`) on points already in bit-reversed order.
+    #[inline(always)]
     fn butterflies(&self, re: &mut [f64], im: &mut [f64]) {
         let m = re.len().min(im.len());
         let mut len = 2;
+        if m >= 4 {
+            // The first two stages a block of four points at a time, the same arithmetic unrolled.
+            let (tr, ti) = (&self.twiddle_re[..3], &self.twiddle_im[..3]);
+            for (r, i) in re[..m].as_chunks_mut::<4>().0.iter_mut().zip(im[..m].as_chunks_mut::<4>().0) {
+                for (a, b) in [(0, 1), (2, 3)] {
+                    let (xr, xi) = (r[b] * tr[0] - i[b] * ti[0], r[b] * ti[0] + i[b] * tr[0]);
+                    (r[b], i[b]) = (r[a] - xr, i[a] - xi);
+                    (r[a], i[a]) = (r[a] + xr, i[a] + xi);
+                }
+                for (a, b, w) in [(0, 2, 1), (1, 3, 2)] {
+                    let (xr, xi) = (r[b] * tr[w] - i[b] * ti[w], r[b] * ti[w] + i[b] * tr[w]);
+                    (r[b], i[b]) = (r[a] - xr, i[a] - xi);
+                    (r[a], i[a]) = (r[a] + xr, i[a] + xi);
+                }
+            }
+            len = 8;
+        }
         while len <= m {
             let half = len / 2;
             let wr = &self.twiddle_re[half - 1..][..half];
@@ -550,11 +585,12 @@ impl Rotations {
 /// One block of butterflies: `a + w·b` into `a`, `a − w·b` into `b`.
 #[inline(always)]
 fn butterfly_block(are: &mut [f64], aim: &mut [f64], bre: &mut [f64], bim: &mut [f64], wr: &[f64], wi: &[f64]) {
-    let lanes = are.iter_mut().zip(aim).zip(bre.iter_mut().zip(bim)).zip(wr.iter().zip(wi));
-    for (((ar, ai), (br, bi)), (&cr, &ci)) in lanes {
-        let (tr, ti) = (*br * cr - *bi * ci, *br * ci + *bi * cr);
-        (*br, *bi) = (*ar - tr, *ai - ti);
-        (*ar, *ai) = (*ar + tr, *ai + ti);
+    let n = are.len();
+    let (aim, bre, bim, wr, wi) = (&mut aim[..n], &mut bre[..n], &mut bim[..n], &wr[..n], &wi[..n]);
+    for k in 0..n {
+        let (tr, ti) = (bre[k] * wr[k] - bim[k] * wi[k], bre[k] * wi[k] + bim[k] * wr[k]);
+        (bre[k], bim[k]) = (are[k] - tr, aim[k] - ti);
+        (are[k], aim[k]) = (are[k] + tr, aim[k] + ti);
     }
 }
 
@@ -751,15 +787,18 @@ impl Decoder {
                 self.ch[c].out = [0.0; FRAME_SAMPLES + FRAME_SAMPLES / 2];
             }
         }
-        out.reserve(FRAME_SAMPLES * self.channels);
+        let start = out.len();
+        out.resize(start + FRAME_SAMPLES * self.channels, 0);
+        let pcm = &mut out[start..];
         if self.channels == 2 {
-            for (&l, &r) in self.ch[0].out[..FRAME_SAMPLES].iter().zip(&self.ch[1].out[..FRAME_SAMPLES]) {
-                out.push(to_i16(l));
-                out.push(to_i16(r));
+            for ((pair, &l), &r) in
+                pcm.as_chunks_mut::<2>().0.iter_mut().zip(&self.ch[0].out[..FRAME_SAMPLES]).zip(&self.ch[1].out[..FRAME_SAMPLES])
+            {
+                *pair = [to_i16(l), to_i16(r)];
             }
         } else {
-            for &s in &self.ch[0].out[..FRAME_SAMPLES] {
-                out.push(to_i16(s));
+            for (o, &s) in pcm.iter_mut().zip(&self.ch[0].out[..FRAME_SAMPLES]) {
+                *o = to_i16(s);
             }
         }
         for c in 0..self.channels {
@@ -1283,13 +1322,63 @@ fn window_overlap(block: &mut [f32], window: &[f32]) {
     }
 }
 
+/// A sample to 16 bits, rounded half away from zero; inside 16 bits' range without `round`,
+/// which isn't an instruction before SSE4.1 and is a library call.
+#[inline(always)]
 fn to_i16(v: f32) -> i16 {
-    (v * 32768.0).round().clamp(-32768.0, 32767.0) as i16
+    let x = v * 32768.0;
+    if x.is_nan() || x.abs() >= 65536.0 {
+        return to_i16_rounded(x);
+    }
+    // Exact: `x` and its whole part are within 2^16, so their difference is too.
+    let whole = x as i32;
+    let rest = x - whole as f32;
+    let rounded = whole + i32::from(rest >= 0.5) - i32::from(rest <= -0.5);
+    rounded.clamp(-32768, 32767) as i16
+}
+
+fn to_i16_rounded(x: f32) -> i16 {
+    x.round().clamp(-32768.0, 32767.0) as i16
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// The AVX inverse transform gives the same bits as the baseline one.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn avx_imdct_matches_the_baseline_bit_for_bit() {
+        if !std::arch::is_x86_feature_detected!("avx") {
+            eprintln!("SKIPPED: no AVX");
+            return;
+        }
+        for n in [128usize, 256, 512] {
+            for seed in 0..8 {
+                let input = noise(n, seed);
+                let (mut want, mut got) = (vec![0f32; n], vec![0f32; n]);
+                imdct_half_with(&input, &mut want, 0.37);
+                // SAFETY: the CPU has AVX, checked above.
+                unsafe { imdct_half_avx(&input, &mut got, 0.37) };
+                assert!(want.iter().zip(&got).all(|(a, b)| a.to_bits() == b.to_bits()), "n {n}, seed {seed}");
+            }
+        }
+    }
+
+    /// The 16-bit conversion gives what rounding half away from zero and clamping gives, for
+    /// floats across the whole range, every half step's neighbours and the ones that aren't numbers.
+    #[test]
+    fn to_i16_rounds_as_round_does() {
+        let mut probes: Vec<f32> = (0..=u32::MAX / 4099).map(|i| f32::from_bits(i * 4099)).collect();
+        for half in -65537..=65537 {
+            let h = half as f32 / 2.0;
+            probes.extend([h, h.next_up(), h.next_down()].map(|x| x / 32768.0));
+        }
+        probes.extend([f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0, -0.0, 0.499_999_97 / 32768.0]);
+        for v in probes {
+            assert_eq!(to_i16(v), to_i16_rounded(v * 32768.0), "{v:e} ({:#x})", v.to_bits());
+        }
+    }
 
     /// A decoder resumed from another's carry goes on as that one would:
     /// the same overlap (to one 16-bit step) and block lengths, so the same
