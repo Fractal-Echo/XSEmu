@@ -1238,7 +1238,7 @@ mod resources {
             .collect();
         assert_eq!(device.inner.small.heaps(), 1, "64 textures of 512 bytes in one heap");
         // SAFETY: one of our resources.
-        let held = unsafe { crate::xs::com::downcast::<crate::xs::resource::Resource>(textures[0].as_raw()) }.unwrap().inner.host.clone();
+        let held = unsafe { crate::xs::com::downcast::<crate::xs::resource::Resource>(textures[0].as_raw()) }.unwrap().inner.host().clone();
         drop(textures);
         assert_eq!(device.inner.small.heaps(), 1, "a host texture still held elsewhere (a fill in flight) keeps its room");
         drop(held);
@@ -1684,6 +1684,53 @@ mod resources {
         // SAFETY: the region's committed pages.
         let got = unsafe { std::slice::from_raw_parts((region.base() + 0x1000) as *const u8, 0x1000) };
         assert!(got.iter().all(|&b| b == 0x5a));
+    }
+
+    /// A buffer placed on title memory has no host buffer of its own until a command needs one: a copy into it goes to
+    /// the chunk's buffer at its offset, and a transition that changes its host state places its own buffer, after which
+    /// copies use that one. Both land in the title's memory.
+    #[test]
+    fn a_buffer_placed_on_title_memory_gets_a_host_buffer_of_its_own_only_when_a_transition_needs_one() {
+        let Some(d) = title_device() else { return };
+        let mut region = xsemu_memory::Region::reserve(None, 0x10000, xsemu_telemetry::Owner::TitleGraphics).unwrap();
+        region.commit(0, 0x10000, xsemu_memory::Protect::ReadWrite).unwrap();
+        let f: unsafe extern "system" fn(
+            *mut c_void,
+            u64,
+            *const D3D12_RESOURCE_DESC,
+            u32,
+            *const c_void,
+            *const Guid,
+            *mut *mut c_void,
+        ) -> Hresult = call(d.as_raw(), "CreatePlacedResourceX");
+        let mut out = std::ptr::null_mut();
+        // SAFETY: CreatePlacedResourceX's shape, on memory we own.
+        let hr = unsafe { f(d.as_raw(), region.base() + 0x1100, &buffer(0x1000), 0x400, std::ptr::null(), &IID_RESOURCE, &mut out) };
+        if hr == 0x8000_4001_u32 as i32 {
+            skip("this host's D3D12 cannot open title memory as a heap");
+            return;
+        }
+        let placed = take(hr, out);
+        // SAFETY: one of ours.
+        let res = &unsafe { crate::xs::com::downcast::<crate::xs::resource::Resource>(placed.as_raw()) }.unwrap().inner;
+        let up = resources::committed(&d, D3D12_HEAP_TYPE_UPLOAD, &buffer(0x1000), 0xac3);
+        // SAFETY: the region's committed pages.
+        let got = || unsafe { std::slice::from_raw_parts((region.base() + 0x1100) as *const u8, 0x1000) }.to_vec();
+        // SAFETY: a mapped upload buffer.
+        unsafe { std::ptr::write_bytes(map(&up), 0x5a, 0x1000) };
+        run(&d, DMA, |l| copy_buffer(l, &placed, &up, 0x1000));
+        assert!(got().iter().all(|&b| b == 0x5a), "the copy through the chunk's buffer lands");
+        assert!(res.shared().is_some(), "a copy needs no host buffer of its own");
+        // SAFETY: a mapped upload buffer.
+        unsafe { std::ptr::write_bytes(map(&up), 0xa5, 0x1000) };
+        run(&d, DMA, |l| {
+            transition(l, &placed, 0x400, 0x800);
+            transition(l, &placed, 0x800, 0x400);
+            copy_buffer(l, &placed, &up, 0x1000);
+        });
+        assert!(res.shared().is_none(), "a transition places its own");
+        assert!(got().iter().all(|&b| b == 0xa5), "the copy through its own buffer lands");
+        crate::xs::entry::tests::assert_no_debug_errors();
     }
 
     /// Opening an allocation as a heap pins its pages: the host won't change their protection any
@@ -2711,7 +2758,7 @@ fn bindless_of(d: &Unknown) -> std::sync::Arc<super::heaps::Bindless> {
 
 fn host_resource(r: &Unknown) -> windows::Win32::Graphics::Direct3D12::ID3D12Resource {
     // SAFETY: a live resource of ours.
-    unsafe { super::com::downcast::<super::resource::Resource>(r.as_raw()) }.unwrap().inner.host.clone()
+    unsafe { super::com::downcast::<super::resource::Resource>(r.as_raw()) }.unwrap().inner.host().clone()
 }
 
 mod bindless {
@@ -3125,7 +3172,7 @@ mod bindless {
             0,
         );
         // SAFETY: a resource of the title's device.
-        let host = unsafe { crate::xs::com::downcast::<crate::xs::resource::Resource>(gpu.as_raw()) }.unwrap().inner.host.clone();
+        let host = unsafe { crate::xs::com::downcast::<crate::xs::resource::Resource>(gpu.as_raw()) }.unwrap().inner.host().clone();
         let views = b.views_over(&host, 0x1_0000).expect("raw views");
         let srv: unsafe extern "system" fn(*mut c_void, *mut c_void, *const crate::xs::views::SrvDesc, u64) =
             call(d.as_raw(), "CreateShaderResourceView");

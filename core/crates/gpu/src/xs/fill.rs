@@ -249,7 +249,7 @@ impl Fills {
         let all: Vec<u32> = (0..reserved.subresources()).collect();
         let mut took = false;
         for &i in subresources.unwrap_or(&all) {
-            match reserved.map(device, &host.queue, &r.host, i) {
+            match reserved.map(device, &host.queue, r.host(), i) {
                 Ok(t) => took |= t,
                 Err(e) => {
                     _ = failures::failed_each(e.code().0, SITE, "a reserved texture's tiles", || {
@@ -456,7 +456,7 @@ impl Host {
             let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
             let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
             for (r, states, _, footprints) in &plans {
-                let host = &r.inner.host;
+                let host = r.inner.host();
                 let subresources: Vec<u32> = footprints.iter().map(|(i, ..)| *i).collect();
                 let to = transitions(host, states, &subresources, true);
                 if !to.is_empty() {
@@ -484,7 +484,7 @@ impl Host {
             self.tiles.signalled(self.value);
             (allocator, list)
         };
-        let textures = plans.iter().map(|(r, ..)| r.inner.host.clone()).collect();
+        let textures = plans.iter().map(|(r, ..)| r.inner.host().clone()).collect();
         self.flights.push(Flight {
             value: self.value,
             _allocator: allocator,
@@ -536,7 +536,7 @@ fn plan(
     };
     xsemu_memory::commit::range(r.address, surface.size());
     // SAFETY: a valid resource.
-    let desc = unsafe { r.host.GetDesc() };
+    let desc = unsafe { r.host().GetDesc() };
     let mips = u32::from(desc.MipLevels);
     let volume = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
     let count = if volume { mips } else { mips * u32::from(desc.DepthOrArraySize) };
@@ -558,10 +558,10 @@ fn plan(
             let over = !used && !reserved.packed(i) && span.as_ref().is_some_and(|s| covered(r.address + s.start..r.address + s.end));
             let mapped = !over && span.is_some_and(|s| any_mapped(r.address + s.start, s.end - s.start));
             if !mapped && !(reserved.packed(i) && reserved.mapped(i)) {
-                reserved.unmap(queue, &r.host, i);
+                reserved.unmap(queue, r.host(), i);
                 continue;
             }
-            if mapped && let Err(e) = reserved.map(device, queue, &r.host, i) {
+            if mapped && let Err(e) = reserved.map(device, queue, r.host(), i) {
                 failures::failed_each(e.code().0, SITE, "a reserved texture's tiles", || format!("texture at {:#x}: {e}", r.address));
                 continue;
             }
