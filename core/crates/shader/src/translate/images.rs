@@ -63,7 +63,7 @@
 use std::collections::HashMap;
 
 use super::descriptors::{Address, Bank, Follows, Origin, constant, follow, trace};
-use super::formats::{SINT, UINT, UNORM, element};
+use super::formats::{LAST, SINT, UINT, UNORM, element, format};
 use super::{Ctx, NU, PlaceSampler, RN, RO, Refusal, Result, Slot, Type, Value};
 use crate::binding::{CONSTANT_TABLES, ConstantTable, MAX_TABLES, PLAIN_SAMPLERS, RESOURCE_STRIDE, SAMPLER_STRIDE};
 use crate::container::HwStage;
@@ -2455,23 +2455,68 @@ fn select(cx: &mut Ctx<'_, '_>, word3: Value, c: u32, channels: &[Value], float:
 /// format's stencil plane, the only one the gpu crate makes views of.
 const IMAGE_UINT: [u32; 1] = [142];
 
-/// The view a T# in SGPRs from `srsrc` is read through, by its format's number format: 0 float, 1 UINT, 2 SINT. The
-/// buffer formats (1-77) have theirs; an image-only one is UINT if it's in [`IMAGE_UINT`] and float otherwise.
+/// Each format's number class, two bits a format and 32 formats a word: 0 float, 1 UINT, 2 SINT. The buffer formats
+/// (1-77) have theirs; an image-only one is UINT if it's in [`IMAGE_UINT`] and float otherwise.
+fn class_words() -> [i64; 16] {
+    let mut words = [0u64; 16];
+    let formats = (1..=LAST).filter_map(|f| format(f).map(|(_, nf)| (f, nf)));
+    for (f, nf) in formats.chain(IMAGE_UINT.map(|f| (f, UINT))) {
+        let class = match nf {
+            UINT => 1u64,
+            SINT => 2,
+            _ => 0,
+        };
+        words[f as usize / 32] |= class << (2 * (f % 32));
+    }
+    words.map(|w| w as i64)
+}
+
+/// The view a T# in SGPRs from `srsrc` is read through, by its format's number class ([`class_words`]): 0 float, 1
+/// UINT, 2 SINT.
 fn number_class(cx: &mut Ctx<'_, '_>, srsrc: u8) -> Value {
     let word1 = cx.get(Slot::from(srsrc) + 1);
     let k = cx.i32(20);
     let format = cx.b.bin(BinOp::LShr, word1, k);
     let k = cx.i32(0x1FF);
     let format = cx.b.bin(BinOp::And, format, k);
-    let nf = element(cx, format).nf;
-    let (u, s) = (cx.i32(UINT.into()), cx.i32(SINT.into()));
-    let (is_u, is_s) = (cx.b.cmp(Pred::IEq, nf, u), cx.b.cmp(Pred::IEq, nf, s));
-    let is_u = IMAGE_UINT.iter().fold(is_u, |acc, &f| {
-        let f = cx.i32(f.into());
-        let is = cx.b.cmp(Pred::IEq, format, f);
-        cx.b.bin(BinOp::Or, acc, is)
-    });
-    let (one, two, zero) = (cx.i32(1), cx.i32(2), cx.i32(0));
-    let class = cx.b.select(is_s, two, zero);
-    cx.b.select(is_u, one, class)
+    let k = cx.i32(5);
+    let index = cx.b.bin(BinOp::LShr, format, k);
+    let mut word = cx.i64(0);
+    for (i, w) in class_words().into_iter().enumerate().filter(|&(_, w)| w != 0) {
+        let k = cx.i32(i as i64);
+        let is = cx.b.cmp(Pred::IEq, index, k);
+        let w = cx.i64(w);
+        word = cx.b.select(is, w, word);
+    }
+    let k = cx.i32(31);
+    let shift = cx.b.bin(BinOp::And, format, k);
+    let k = cx.i32(1);
+    let shift = cx.b.bin(BinOp::Shl, shift, k);
+    let i64_ty = cx.i64_ty();
+    let shift = cx.zext(shift, i64_ty);
+    let class = cx.b.bin(BinOp::LShr, word, shift);
+    let class = cx.b.cast(CastOp::Trunc, class, cx.t.i32);
+    let k = cx.i32(3);
+    cx.b.bin(BinOp::And, class, k)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_class_table_holds_each_formats_number_class() {
+        let words = class_words();
+        let class = |f: u32| words[f as usize / 32] >> (2 * (f % 32)) & 3;
+        for f in 0..512 {
+            let want = match format(f).map(|(_, nf)| nf) {
+                Some(UINT) => 1,
+                Some(SINT) => 2,
+                _ if IMAGE_UINT.contains(&f) => 1,
+                _ => 0,
+            };
+            assert_eq!(class(f), want, "format {f}");
+        }
+        assert_eq!([5, 6, 13, 60, 61, 77, 142].map(class), [1, 2, 0, 1, 2, 0, 1]);
+    }
 }
