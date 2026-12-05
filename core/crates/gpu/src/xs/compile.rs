@@ -42,6 +42,11 @@ pub fn specializes() -> bool {
     SPECIALIZE.load(Ordering::Relaxed)
 }
 
+/// What a pipeline whose programs trace rays is built as while `gpu.raytracing` is off, and what each draw or dispatch
+/// that binds it fails with: it is skipped and counted (`pipeline_stats::STATS.rays_skipped`), not logged as a failure.
+/// A customer HRESULT, so no host call answers with it.
+pub const RAYS_OFF: super::com::Hresult = 0xA058_0001_u32 as i32;
+
 /// What a draw or dispatch whose pipeline is still compiling fails with, under [`skips`]: it is skipped, and
 /// counted rather than logged as a failure.
 pub const COMPILING: super::com::Hresult = 0x8000_000a_u32 as i32;
