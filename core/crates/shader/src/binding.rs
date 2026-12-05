@@ -42,6 +42,10 @@
 //!   The access keeps the V#'s own range check and reads no directory entry: where the check passes, address `a` is at
 //!   byte `(a as u32).wrapping_add(delta)` of the entry's views. The translation takes it only where that check bounds
 //!   the address by the range the binder checked ([`KnownRun`]).
+//! - A typed view, for a typed buffer access whose V# a pipeline was built knowing (`translate::Known::buffer_views`):
+//!   a typed UAV over its range whose element `i` is the V#'s record `i`, which the binder puts in
+//!   [`Bindings::typed_views`] entry `k`. An access by index alone loads or stores one element through it with the
+//!   host's format conversion, and D3D's bounds stand for the V#'s ([`TypedView`]).
 //!
 //! Typed UAV loads depend on the host: [`UavFormats`] says per device which formats load through a typed UAV.
 
@@ -175,6 +179,48 @@ impl KnownRun {
     }
 }
 
+/// [`Bindings::typed_views`] entries a draw or dispatch has: one per V# place a pipeline reads through a typed view, over
+/// all its stages.
+pub const TYPED_VIEWS: u32 = 8;
+
+/// One entry of [`Bindings::typed_views`]: a typed buffer UAV over the range of one V# ([`TypedView::range`]), in the
+/// host format of the V#'s, element `i` its record `i`. Reads past `elements` give 0 and writes there are dropped, as
+/// D3D defines it, which is the V#'s own check for OOB_SELECT 0 and 1 on an access by index alone (the index below
+/// NUM_RECORDS). A view the host can no longer make (its range left one run at the submit) is the null view.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TypedView {
+    /// `ResourceDescriptorHeap` index of the typed UAV.
+    pub uav: u32,
+    /// Its elements: the V#'s NUM_RECORDS.
+    pub elements: u32,
+    /// Zero: keeps each entry on a 16-byte row.
+    pub reserved: [u32; 2],
+}
+
+impl TypedView {
+    /// The range a typed view of the V# `words` covers, `(base, bytes)`, where one can stand for it: OOB_SELECT 0 or 1, a
+    /// format [`TypedView::holds`] takes, records of exactly its element's bytes from a base that's a multiple of them,
+    /// and a range of some bytes inside the 47-bit address space.
+    pub fn range(words: [u32; 4]) -> Option<(u64, u64)> {
+        let format = words[3] >> 12 & 0x7F;
+        let element = u64::from(crate::translate::formats::element_bytes(format).filter(|_| Self::holds(format))?);
+        let base = u64::from(words[0]) | u64::from(words[1] & 0xFFFF) << 32;
+        let (stride, records) = (u64::from(words[1] >> 16 & 0x3FFF), u64::from(words[2]));
+        let bytes = records * stride;
+        (words[3] >> 28 & 3 <= 1 && stride == element && base.is_multiple_of(element) && bytes > 0 && base + bytes <= 1 << 47)
+            .then_some((base, bytes))
+    }
+
+    /// Whether a typed UAV holds GFX10 buffer format `format` as the console reads and writes it: one, two or four
+    /// channels of 8, 16 or 32 bits (not three, which the host takes no typed UAVs of, nor the packed 10- and 11-bit
+    /// layouts), UNORM, SNORM, UINT, SINT or FLOAT.
+    pub fn holds(format: u32) -> bool {
+        use crate::translate::formats::{FLOAT, SINT, SNORM, UINT, UNORM, format as of};
+        of(format).is_some_and(|(layout, nf)| matches!(layout, 1..=5 | 10..=12 | 14) && matches!(nf, UNORM | SNORM | UINT | SINT | FLOAT))
+    }
+}
+
 /// The contents of `b1`, as dwords in this order.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -218,6 +264,8 @@ pub struct Bindings {
     pub vertex_buffers: [[u32; 4]; VERTEX_BUFFER_SLOTS as usize],
     /// The draw's or dispatch's [`KnownRun`]s, each in a 16-byte row; unused entries zero.
     pub known_runs: [KnownRun; KNOWN_RUNS as usize],
+    /// The draw's or dispatch's [`TypedView`]s, each in a 16-byte row; unused entries zero.
+    pub typed_views: [TypedView; TYPED_VIEWS as usize],
 }
 
 impl Bindings {
@@ -232,7 +280,8 @@ impl Bindings {
     pub const NULL_VIEW_DWORD: u32 = Self::FIRST_VERTEX_DWORD + 1;
     pub const VERTEX_BUFFERS_DWORD: u32 = (Self::NULL_VIEW_DWORD + 1).next_multiple_of(4);
     pub const KNOWN_RUNS_DWORD: u32 = Self::VERTEX_BUFFERS_DWORD + 4 * VERTEX_BUFFER_SLOTS;
-    pub const DWORDS: u32 = Self::KNOWN_RUNS_DWORD + 4 * KNOWN_RUNS;
+    pub const TYPED_VIEWS_DWORD: u32 = Self::KNOWN_RUNS_DWORD + 4 * KNOWN_RUNS;
+    pub const DWORDS: u32 = Self::TYPED_VIEWS_DWORD + 4 * TYPED_VIEWS;
 
     pub fn dwords(&self) -> [u32; Self::DWORDS as usize] {
         let mut out = [0; Self::DWORDS as usize];
@@ -248,6 +297,10 @@ impl Bindings {
         for (k, r) in self.known_runs.iter().enumerate() {
             let at = Self::KNOWN_RUNS_DWORD as usize + 4 * k;
             out[at..at + 4].copy_from_slice(&[r.srv, r.uav, r.delta, r.reserved]);
+        }
+        for (k, v) in self.typed_views.iter().enumerate() {
+            let at = Self::TYPED_VIEWS_DWORD as usize + 4 * k;
+            out[at..at + 4].copy_from_slice(&[v.uav, v.elements, v.reserved[0], v.reserved[1]]);
         }
         out
     }
@@ -382,12 +435,13 @@ mod tests {
             (Bindings::START_INSTANCE_DWORD, Bindings::CLOCK_DWORD, Bindings::FIRST_VERTEX_DWORD, Bindings::VERTEX_BUFFERS_DWORD),
             (133, 134, 136, 140)
         );
-        assert_eq!((Bindings::KNOWN_RUNS_DWORD, Bindings::DWORDS), (268, 300));
+        assert_eq!((Bindings::KNOWN_RUNS_DWORD, Bindings::TYPED_VIEWS_DWORD, Bindings::DWORDS), (268, 300, 332));
         assert_eq!(
             (std::mem::offset_of!(Bindings, first_vertex), std::mem::offset_of!(Bindings, vertex_buffers)),
             (Bindings::FIRST_VERTEX_DWORD as usize * 4, Bindings::VERTEX_BUFFERS_DWORD as usize * 4)
         );
         assert_eq!(std::mem::offset_of!(Bindings, known_runs), Bindings::KNOWN_RUNS_DWORD as usize * 4);
+        assert_eq!(std::mem::offset_of!(Bindings, typed_views), Bindings::TYPED_VIEWS_DWORD as usize * 4);
         assert_eq!(size_of::<directory::Entry>(), 16);
         let mut tables = [UNRESOLVED; TABLES];
         tables[3] = 77;
@@ -405,9 +459,11 @@ mod tests {
             reserved: [0; 2],
             vertex_buffers: [[0; 4]; VERTEX_BUFFER_SLOTS as usize],
             known_runs: Default::default(),
+            typed_views: Default::default(),
         };
         b.vertex_buffers[31] = vertex_buffer(0x1_2345_6780, 4096, 24);
         b.known_runs[7] = KnownRun { srv: 10, uav: 11, delta: 0xFFFF_0000, reserved: 0 };
+        b.typed_views[0] = TypedView { uav: 12, elements: 99, reserved: [0; 2] };
         let d = b.dwords();
         assert_eq!(d[..5], [1, 2, 3, 4, 5]);
         assert_eq!(d[(Bindings::TABLES_DWORD + 3) as usize], 77);
@@ -418,7 +474,9 @@ mod tests {
         );
         assert_eq!(d[264..268], [0x2345_6780, 24 << 16 | 1, 4096, 0x3100_0FAC]);
         assert_eq!(d[268..296], [0; 28]);
-        assert_eq!(d[296..], [10, 11, 0xFFFF_0000, 0]);
+        assert_eq!(d[296..300], [10, 11, 0xFFFF_0000, 0]);
+        assert_eq!(d[300..304], [12, 99, 0, 0]);
+        assert_eq!(d[304..], [0; 28]);
         assert_eq!(vertex_buffer(0x1_2345_6780, 4096, 24), [0x2345_6780, 24 << 16 | 1, 4096, 0x3100_0FAC]);
     }
 
@@ -431,6 +489,24 @@ mod tests {
         assert_eq!(KnownRun::range(v(12, 100, 2)), None, "unchecked");
         assert_eq!(KnownRun::range(v(0, 100, 0)), None, "no bytes");
         assert_eq!(KnownRun::range([0xFFFF_FFF0, 0x7FFF, 32, 3 << 28]), None, "past the address space");
+    }
+
+    #[test]
+    fn a_typed_view_stands_for_an_indexed_vsharp_of_a_format_a_typed_uav_holds() {
+        let v = |base: u32, stride: u32, format: u32, oob: u32| [base, 0x1 | stride << 16, 100, format << 12 | oob << 28];
+        assert_eq!(TypedView::range(v(0x2345_6780, 4, 22, 0)), Some((0x1_2345_6780, 400)), "32 FLOAT, structured");
+        assert_eq!(TypedView::range(v(0x2345_6780, 16, 77, 1)), Some((0x1_2345_6780, 1600)), "32_32_32_32 FLOAT, index only");
+        assert_eq!(TypedView::range(v(0x2345_6782, 2, 7, 0)), Some((0x1_2345_6782, 200)), "16 UNORM at a 2-byte base");
+        assert_eq!(TypedView::range(v(0x2345_6780, 4, 22, 3)), None, "raw: the index is unchecked");
+        assert_eq!(TypedView::range(v(0x2345_6780, 4, 22, 2)), None, "unchecked");
+        assert_eq!(TypedView::range(v(0x2345_6780, 8, 22, 0)), None, "a stride past the element");
+        assert_eq!(TypedView::range(v(0x2345_6782, 4, 22, 0)), None, "a base inside an element");
+        assert_eq!(TypedView::range(v(0x2345_6780, 12, 74, 0)), None, "32_32_32: no typed UAV");
+        assert_eq!(TypedView::range(v(0x2345_6780, 4, 1, 0)), None, "8 UNORM is one byte");
+        assert_eq!(TypedView::range(v(0x2345_6780, 1, 3, 0)), None, "USCALED");
+        assert_eq!(TypedView::range(v(0x2345_6780, 4, 0, 0)), None, "no format");
+        let held: Vec<u32> = (0..=crate::translate::formats::LAST + 1).filter(|&f| TypedView::holds(f)).collect();
+        assert_eq!(held.len(), 4 + 5 + 4 + 3 + 5 + 4 + 3 + 5 + 3, "every format of the 8-, 16- and 32-bit layouts but the scaled");
     }
 
     #[test]

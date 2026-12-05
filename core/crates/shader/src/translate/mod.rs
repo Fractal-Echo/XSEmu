@@ -27,7 +27,7 @@ mod dpp;
 mod exec;
 mod f16;
 mod fetch;
-mod formats;
+pub(crate) mod formats;
 mod half;
 pub mod hwreg;
 mod images;
@@ -219,12 +219,17 @@ pub struct BufferPlace {
 /// (its known word 3 says OOB_SELECT 3 and it has no index, or OOB_SELECT 0 and no SGPR offset) reads the entry's
 /// views instead of the directory.
 ///
+/// `buffer_views` names the places whose V# the binder found a typed view can stand for (`crate::binding::TypedView`),
+/// each with its entry of `Bindings::typed_views`: where every access at the place is a typed one the view takes
+/// (`memory::view_takes`), each reads or writes its element through the view instead of the directory.
+///
 /// `images_apart` says the binder found every pair of [`image_pairs`] at two different descriptors, so an image read
 /// beside a store reads its own view and the write view's copy of it (software filtering for a sample) isn't written.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Known {
     pub buffer_word3: Vec<(BufferPlace, u32)>,
     pub buffer_runs: Vec<(BufferPlace, u8)>,
+    pub buffer_views: Vec<(BufferPlace, u8)>,
     pub images_apart: bool,
 }
 
@@ -259,6 +264,27 @@ pub fn buffer_places(native: &NativeProgram) -> std::result::Result<Vec<BufferPl
     places.sort_unstable();
     places.dedup();
     Ok(places)
+}
+
+/// Each buffer access at a place of `views` (with its `Bindings::typed_views` entry) whose word 3 is known, by block and
+/// instruction, with that entry and word 3, where every access at the place is one the view takes whole.
+fn typed_views(
+    sources: &crate::ir::sources::Sources<'_>,
+    native: &NativeProgram,
+    views: &[(BufferPlace, u8)],
+    word3: &HashMap<(usize, usize), u32>,
+) -> HashMap<(usize, usize), (u8, u32)> {
+    let at = buffers_at(sources, native);
+    let takes = |(b, i): (usize, usize)| {
+        let inst = &sources.program.blocks[b].insts[i];
+        matches!((&inst.fields, word3.get(&(b, i))), (Fields::Buf(buf), Some(&w)) if memory::view_takes(inst.op, buf, w))
+    };
+    at.iter()
+        .filter_map(|(&here, place)| {
+            let &(_, k) = views.iter().find(|(p, _)| p == place)?;
+            at.iter().filter(|(_, p)| *p == place).all(|(&a, _)| takes(a)).then(|| (here, (k, word3[&here])))
+        })
+        .collect()
 }
 
 /// Each buffer access whose V# is read from one place, by block and instruction, with that place.
@@ -414,6 +440,7 @@ fn translate_with(
         .into_iter()
         .filter_map(|(at, place)| known.buffer_runs.iter().find(|(p, _)| *p == place).map(|&(_, k)| (at, k)))
         .collect();
+    let typed_views = typed_views(&sources, native, &known.buffer_views, &known_word3);
     constant_tables.sort_unstable_by_key(|t| t.entry);
     let sampler_slots = images.values().flat_map(|b| match &b.sampler {
         Some(images::SamplerAt::Heap(place)) => place.slots(),
@@ -440,6 +467,7 @@ fn translate_with(
         cx.dump = dump.to_vec();
         cx.known_word3 = known_word3;
         cx.known_runs = known_runs;
+        cx.typed_views = typed_views;
         #[cfg(any(test, feature = "testing"))]
         {
             cx.lowered = crate::testing::accesses::tallying().then(Vec::new);
@@ -755,6 +783,11 @@ pub(crate) struct Ctx<'m, 'p> {
     known_runs: HashMap<(usize, usize), u8>,
     /// The known run the current buffer access reads instead of the directory.
     pub(super) known_run: Option<u8>,
+    /// The `Bindings::typed_views` entry and V# word 3 of each buffer access (block, instruction) that reads or writes
+    /// through a typed view.
+    typed_views: HashMap<(usize, usize), (u8, u32)>,
+    /// The typed view the current buffer access goes through.
+    pub(super) typed_view: Option<(u8, u32)>,
     pub b: Builder<'m>,
     pub t: Types,
     program: &'p Program,
@@ -890,6 +923,8 @@ impl<'m, 'p> Ctx<'m, 'p> {
             known: None,
             known_runs: HashMap::new(),
             known_run: None,
+            typed_views: HashMap::new(),
+            typed_view: None,
             memory: None,
             dump: Vec::new(),
             pixel: None,
@@ -1308,9 +1343,11 @@ impl<'m, 'p> Ctx<'m, 'p> {
                     _ => false,
                 };
                 self.known_run = self.known_runs.get(&(self.cur, self.index)).copied().filter(|_| word3.is_some_and(bounded));
+                self.typed_view = self.typed_views.get(&(self.cur, self.index)).copied();
                 let lowered = self.per_lane(|cx| memory::buffer(cx, inst.op, b));
                 self.known = None;
                 self.known_run = None;
+                self.typed_view = None;
                 lowered
             }
             Fields::Flat(f) if inst.op.format() == Format::Global => self.per_lane(|cx| memory::global(cx, inst.op, f)),

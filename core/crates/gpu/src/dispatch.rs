@@ -35,7 +35,8 @@ use windows::Win32::Graphics::Direct3D::Dxc::{
 use windows::Win32::Graphics::Direct3D::{D3D_FEATURE_LEVEL_11_0, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, ID3DBlob};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_FORMAT, DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
+    DXGI_FORMAT, DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32G32B32A32_FLOAT,
+    DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory2, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_CREATE_FACTORY_FLAGS, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IDXGIAdapter1,
@@ -44,7 +45,7 @@ use windows::Win32::Graphics::Dxgi::{
 use windows::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Threading::CreateEventW;
 use windows::core::{GUID, HSTRING, Interface, PCSTR, w};
-use xsemu_shader::binding::{Bindings, KnownRun, PLAIN_SAMPLERS, TABLES};
+use xsemu_shader::binding::{Bindings, KnownRun, PLAIN_SAMPLERS, TABLES, TYPED_VIEWS, TypedView};
 use xsemu_telemetry::alloc::owner_scope;
 use xsemu_telemetry::{Domain, Owner, charge};
 
@@ -62,8 +63,10 @@ pub const NULL_VIEW: u32 = MEMORY_UAV + 1;
 /// `+ uav_offset`; at most [`MAX_IMAGES`].
 pub const IMAGES: u32 = NULL_VIEW + 1;
 pub const MAX_IMAGES: u32 = 8;
+/// The typed UAVs of a dispatch's typed views ([`Bound::typed_views`]), view `k` at `TYPED + k`.
+const TYPED: u32 = IMAGES + MAX_IMAGES;
 /// Twice the places used, so the upper half, from `UAV_OFFSET`, is all past them.
-const HEAP_DESCRIPTORS: u32 = 2 * (IMAGES + MAX_IMAGES);
+const HEAP_DESCRIPTORS: u32 = 2 * (TYPED + TYPED_VIEWS);
 const UAV_OFFSET: u32 = HEAP_DESCRIPTORS / 2;
 
 /// Bytes of title memory a dispatch sees at `address`.
@@ -428,6 +431,7 @@ impl Warp {
             reserved: [0; 2],
             vertex_buffers,
             known_runs: Default::default(),
+            typed_views: Default::default(),
         };
         let reads = if bound.remap.is_empty() { &[NULL_VIEW][..] } else { bound.remap };
         let resource_remap: Vec<[u32; 2]> = reads.iter().map(|&r| [r, r + UAV_OFFSET]).collect();
@@ -435,6 +439,32 @@ impl Warp {
         for (entry, &(address, bytes)) in bindings.known_runs.iter_mut().zip(bound.known_runs) {
             let (srv, uav, delta) = directory.run_covering(address, bytes).unwrap_or((NULL_VIEW, NULL_VIEW + UAV_OFFSET, 0));
             *entry = KnownRun { srv, uav, delta, reserved: 0 };
+        }
+        let typed: Vec<Option<D3D12_UNORDERED_ACCESS_VIEW_DESC>> = bound
+            .typed_views
+            .iter()
+            .take(TYPED_VIEWS as usize)
+            .map(|&(address, bytes, format)| {
+                let dxgi = crate::formats::dxgi::typed_buffer_format(format)?;
+                let element = u64::from(crate::formats::dxgi::format(dxgi)?.bytes);
+                let (_, _, delta) = directory.run_covering(address, bytes)?;
+                let first = u64::from((address as u32).wrapping_add(delta));
+                first.is_multiple_of(element).then(|| D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                    Format: DXGI_FORMAT(dxgi as i32),
+                    ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                    Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                        Buffer: D3D12_BUFFER_UAV {
+                            FirstElement: first / element,
+                            NumElements: (bytes / element) as u32,
+                            ..Default::default()
+                        },
+                    },
+                })
+            })
+            .collect();
+        for (k, (entry, view)) in bindings.typed_views.iter_mut().zip(&typed).enumerate() {
+            let elements = view.map_or(0, |v| unsafe { v.Anonymous.Buffer }.NumElements);
+            *entry = TypedView { uav: TYPED + k as u32, elements, reserved: [0; 2] };
         }
         let mut entries: Vec<Entry> = directory.blocks.iter().flatten().copied().collect();
         if entries.is_empty() {
@@ -536,6 +566,17 @@ impl Warp {
                     device.CreateUnorderedAccessView(resource, None, Some(&uav), at(MEMORY_UAV));
                 }
             }
+        }
+        for (k, view) in typed.iter().enumerate() {
+            let null = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_UINT,
+                ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                ..Default::default()
+            };
+            let resource = view.and(title_buffers.as_ref().map(|(host, _, _)| host));
+            // SAFETY: a typed view inside the title memory buffer, which allows unordered access, or a null view; the
+            // handle is inside the heap.
+            unsafe { device.CreateUnorderedAccessView(resource, None, Some(&view.unwrap_or(null)), at(TYPED + k as u32)) };
         }
         let sampler = D3D12_SAMPLER_DESC {
             Filter: D3D12_FILTER_MIN_MAG_MIP_POINT,
@@ -722,6 +763,8 @@ struct Dispatch<'a> {
 /// depth comparison `PLAIN_SAMPLERS` above it; with none, both places hold a point sampler. `vertex_buffers` are a
 /// draw's V#s, slot by slot from 0, in `b1` (`Bindings::vertex_buffers`). `known_runs` are the ranges of `b1`'s known
 /// runs, entry by entry, each the run of packed pages that holds it (or the null pair where one doesn't).
+/// `typed_views` are `b1`'s typed views, entry by entry: the range each covers and its V#'s GFX10 buffer format, a typed
+/// UAV of that format over the packed pages that hold it (a null one where they don't, or the format has none).
 #[derive(Clone, Copy, Debug)]
 pub struct Bound<'a> {
     pub tables: [u32; TABLES],
@@ -730,11 +773,20 @@ pub struct Bound<'a> {
     pub samplers: &'a [[u32; 4]],
     pub vertex_buffers: &'a [[u32; 4]],
     pub known_runs: &'a [(u64, u64)],
+    pub typed_views: &'a [(u64, u64, u32)],
 }
 
 impl Default for Bound<'_> {
     fn default() -> Self {
-        Bound { tables: [UNRESOLVED; TABLES], remap: &[], images: &[], samplers: &[], vertex_buffers: &[], known_runs: &[] }
+        Bound {
+            tables: [UNRESOLVED; TABLES],
+            remap: &[],
+            images: &[],
+            samplers: &[],
+            vertex_buffers: &[],
+            known_runs: &[],
+            typed_views: &[],
+        }
     }
 }
 

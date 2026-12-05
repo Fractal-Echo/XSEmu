@@ -58,7 +58,7 @@ use super::{Ctx, NU, RN, RO, Refusal, Result, Slot, Type, Value};
 use crate::binding::{self, Bindings, directory};
 use crate::dxil::entry::shape;
 use crate::dxil::{BinOp, CastOp, Const, Pred, TypeId};
-use crate::isa::{Buf, Fields, Flat, Op, Smem};
+use crate::isa::{Buf, Fields, Flat, Op, Operand, Smem};
 
 /// The directory's views and `b1`, made in the prologue of a program that reads title memory.
 #[derive(Clone, Copy)]
@@ -827,6 +827,9 @@ pub(super) fn buffer(cx: &mut Ctx<'_, '_>, op: Op, b: &Buf) -> Result<()> {
     }
     vgprs(op, b.vaddr, u32::from(b.idxen) + u32::from(b.offen))?;
     vgprs(op, b.vdata, access.data().max(access.results(b.glc)))?;
+    if let Some((k, word3)) = cx.typed_view {
+        return view_access(cx, op, access, b, k, word3);
+    }
     cx.part("address");
     let at = BufferAt::new(cx, b)?;
     let active = cx.active();
@@ -859,6 +862,97 @@ pub(super) fn buffer(cx: &mut Ctx<'_, '_>, op: Op, b: &Buf) -> Result<()> {
         let ok = at.inside(cx, i);
         cx.b.bin(BinOp::And, ok, active)
     });
+    Ok(())
+}
+
+/// Whether a typed view ([`binding::TypedView`]) of a V# whose word 3 is `word3` takes the MUBUF or MTBUF access `op`
+/// whole: a typed load or store in the V#'s own format by index alone (no VGPR, SGPR or immediate offset), so the V#'s
+/// check of it is the view's bounds; a store only where the host converts its channels as the console does, not into
+/// 8- or 16-bit integer channels, which a typed UAV store saturates and the console wraps.
+pub(super) fn view_takes(op: Op, b: &Buf, word3: u32) -> bool {
+    use super::formats::{SINT, UINT};
+    let format = word3 >> 12 & 0x7F;
+    let Some((layout, nf)) = super::formats::format(format) else { return false };
+    let typed = match access(op) {
+        Some(Access::Format(..)) => true,
+        Some(Access::StoreFormat(..)) => !matches!(nf, UINT | SINT) || matches!(layout, 4 | 11 | 14),
+        _ => false,
+    };
+    typed
+        && binding::TypedView::holds(format)
+        && word3 >> 28 & 3 <= 1
+        && b.idxen
+        && !b.offen
+        && b.offset == 0
+        && matches!(b.soffset, Operand::Null | Operand::Int(0))
+        && !b.lds
+        && !b.tfe
+        && b.format.is_none_or(|f| u32::from(f) == format)
+}
+
+/// A typed load or store ([`view_takes`]) through `Bindings::typed_views` entry `k`, a typed UAV over the V#'s range in
+/// its format, whose word 3 is `word3`: one `bufferLoad` or `bufferStore` at the index, the host converting the
+/// format. Past the view's elements a load reads 0 in every channel, as the console's does, but a missing alpha, which
+/// D3D reads as 1 there and the console as 0, so it is 1 only below the view's elements; a store there, or from a
+/// lane off in EXEC (sent past every element), is dropped.
+fn view_access(cx: &mut Ctx<'_, '_>, op: Op, access: Access, b: &Buf, k: u8, word3: u32) -> Result<()> {
+    use super::formats::{self, SINT, UINT};
+    let Some((layout, nf)) = formats::format(word3 >> 12 & 0x7F) else { return Err(Refusal::Op(op)) };
+    let count = formats::LAYOUTS[usize::from(layout)].len();
+    let float = !matches!(nf, UINT | SINT);
+    cx.part("view");
+    let Memory { bindings, .. } = cx.memory.expect("the prologue binds b1 in a program that reads memory");
+    let ret = cx.b.module.ty(Type::Struct(Some("dx.types.CBufRet.i32".into()), vec![cx.t.i32; 4]));
+    let row = cx.i32((Bindings::TYPED_VIEWS_DWORD / 4 + u32::from(k)).into());
+    let row = cx.op_call("dx.op.cbufferLoadLegacy.i32", 59, ret, &[cx.t.handle, cx.t.i32], RO, &[bindings, row]);
+    let (uav, elements) = (cx.b.extract_value(row, 0), cx.b.extract_value(row, 1));
+    let ty = match nf {
+        UINT => 5,
+        SINT => 4,
+        _ => 9,
+    };
+    let view = cx.heap_view(uav, shape::TYPED_BUFFER, true, ty | (count as u32) << 8, false);
+    let index = cx.get(cx.vgpr(b.vaddr));
+    let (value_ty, suffix) = if float { (cx.t.f32, "f32") } else { (cx.t.i32, "i32") };
+    let word3 = cx.i32(word3.into());
+    let undef = cx.b.module.undef(cx.t.i32);
+    let one = cx.i32(if float { 1.0f32.to_bits().into() } else { 1 });
+    match access {
+        Access::Format(n, place) => {
+            cx.part("load");
+            let r =
+                cx.b.module
+                    .ty(Type::Struct(Some(format!("dx.types.ResRet.{suffix}")), vec![value_ty, value_ty, value_ty, value_ty, cx.t.i32]));
+            let loaded =
+                cx.op_call(&format!("dx.op.bufferLoad.{suffix}"), 68, r, &[cx.t.handle, cx.t.i32, cx.t.i32], RO, &[view, index, undef]);
+            let inside = cx.b.cmp(Pred::IUlt, index, elements);
+            let zero = cx.i32(0);
+            let channels: [Value; 4] = std::array::from_fn(|c| match c {
+                _ if c < count => {
+                    let v = cx.b.extract_value(loaded, c as u32);
+                    if float { cx.bitcast(v, cx.t.i32) } else { v }
+                }
+                3 => cx.b.select(inside, one, zero),
+                _ => zero,
+            });
+            let integer = (place != Place::Whole).then(|| cx.b.module.i1(!float));
+            put_channels(cx, word3, channels, one, integer, n, place, b.vdata);
+        }
+        Access::StoreFormat(n, place) => {
+            let nf = cx.i32(nf.into());
+            let channels = stored_channels(cx, word3, nf, n, place, b.vdata);
+            cx.part("write");
+            let values: Vec<Value> = channels.iter().map(|&c| if float { cx.bitcast(c, cx.t.f32) } else { c }).collect();
+            let active = cx.active();
+            let past = cx.i32(-1);
+            let at = cx.b.select(active, index, past);
+            let mask = cx.b.module.i8(0xF);
+            let params = [&[cx.t.handle][..], &[cx.t.i32; 2], &[value_ty; 4], &[cx.t.i8]].concat();
+            let args = [&[view, at, undef][..], &values, &[mask]].concat();
+            cx.op_call(&format!("dx.op.bufferStore.{suffix}"), 69, cx.t.void, &params, NU, &args);
+        }
+        _ => return Err(Refusal::Op(op)),
+    }
     Ok(())
 }
 
@@ -934,11 +1028,29 @@ fn format_load(cx: &mut Ctx<'_, '_>, at: &BufferAt, format: Value, active: Value
     let channels = channels.map(|c| cx.b.select(inside, c, zero));
     let one = element.one(cx);
     let integer = (place != Place::Whole).then(|| element.integer(cx));
+    put_channels(cx, at.word3, channels, one, integer, n, place, vdata);
+}
+
+/// A typed load's result: of the element's four `channels` (i32 bits), the first `n` as DST_SEL in `word3` picks them
+/// (`one` where it picks 1), written to `v[vdata]` on in `place`. A D16 channel is the low 16 bits where `integer`
+/// holds, else the float narrowed to the nearest even half.
+#[allow(clippy::too_many_arguments)]
+fn put_channels(
+    cx: &mut Ctx<'_, '_>,
+    word3: Value,
+    channels: [Value; 4],
+    one: Value,
+    integer: Option<Value>,
+    n: u32,
+    place: Place,
+    vdata: u8,
+) {
+    let zero = cx.i32(0);
     cx.part("swizzle");
     let mut picked = Vec::new();
     for k in 0..n {
         let shift = cx.i32(i64::from(3 * k));
-        let sel = cx.b.bin(BinOp::LShr, at.word3, shift);
+        let sel = cx.b.bin(BinOp::LShr, word3, shift);
         let seven = cx.i32(7);
         let sel = cx.b.bin(BinOp::And, sel, seven);
         let mut v = zero;
@@ -998,48 +1110,10 @@ fn format_load(cx: &mut Ctx<'_, '_>, at: &BufferAt, format: Value, active: Value
 /// writing them the element can't take are left out.
 #[allow(clippy::too_many_arguments)]
 fn format_store(cx: &mut Ctx<'_, '_>, at: &BufferAt, format: Value, fixed: Option<u8>, active: Value, n: u32, place: Place, vdata: u8) {
-    use super::formats::{self, SINT, UINT};
+    use super::formats;
     cx.part("format decode");
     let element = formats::element(cx, format);
-    let (k16, k_half) = (cx.i32(16), cx.i32(0xFFFF));
-    let (uint, sint) = (cx.i32(UINT.into()), cx.i32(SINT.into()));
-    let is_uint = cx.b.cmp(Pred::IEq, element.nf, uint);
-    let is_sint = cx.b.cmp(Pred::IEq, element.nf, sint);
-    let data: Vec<Value> = (0..n)
-        .map(|k| {
-            let (r, high) = match place {
-                Place::Whole => return cx.get(cx.vgpr(vdata + k as u8)),
-                Place::Low => (vdata + (k / 2) as u8, k % 2 == 1),
-                Place::High => (vdata, true),
-            };
-            let mut v = cx.get(cx.vgpr(r));
-            if high {
-                v = cx.b.bin(BinOp::LShr, v, k16);
-            }
-            let zext = cx.b.bin(BinOp::And, v, k_half);
-            let up = cx.b.bin(BinOp::Shl, v, k16);
-            let sext = cx.b.bin(BinOp::AShr, up, k16);
-            let wide = super::f16::widen(cx, zext);
-            let float = cx.bitcast(wide, cx.t.i32);
-            let v = cx.b.select(is_uint, zext, float);
-            cx.b.select(is_sint, sext, v)
-        })
-        .collect();
-    cx.part("swizzle");
-    let zero = cx.i32(0);
-    let channels: [Value; 4] = std::array::from_fn(|c| {
-        let mut v = zero;
-        for (k, &d) in data.iter().enumerate() {
-            let shift = cx.i32(3 * k as i64);
-            let sel = cx.b.bin(BinOp::LShr, at.word3, shift);
-            let seven = cx.i32(7);
-            let sel = cx.b.bin(BinOp::And, sel, seven);
-            let code = cx.i32(4 + c as i64);
-            let is = cx.b.cmp(Pred::IEq, sel, code);
-            v = cx.b.select(is, d, v);
-        }
-        v
-    });
+    let channels = stored_channels(cx, at.word3, element.nf, n, place, vdata);
     cx.part("format encode");
     let packed = element.pack(cx, &channels);
     cx.part("bounds");
@@ -1048,6 +1122,7 @@ fn format_store(cx: &mut Ctx<'_, '_>, at: &BufferAt, format: Value, fixed: Optio
     let inside = at.holds(cx, bytes);
     let inside = cx.b.bin(BinOp::And, inside, active);
     cx.part("unaligned element");
+    let zero = cx.i32(0);
     let (ones, k4, k8) = (cx.i32(-1), cx.i32(4), cx.i32(8));
     let masks: [Value; 4] = std::array::from_fn(|i| {
         let start = cx.i32(4 * i as i64);
@@ -1129,6 +1204,52 @@ fn format_store(cx: &mut Ctx<'_, '_>, at: &BufferAt, format: Value, fixed: Optio
             });
         }
     }
+}
+
+/// A typed store's channels: the first `n` from `v[vdata]` on, in `place`, each to the element's channel DST_SEL in
+/// `word3` gives it (the last one there wins), the channels none reaches 0. A D16 channel is an f16 widened, or for
+/// number format `nf` UINT or SINT the 16 bits zero- or sign-extended.
+fn stored_channels(cx: &mut Ctx<'_, '_>, word3: Value, nf: Value, n: u32, place: Place, vdata: u8) -> [Value; 4] {
+    use super::formats::{SINT, UINT};
+    let (k16, k_half) = (cx.i32(16), cx.i32(0xFFFF));
+    let (uint, sint) = (cx.i32(UINT.into()), cx.i32(SINT.into()));
+    let is_uint = cx.b.cmp(Pred::IEq, nf, uint);
+    let is_sint = cx.b.cmp(Pred::IEq, nf, sint);
+    let data: Vec<Value> = (0..n)
+        .map(|k| {
+            let (r, high) = match place {
+                Place::Whole => return cx.get(cx.vgpr(vdata + k as u8)),
+                Place::Low => (vdata + (k / 2) as u8, k % 2 == 1),
+                Place::High => (vdata, true),
+            };
+            let mut v = cx.get(cx.vgpr(r));
+            if high {
+                v = cx.b.bin(BinOp::LShr, v, k16);
+            }
+            let zext = cx.b.bin(BinOp::And, v, k_half);
+            let up = cx.b.bin(BinOp::Shl, v, k16);
+            let sext = cx.b.bin(BinOp::AShr, up, k16);
+            let wide = super::f16::widen(cx, zext);
+            let float = cx.bitcast(wide, cx.t.i32);
+            let v = cx.b.select(is_uint, zext, float);
+            cx.b.select(is_sint, sext, v)
+        })
+        .collect();
+    cx.part("swizzle");
+    let zero = cx.i32(0);
+    std::array::from_fn(|c| {
+        let mut v = zero;
+        for (k, &d) in data.iter().enumerate() {
+            let shift = cx.i32(3 * k as i64);
+            let sel = cx.b.bin(BinOp::LShr, word3, shift);
+            let seven = cx.i32(7);
+            let sel = cx.b.bin(BinOp::And, sel, seven);
+            let code = cx.i32(4 + c as i64);
+            let is = cx.b.cmp(Pred::IEq, sel, code);
+            v = cx.b.select(is, d, v);
+        }
+        v
+    })
 }
 
 /// A GLOBAL instruction: dword loads and stores and 32-bit atomics at a 64-bit address, unchecked but for the

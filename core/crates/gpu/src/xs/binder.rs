@@ -553,6 +553,7 @@ mod tests {
             reserved: [0; 2],
             vertex_buffers: [[0; 4]; xsemu_shader::binding::VERTEX_BUFFER_SLOTS as usize],
             known_runs: Default::default(),
+            typed_views: Default::default(),
         };
         let resolve = |a| if a == 0x1000 { 40 } else { UNRESOLVED };
         let resolve_sampler = |a| if a == 0x9000 { 7 } else { UNRESOLVED };
@@ -577,6 +578,7 @@ mod tests {
             reserved: [0; 2],
             vertex_buffers: [[0; 4]; xsemu_shader::binding::VERTEX_BUFFER_SLOTS as usize],
             known_runs: Default::default(),
+            typed_views: Default::default(),
         };
         let layout = [param(RootType::ResourceHeap, 1, 0, 4), param(RootType::SamplerHeap, 1, 1, 5), param(RootType::Table, 1, 2, 6)];
         let resolve = |a| if a == 0x3000_0000 { 900 } else { UNRESOLVED };
@@ -611,6 +613,7 @@ mod tests {
             reserved: [0; 2],
             vertex_buffers: [[0; 4]; xsemu_shader::binding::VERTEX_BUFFER_SLOTS as usize],
             known_runs: Default::default(),
+            typed_views: Default::default(),
         };
         let mut args = RootArgs::default();
         args.set_constants(0, 0, &[5, 0x9040]);
@@ -659,6 +662,7 @@ mod tests {
             reserved: [0; 2],
             vertex_buffers: [[0; 4]; xsemu_shader::binding::VERTEX_BUFFER_SLOTS as usize],
             known_runs: Default::default(),
+            typed_views: Default::default(),
         };
         b.tables[0] = 40;
         let span = |descriptors, sampler| Some(TableSpan { descriptors, sampler });

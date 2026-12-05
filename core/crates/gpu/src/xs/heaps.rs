@@ -474,6 +474,7 @@ impl Bindless {
             reserved: [0; 2],
             vertex_buffers: [[0; 4]; xsemu_shader::binding::VERTEX_BUFFER_SLOTS as usize],
             known_runs: Default::default(),
+            typed_views: Default::default(),
         }
     }
 
