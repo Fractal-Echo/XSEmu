@@ -75,6 +75,7 @@ private slots:
     void aRunnerWithoutPrecacheSaysSo();
     void warmupRefusesWithoutTheRuntime();
     void launchRefusalForTheMissingRuntimeReadsOnce();
+    void aBrokenVersionMustUpdateAndANewVersionEmptiesItsCaches();
     void nvidiaRunnerPrecachesRecordedPipelines();
     void busyMarkerBlocksPlayAndWarmup();
     void runningEmulatorProcessBlocks();
@@ -100,7 +101,7 @@ private:
     void checkRunsGet(const QString& id, const QString& deviceType, const QList<SettingCase>& settings, const QList<OptionCase>& options);
     Game fixtureGame(const QString& title) const;
     void installFakeKelvaroq() const { installFakeRunner(QStringLiteral("kelvaroq")); }
-    void installFakeRunner(const QString& id) const;
+    void installFakeRunner(const QString& id, const QString& version = {}) const;
     WarmupRun precache(const QString& id, const Game& game, QStringList* steps = nullptr);
     QTemporaryDir m_fixtures;
     std::unique_ptr<QTemporaryDir> m_dir;
@@ -118,7 +119,7 @@ void TestControllers::initTestCase()
     QFile feed(m_fixtures.filePath(QStringLiteral("feed.json")));
     QVERIFY(feed.open(QIODevice::WriteOnly));
     feed.write(R"({"kelvaroq": {"keep": true}, "victory-dexnom": {"keep": true}, "victory-7900xtx": {"keep": true}, "coolfox": {"keep": true}, )"
-               R"("percyscarlett": {"keep": true}, "victory-nvidia": {"keep": true}})");
+               R"("percyscarlett": {"keep": true}, "victory-nvidia": {"keep": true}, "larp": {"keep": true}})");
     feed.close();
     qputenv("XSEMU_RUNNER_FEED", feed.fileName().toUtf8());
     QVERIFY(DevFixtures::materialize(QStringLiteral(XSEMU_FIXTURES_DIR "/games"), m_fixtures.filePath(QStringLiteral("games"))));
@@ -156,7 +157,7 @@ Game TestControllers::fixtureGame(const QString& title) const
     return {};
 }
 
-void TestControllers::installFakeRunner(const QString& id) const
+void TestControllers::installFakeRunner(const QString& id, const QString& version) const
 {
     const RunnerSpec* spec = Runners::find(id);
     QVERIFY(spec);
@@ -166,7 +167,9 @@ void TestControllers::installFakeRunner(const QString& id) const
     QVERIFY(QFile::copy(QStringLiteral(XSEMU_FAKE_EMULATOR_PATH), exe));
     QFile rec(QDir(spec->dataDir()).filePath(QStringLiteral("runner.json")));
     QVERIFY(rec.open(QIODevice::WriteOnly | QIODevice::Truncate));
-    rec.write(QJsonDocument(QJsonObject{{QStringLiteral("id"), spec->id}, {QStringLiteral("version"), spec->pinnedVersion()}, {QStringLiteral("executable"), spec->executable}}).toJson());
+    rec.write(QJsonDocument(QJsonObject{{QStringLiteral("id"), spec->id}, {QStringLiteral("version"), version.isEmpty() ? spec->pinnedVersion() : version},
+                                        {QStringLiteral("executable"), spec->executable}})
+                  .toJson());
 }
 
 void TestControllers::runnerPrecacheRunsEachStep()
@@ -1581,6 +1584,85 @@ void TestControllers::launchRefusalForTheMissingRuntimeReadsOnce()
     QVERIFY(!emu.start(game, 0, &error));
     QCOMPARE(error, check.reason);
     QVERIFY(m_gate->isFree());
+}
+
+// larp 2026.12.05 shipped an empty shader-replace folder: the catalog lists it in brokenVersions, so a
+// copy at it is refused until it is updated, and the first run of the new version empties the cache
+// folders clearOnVersionChange names (what the old version made) and nothing else.
+void TestControllers::aBrokenVersionMustUpdateAndANewVersionEmptiesItsCaches()
+{
+    const QString id = QStringLiteral("larp");
+    const RunnerSpec* spec = Runners::find(id);
+    QVERIFY(spec);
+    const QString broken = QStringLiteral("2026.12.05");
+    QVERIFY(spec->isBrokenVersion(broken));
+    QVERIFY(!spec->isBrokenVersion(spec->pinnedVersion()));
+    installFakeRunner(id, broken);
+    const QDir dir(spec->dataDir());
+    const auto seed = [&dir](const QString& file) {
+        QVERIFY(dir.mkpath(QFileInfo(dir.filePath(file)).path()));
+        QFile f(dir.filePath(file));
+        QVERIFY(f.open(QIODevice::WriteOnly));
+        f.write("made by an earlier version\n");
+    };
+    const QStringList cleared = {QStringLiteral("cache/shaders/0a/translation"), QStringLiteral("cache/pipelines/blobs/ab/blob")};
+    const QStringList kept = {QStringLiteral("cache/dstorage/decoded"), QStringLiteral("cache/images/patched"), QStringLiteral("data/settings")};
+    for (const QString& file : cleared + kept)
+        seed(file);
+
+    const Game game = fixtureGame(QStringLiteral("Signal Garden"));
+    m_settings->setGameOverride(game.titleId(), QStringLiteral("runner"), id);
+    RunnerManager runners;
+    const RunnerManager::Status st = runners.status(id);
+    QCOMPARE(st.state, RunnerManager::State::UpdateAvailable);
+    QVERIFY(st.mustUpdate);
+    QCOMPARE(st.updateVersion, spec->pinnedVersion());
+    QVERIFY(runners.isRunnable(id));
+    EmulatorController emu(*m_settings, *m_gate);
+    emu.setRunners(&runners);
+    const auto check = emu.checkLaunch(game);
+    QCOMPARE(check.problem, EmulatorController::LaunchCheck::Problem::RunnerMustUpdate);
+    QVERIFY2(check.reason.contains(broken) && check.reason.contains(spec->pinnedVersion()), qPrintable(check.reason));
+    QString error;
+    QVERIFY(!emu.start(game, 0, &error));
+    QCOMPARE(error, check.reason);
+    QVERIFY(m_gate->isFree());
+    WarmupController w(*m_settings, *m_gate);
+    w.setRunners(&runners);
+    QCOMPARE(w.checkStart(game), check.reason);
+    for (const QString& file : cleared + kept)
+        QVERIFY2(QFileInfo::exists(dir.filePath(file)), qPrintable(file)); // nothing is touched by a refusal
+
+    const auto play = [&] {
+        QSignalSpy exited(&emu, &EmulatorController::exited);
+        QString why;
+        QVERIFY2(emu.start(game, 0, &why), qPrintable(why));
+        QVERIFY(!exited.wait(1500));
+        QVERIFY(emu.isActive());
+        emu.stop();
+        QTRY_COMPARE_WITH_TIMEOUT(emu.state(), EmulatorController::State::Idle, 15000);
+    };
+    installFakeRunner(id); // updated to the pin
+    QVERIFY(!runners.status(id).mustUpdate);
+    QVERIFY(emu.checkLaunch(game).ok());
+    play();
+    for (const QString& file : cleared)
+        QVERIFY2(!QFileInfo::exists(dir.filePath(file)), qPrintable(file));
+    QVERIFY(!QFileInfo::exists(dir.filePath(QStringLiteral("cache/shaders"))));
+    QVERIFY(!QFileInfo::exists(dir.filePath(QStringLiteral("cache/pipelines"))));
+    for (const QString& file : kept)
+        QVERIFY2(QFileInfo::exists(dir.filePath(file)), qPrintable(file));
+    QFile marker(dir.filePath(QStringLiteral("caches-version")));
+    QVERIFY(marker.open(QIODevice::ReadOnly));
+    QCOMPARE(QString::fromUtf8(marker.readAll()).trimmed(), spec->pinnedVersion());
+    marker.close();
+
+    // the next run of the same version keeps what the first one made
+    for (const QString& file : cleared)
+        seed(file);
+    play();
+    for (const QString& file : cleared)
+        QVERIFY2(QFileInfo::exists(dir.filePath(file)), qPrintable(file));
 }
 
 void TestControllers::nvidiaRunnerPrecachesRecordedPipelines()

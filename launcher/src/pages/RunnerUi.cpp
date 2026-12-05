@@ -146,6 +146,11 @@ void updateStatusBadge(Badge* b, const RunnerManager::Status& st)
     case S::BuiltIn:
     case S::Installed: b->setText(QStringLiteral("Installed")); b->setTone(Theme::Tone::Success); break;
     case S::UpdateAvailable:
+        if (st.mustUpdate) {
+            b->setText(QStringLiteral("Update required: %1").arg(st.updateVersion));
+            b->setTone(Theme::Tone::Warning);
+            break;
+        }
         b->setText(st.updateVersion.isEmpty() ? QStringLiteral("Update available") : QStringLiteral("Update available: %1").arg(st.updateVersion));
         b->setTone(Theme::Tone::Accent);
         break;

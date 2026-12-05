@@ -2210,7 +2210,8 @@
         "the source still carries title-derived data: GPU instruction words used as patch templates (larp-shader emit/by_hash), a hook table for one exact executable (larp-game hooks.rs) and bcpack-tables.bin, whose origin is undocumented; XSEMU-PACKAGE.md in the source zip lists them",
         "larp/index.json beside the {tag} folders lists the versions, and scripts/pin_runners.py moves the pin from it",
         "the launch is the one the release starts the game with (bin\\launch.ps1): every LARP_* variable cleared but LARP_CACHE_DIR, LARP_DATA_DIR, LARP_FRAME_RATE (60 unless set), LARP_DLSS_PATH and LARP_FSR_PATH; run <exe> --execute, --console series-s for a Series S (series-x for a Series X, larp's default, which the script leaves out), --stream-budget 2000 when chosen, then -- and -skipToIIS (the title's own argument for skipping its intro videos) unless the intro is kept. The stream budget is a switch listed before Skip intro videos, so its arguments come before -- in every launcher (options' arguments precede settings'). The cache and data live in the runner's own folder, not the package's as the script has them, so they outlive updates. The working directory is bin\\ (the script's is the package folder); larp finds shader-replace and D3D12 beside its executable and gets absolute paths, so nothing changes.",
-        "a first run holds the title's input at its menu until larp has made every pipeline queued so far (larp-gpu pipeline/make.rs, holding_input): about 58,000 graphics pipelines from the menu's first batch, on three quarters of the logical processors (2 to 24 workers), with the count across the top of the picture; its author measured 83,579 made anew in 253 s on 32 threads. The second batch, about 23,500, is made beside the title once a game starts. The pipelines' blobs stay in LARP_CACHE_DIR, and later runs make them from there."
+        "a first run holds the title's input at its menu until larp has made every pipeline queued so far (larp-gpu pipeline/make.rs, holding_input): about 58,000 graphics pipelines from the menu's first batch, on three quarters of the logical processors (2 to 24 workers), with the count across the top of the picture; its author measured 83,579 made anew in 253 s on 32 threads. The second batch, about 23,500, is made beside the title once a game starts. The pipelines' blobs stay in LARP_CACHE_DIR, and later runs make them from there.",
+        "brokenVersions: 2026.12.05 shipped an empty shader-replace\\ folder (CAPA-137, ZOR-833), so its ray-traced shadows and lighting are wrong; the launcher offers the pin and refuses Play until it is updated. clearOnVersionChange: larp's translated shaders (keyed by the translator's build) and pipeline blobs (named by the final code's hash, a replacement's included) cannot serve another version's output, but each version change leaves the last one's behind, gigabytes of it; the launcher empties both before the first run of a new version. dstorage and images are kept."
       ],
       "summary": "Community-runtime fork with FSR and DLSS upscaling, frame generation, Reflex and an in-game settings menu (F10).",
       "badge": "NVIDIA",
@@ -2342,6 +2343,8 @@
         }
       ],
       "cacheDir": "{runnerDir}/cache",
+      "brokenVersions": ["2026.12.05"],
+      "clearOnVersionChange": ["{runnerDir}/cache/shaders", "{runnerDir}/cache/pipelines"],
       "stop": "sysCommandClose",
       "stopGraceMs": 10000,
       "embed": "docked"

@@ -116,6 +116,8 @@ private slots:
     void aFetchReplacesTheListSavesItAndPointersStayValid();
     void aRefusedOrFailedFetchKeepsTheList();
     void aPinMovedInTheCatalogIsOfferedWithoutALauncherRelease();
+    void aBrokenInstalledVersionIsOfferedThePinAndNeverRepaired();
+    void aVersionChangeEmptiesOnlyTheDeclaredFoldersAndNeverFollowsALink();
     void aFetchedListThatLeavesRunnersOutKeepsThem();
     void aRedirectIsHeldToTheSameRule();
     void mirrorsAreReadAndABrokenOneLeavesTheEntryOut();
@@ -212,6 +214,12 @@ void TestRunnerCatalog::anEntryThatBreaksARuleIsLeftOutByName()
         {with(releaseRunner(QStringLiteral("config-out")), QStringLiteral("configFile"), QStringLiteral("{runnerDir}/../../Startup/x.cmd")), QStringLiteral("configFile")},
         {with(releaseRunner(QStringLiteral("config-abs")), QStringLiteral("configFile"), QStringLiteral("C:/Users/x.toml")), QStringLiteral("configFile")},
         {with(releaseRunner(QStringLiteral("cache-out")), QStringLiteral("cacheDir"), QStringLiteral("{gameDir}/cache")), QStringLiteral("cacheDir")},
+        {with(releaseRunner(QStringLiteral("broken-pin")), QStringLiteral("brokenVersions"), QJsonArray{QStringLiteral("V1.0.0")}), QStringLiteral("brokenVersions names the pinned")},
+        {with(releaseRunner(QStringLiteral("broken-empty")), QStringLiteral("brokenVersions"), QJsonArray{QString()}), QStringLiteral("brokenVersions")},
+        {with(releaseRunner(QStringLiteral("clear-out")), QStringLiteral("clearOnVersionChange"), QJsonArray{QStringLiteral("{runnerDir}/../NVIDIA/DXCache")}),
+         QStringLiteral("clearOnVersionChange")},
+        {with(releaseRunner(QStringLiteral("clear-abs")), QStringLiteral("clearOnVersionChange"), QJsonArray{QStringLiteral("C:/Users/x/AppData/Local/larp")}),
+         QStringLiteral("clearOnVersionChange")},
         {with(releaseRunner(QStringLiteral("config-value")), QStringLiteral("configPaths"),
               QJsonArray{QJsonObject{{QStringLiteral("key"), QStringLiteral("x")}, {QStringLiteral("value"), QStringLiteral("C:/Windows")}, {QStringLiteral("create"), true}}}),
          QStringLiteral("value")},
@@ -459,6 +467,89 @@ void TestRunnerCatalog::aPinMovedInTheCatalogIsOfferedWithoutALauncherRelease()
     QCOMPARE(st.state, RunnerManager::State::UpdateAvailable);
     QCOMPARE(st.updateVersion, QStringLiteral("v1.1.0"));
     QVERIFY(!st.updateFromUpstream);
+}
+
+// A package that shipped broken is listed in brokenVersions: a copy at it is offered the pin, even from a
+// version newer than the pin, and a repair never puts it back.
+void TestRunnerCatalog::aBrokenInstalledVersionIsOfferedThePinAndNeverRepaired()
+{
+    AppSettings settings(m_dir.filePath(QStringLiteral("broken.ini")));
+    settings.setRunnerCatalogUrl(m_server.url().toString());
+    RunnerManager manager;
+    manager.setSettings(&settings);
+    m_server.body = document({with(releaseRunner(QStringLiteral("mend"), QStringLiteral("v1.1.0")), QStringLiteral("brokenVersions"),
+                                   QJsonArray{QStringLiteral("v1.0.0"), QStringLiteral("v2.0.0")})});
+    QSignalSpy done(&manager.catalogFetch(), &RunnerCatalogFetch::finished);
+    QVERIFY(manager.refreshCatalog());
+    QVERIFY(done.wait(10000));
+    const RunnerSpec* spec = manager.spec(QStringLiteral("mend"));
+    QVERIFY(spec);
+    QCOMPARE(spec->brokenVersions, (QStringList{QStringLiteral("v1.0.0"), QStringLiteral("v2.0.0")}));
+    writeFile(QDir(spec->installDir()).filePath(spec->executable), "installed build\n");
+    const auto record = [&](const QString& version) {
+        writeFile(QDir(Paths::runnerDir(spec->id)).filePath(QStringLiteral("runner.json")),
+                  QJsonDocument(QJsonObject{{QStringLiteral("id"), spec->id}, {QStringLiteral("version"), version}, {QStringLiteral("executable"), spec->executable}})
+                      .toJson());
+        return manager.status(spec->id);
+    };
+    for (const QString& broken : {QStringLiteral("v1.0.0"), QStringLiteral("V2.0.0")}) {
+        const RunnerManager::Status st = record(broken);
+        QCOMPARE(st.state, RunnerManager::State::UpdateAvailable);
+        QVERIFY(st.mustUpdate);
+        QCOMPARE(st.updateVersion, QStringLiteral("v1.1.0"));
+        QVERIFY(st.repairVersion.isEmpty());
+        QVERIFY2(RunnerManager::mustUpdateReason(*spec, st).contains(QStringLiteral("Update it to v1.1.0")), qPrintable(RunnerManager::mustUpdateReason(*spec, st)));
+    }
+    const RunnerManager::Status pinned = record(QStringLiteral("v1.1.0"));
+    QCOMPARE(pinned.state, RunnerManager::State::Installed);
+    QVERIFY(!pinned.mustUpdate);
+    // a version newer than the pin that is not broken is kept, as before
+    const RunnerManager::Status newer = record(QStringLiteral("v1.2.0"));
+    QCOMPARE(newer.state, RunnerManager::State::Installed);
+    QVERIFY(!newer.mustUpdate);
+}
+
+// clearOnVersionChange is emptied once per installed version, before its first run, and only what it
+// names: a folder that is a link loses the link, never what the link points at.
+void TestRunnerCatalog::aVersionChangeEmptiesOnlyTheDeclaredFoldersAndNeverFollowsALink()
+{
+    RunnerSpec spec = RunnerCatalog::parse(document({with(releaseRunner(QStringLiteral("tidy")), QStringLiteral("clearOnVersionChange"),
+                                                          QJsonArray{QStringLiteral("{runnerDir}/cache/shaders"), QStringLiteral("{runnerDir}/cache/pipelines")})}))
+                          .runners.value(0);
+    QCOMPARE(spec.id, QStringLiteral("tidy"));
+    const QDir dir(spec.dataDir());
+    const QString elsewhere = m_dir.filePath(QStringLiteral("driver-cache"));
+    writeFile(QDir(elsewhere).filePath(QStringLiteral("kept.bin")), "not the runner's\n");
+    writeFile(dir.filePath(QStringLiteral("cache/shaders/a/b.bin")), "old\n");
+    writeFile(dir.filePath(QStringLiteral("cache/kept/c.bin")), "kept\n");
+#ifndef Q_OS_WIN
+    QVERIFY(QFile::link(elsewhere, dir.filePath(QStringLiteral("cache/pipelines"))));
+#endif
+
+    // not installed: nothing to compare with, nothing is touched
+    QVERIFY(spec.clearCachesOfOtherVersions().isEmpty());
+    QVERIFY(QFileInfo::exists(dir.filePath(QStringLiteral("cache/shaders/a/b.bin"))));
+
+    const auto installed = [&](const QString& version) {
+        writeFile(dir.filePath(QStringLiteral("runner.json")), QJsonDocument(QJsonObject{{QStringLiteral("version"), version}}).toJson());
+    };
+    installed(QStringLiteral("v1.0.0"));
+    const QString why = spec.clearCachesOfOtherVersions();
+    QVERIFY2(why.isEmpty(), qPrintable(why));
+    QVERIFY(!QFileInfo::exists(dir.filePath(QStringLiteral("cache/shaders"))));
+    QVERIFY(!QFileInfo(dir.filePath(QStringLiteral("cache/pipelines"))).isSymLink() && !QFileInfo::exists(dir.filePath(QStringLiteral("cache/pipelines"))));
+    QVERIFY(QFileInfo::exists(QDir(elsewhere).filePath(QStringLiteral("kept.bin"))));
+    QVERIFY(QFileInfo::exists(dir.filePath(QStringLiteral("cache/kept/c.bin"))));
+    QCOMPARE(readFile(dir.filePath(QStringLiteral("caches-version"))).trimmed(), QByteArray("v1.0.0"));
+
+    // the same version again keeps what its runs made; another version empties it again
+    writeFile(dir.filePath(QStringLiteral("cache/shaders/new.bin")), "made by v1.0.0\n");
+    QVERIFY(spec.clearCachesOfOtherVersions().isEmpty());
+    QVERIFY(QFileInfo::exists(dir.filePath(QStringLiteral("cache/shaders/new.bin"))));
+    installed(QStringLiteral("v1.1.0"));
+    QVERIFY(spec.clearCachesOfOtherVersions().isEmpty());
+    QVERIFY(!QFileInfo::exists(dir.filePath(QStringLiteral("cache/shaders/new.bin"))));
+    QCOMPARE(readFile(dir.filePath(QStringLiteral("caches-version"))).trimmed(), QByteArray("v1.1.0"));
 }
 
 void TestRunnerCatalog::aFetchedListThatLeavesRunnersOutKeepsThem()

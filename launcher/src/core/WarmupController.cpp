@@ -107,6 +107,8 @@ QString WarmupController::checkStart(const Game& forGame) const
         // a program of its own: the pre-cache is its own steps, and nothing runs if it has none
         if (!m_runners || !m_runners->isRunnable(spec.id))
             return QStringLiteral("%1 is not installed. Install it on the Runners page, or pick another runner for this game.").arg(spec.name);
+        if (const RunnerManager::Status st = m_runners->status(spec.id); st.mustUpdate)
+            return RunnerManager::mustUpdateReason(spec, st);
         // An update from before the carry, or a crash between the swap and the copy, can leave
         // app/ without the runtime the kept rollback copy still has: put it back now, offline,
         // instead of refusing a pre-cache that would then succeed.
@@ -367,7 +369,10 @@ void WarmupController::startRunnerStep()
     m_progress.etaS.reset();
     m_progress.ramFreeMb = qint64(HardwareInfo::availableRam() / (1024 * 1024));
     m_stepClock.start();
-    if (const QString why = m_spec->writeConfig(tokens); !why.isEmpty()) {
+    QString why = m_spec->clearCachesOfOtherVersions();
+    if (why.isEmpty())
+        why = m_spec->writeConfig(tokens);
+    if (!why.isEmpty()) {
         m_error = why;
         onRunnerStepFinished(-1, static_cast<int>(QProcess::NormalExit));
         return;

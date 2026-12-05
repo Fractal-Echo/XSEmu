@@ -550,6 +550,21 @@ void LaunchErrors::showLaunchProblem(QWidget* window, Services& s, const Game& g
         d->open();
         return;
     }
+    case P::RunnerMustUpdate: {
+        const RunnerSpec& runner = *s.emulator.runnerFor(game);
+        const RunnerManager::Status st = s.runners.status(runner.id);
+        auto* d = new Dialog(window, 500);
+        begin(d, QStringLiteral("warning"), Theme::Tone::Warning, QStringLiteral("%1 must be updated").arg(runner.name));
+        d->body()->addWidget(paragraph(check.reason));
+        d->addButton(actionButton(d, QStringLiteral("Open Runners"), [window] {
+            if (auto* main = qobject_cast<MainWindow*>(window))
+                main->showPage(Page::Runners);
+        }, Button::Variant::Secondary));
+        d->addButton(actionButton(d, QStringLiteral("Update to %1").arg(st.updateVersion.isEmpty() ? runner.pinnedVersion() : st.updateVersion),
+                                  [&s, id = runner.id] { s.runners.install(id); }, Button::Variant::Primary, QStringLiteral("refresh")));
+        d->open();
+        return;
+    }
     case P::RunnerRuntimeMissing: {
         const RunnerSpec& runner = *s.emulator.runnerFor(game);
         auto* d = new Dialog(window, 500);

@@ -101,6 +101,13 @@ class Check(unittest.TestCase):
         self.assertRefused(edited(lambda c: runner(c, "mandy")["configPaths"][0].update(create=True)), "mandy", "configPaths")
         self.assertRefused(edited(lambda c: runner(c, "mandy")["configPaths"][0].update(key="x\n[run]")), "mandy", "configPaths")
 
+    def test_broken_versions_never_name_the_pin_and_caches_to_clear_stay_in_the_runners_folders(self):
+        self.assertRefused(edited(lambda c: runner(c, "larp")["brokenVersions"].append(runner(c, "larp")["releaseTag"])), "larp", "pinned version")
+        self.assertRefused(edited(lambda c: runner(c, "larp").update(brokenVersions=[""])), "larp", "brokenVersions")
+        self.assertRefused(edited(lambda c: runner(c, "larp")["clearOnVersionChange"].append("{runnerDir}/../NVIDIA/DXCache")),
+                           "larp", "clearOnVersionChange")
+        self.assertRefused(edited(lambda c: runner(c, "larp")["clearOnVersionChange"].append("C:/Users")), "larp", "clearOnVersionChange")
+
     def test_the_launchers_own_ids_are_refused(self):
         self.assertRefused(edited(lambda c: runner(c, "sandbar").update(id="xsemu")), "xsemu", "id")
         self.assertRefused(edited(lambda c: runner(c, "sandbar").update(id="custom-0123456789abcdef0123")), "custom-0123456789abcdef0123", "id")

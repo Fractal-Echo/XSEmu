@@ -9,6 +9,8 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QSaveFile>
 #include <QThread>
 #include <QUrl>
@@ -337,6 +339,40 @@ QString RunnerSpec::writeConfig(const QList<QPair<QString, QString>>& values) co
     QSaveFile f(file);
     if (!f.open(QIODevice::WriteOnly) || f.write(text.toUtf8()) < 0 || !f.commit())
         return QStringLiteral("XSEmu Launcher could not write %1: %2").arg(QDir::toNativeSeparators(file), f.errorString());
+    return {};
+}
+
+QString RunnerSpec::clearCachesOfOtherVersions() const
+{
+    if (clearOnVersionChange.isEmpty())
+        return {};
+    const QDir dir(dataDir());
+    QFile record(dir.filePath(QStringLiteral("runner.json")));
+    if (!record.open(QIODevice::ReadOnly))
+        return {};
+    const QString version = QJsonDocument::fromJson(record.readAll()).object().value(QLatin1String("version")).toString();
+    if (version.isEmpty())
+        return {};
+    const QString marker = dir.filePath(QStringLiteral("caches-version"));
+    QFile last(marker);
+    if (last.open(QIODevice::ReadOnly) && QString::fromUtf8(last.readAll()).trimmed() == version)
+        return {};
+    last.close();
+    const QList<QPair<QString, QString>> roots = {{QStringLiteral("runnerDir"), dataDir()}, {QStringLiteral("installDir"), installDir()}};
+    for (const QString& folder : clearOnVersionChange) {
+        const QString path = QDir::cleanPath(expand(folder, roots));
+        const QFileInfo fi(path);
+        if (!fi.exists() && !fi.isSymLink())
+            continue;
+        // a link is removed, never what it points at
+        const bool gone = fi.isSymLink() || fi.isJunction() || !fi.isDir() ? QFile::remove(path) : QDir(path).removeRecursively();
+        if (!gone)
+            return QStringLiteral("XSEmu Launcher could not empty %1 before the first run of %2 %3. Close anything that has files open in it and try again.")
+                .arg(QDir::toNativeSeparators(path), name, version);
+    }
+    QSaveFile out(marker);
+    if (!out.open(QIODevice::WriteOnly) || out.write(version.toUtf8() + '\n') < 0 || !out.commit())
+        return QStringLiteral("XSEmu Launcher could not write %1: %2").arg(QDir::toNativeSeparators(marker), out.errorString());
     return {};
 }
 

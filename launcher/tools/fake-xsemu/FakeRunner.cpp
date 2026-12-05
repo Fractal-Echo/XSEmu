@@ -183,6 +183,8 @@ QString kind(const QString& program, QStringList& args)
     const QString base = QFileInfo(program).completeBaseName();
     if (base == QLatin1String("kelvaroq-engine"))
         return QStringLiteral("kelvaroq");
+    if (base == QLatin1String("larp"))
+        return QStringLiteral("larp");
     if (base == QLatin1String("victory")) {
         if (program.contains(QLatin1String("dexnom")))
             return QStringLiteral("victory-dexnom");

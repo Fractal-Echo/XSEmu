@@ -124,6 +124,10 @@ EmulatorController::LaunchCheck EmulatorController::checkLaunch(const Game& game
         c.problem = LaunchCheck::Problem::RunnerNotInstalled;
         c.reason = QStringLiteral("%1 runs with %2, which is not installed. Install it on the Runners page, or pick another runner for this game.").arg(game.title(), spec.name);
         return c;
+    } else if (const RunnerManager::Status st = m_runners->status(spec.id); st.mustUpdate) {
+        c.problem = LaunchCheck::Problem::RunnerMustUpdate;
+        c.reason = RunnerManager::mustUpdateReason(spec, st);
+        return c;
     } else if (const QString why = spec.runtimeProblem(); !why.isEmpty()) {
         // a runner that needs a Direct3D 12 runtime Windows 10 does not have beside it is refused here,
         // not started to fail in its first frame; first put back what the kept rollback copy still has
@@ -303,7 +307,10 @@ bool EmulatorController::startRunner(const RunnerSpec& spec, const Game& game, Q
     const QString exe = QDir(game.folder).filePath(game.exe);
     const auto tokens = spec.tokens(game.folder, exe, game.titleId(), LaunchConfig::deviceType(m_settings, game.titleId(), spec), 0);
     const QVariantMap overrides = m_settings.gameOverrides(game.titleId());
-    if (const QString why = spec.writeConfig(tokens); !why.isEmpty()) {
+    QString why = spec.clearCachesOfOtherVersions();
+    if (why.isEmpty())
+        why = spec.writeConfig(tokens);
+    if (!why.isEmpty()) {
         if (error)
             *error = why;
         m_gate.release(ProcessGate::Owner::Game);

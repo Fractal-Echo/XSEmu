@@ -252,6 +252,8 @@
         "precacheMethod": {"type": "string"},
         "precacheNote": {"type": "string"},
         "cacheDir": {"type": "string", "pattern": "^\\{(runnerDir|installDir)\\}/(?![/\\\\])(?![A-Za-z]:)(?!(.*[/\\\\])?\\.\\.([/\\\\]|$))[^{]+$", "description": "Inside {runnerDir}/ or {installDir}/."},
+        "brokenVersions": {"type": "array", "items": {"type": "string", "minLength": 1}, "uniqueItems": true, "description": "Versions that cannot run games as meant: a copy at one is offered the pin, and Play and Warm-up refuse it until it is updated. Never the pin."},
+        "clearOnVersionChange": {"type": "array", "items": {"type": "string", "pattern": "^\\{(runnerDir|installDir)\\}/(?![/\\\\])(?![A-Za-z]:)(?!(.*[/\\\\])?\\.\\.([/\\\\]|$))[^{]+$"}, "uniqueItems": true, "description": "Folders inside {runnerDir}/ or {installDir}/ holding what one installed version made: emptied before a run or pre-cache when the installed version is not the one that last ran."},
         "configFile": {"type": "string", "pattern": "^\\{(runnerDir|installDir)\\}/(?![/\\\\])(?![A-Za-z]:)(?!(.*[/\\\\])?\\.\\.([/\\\\]|$))[^{]+$", "description": "Inside {runnerDir}/ or {installDir}/."},
         "configPaths": {
           "type": "array",

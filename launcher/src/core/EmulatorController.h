@@ -66,7 +66,7 @@ public:
     };
 
     struct LaunchCheck {
-        enum class Problem { None, NoRunner, EmulatorMissing, EmulatorTooOld, RunnerNotInstalled, RunnerRuntimeMissing, GameFilesMissing, Busy, OtherEmulatorRunning, NotEnoughRam };
+        enum class Problem { None, NoRunner, EmulatorMissing, EmulatorTooOld, RunnerNotInstalled, RunnerMustUpdate, RunnerRuntimeMissing, GameFilesMissing, Busy, OtherEmulatorRunning, NotEnoughRam };
         Problem problem = Problem::None;
         QString reason;          // a human sentence, empty when ok
         QStringList processes;   // OtherEmulatorRunning: "name pid"

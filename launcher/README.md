@@ -165,7 +165,7 @@ How the launcher gets it (`src/core/RunnerCatalog.cpp`):
   document with no usable entry is refused, so a broken list never takes every runner away. A runner
   is downloaded and run, so every download and clone URL must be https, every pin a full lowercase
   SHA-256 or commit id, every path inside an install relative, and every path the launcher writes
-  for a runner (`configFile`, `cacheDir`, a made `configPaths` folder) inside `{runnerDir}/` or
+  for a runner (`configFile`, `cacheDir`, a made `configPaths` folder, a `clearOnVersionChange` folder) inside `{runnerDir}/` or
   `{installDir}/`. A game that is running keeps the runner entry it started with. The download is checked against its SHA-256 before it is unpacked, as before.
 - Only https is fetched, redirects included, and a fetch has 15 seconds in all. For testing a catalog before it lands, the settings file's
   `runners/catalogUrl` (`AppSettings::runnerCatalogUrls`) names one other address, used alone; no page
@@ -184,6 +184,8 @@ it publishes, and is downloaded only from that mirror; commit updates come only 
 home, since a copy may lag behind the pin. The install record (`runner.json`, `source`) names who
 served the copy, and a card whose copy came from a mirror says which one. List a mirror only after checking that it serves the pin; launchers from before this
 field ignore it.
+
+**Broken versions and stale caches.** `brokenVersions` lists versions of a runner that cannot run games as meant, such as a package that shipped without its files; it never names the pin. A copy at one is offered the pin as its update, even from a newer version; a repair never puts it back; its card says **Update required**, and Play and Warm-up refuse it with an Update button. `clearOnVersionChange` lists folders inside `{runnerDir}/` or `{installDir}/` that hold what one installed version made (translated shaders, pipeline blobs). Before a run or pre-cache, when the version in `runner.json` is not the one in `<runnerDir>/caches-version`, the launcher empties them and writes that version there. A folder that is a link loses the link, never what it points at. Launchers from before these fields ignore them.
 
 **Adding or changing a runner** is a pull request against `runners/catalog.json` on `main`. Never remove or rename an id: a launcher that drops a runner from its list loses the card that uninstalls it. Retire a runner with `replacedBy` instead. Once it
 merges, every launcher picks it up at its next start or Refresh, without a launcher release. The

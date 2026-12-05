@@ -669,6 +669,7 @@ RunnerManager::Status RunnerManager::status(const QString& id) const
         s.updateVersion = want.version;
         s.updateFromUpstream = want.upstream;
         s.updateVerified = want.verified;
+        s.mustUpdate = spec->isBrokenVersion(s.installedVersion);
         const RunnerUpdate::Entry entry = m_updates->entry(spec->id);
         if (want.version.isEmpty() && !s.installedVersion.isEmpty()
             && s.installedVersion.compare(spec->pinnedVersion(), Qt::CaseInsensitive) != 0 && isKnownVersion(*spec, s.installedVersion)) {
@@ -703,8 +704,9 @@ RunnerManager::Target RunnerManager::target(const RunnerSpec& spec, const QStrin
     if (spec.shipsWithLauncher() || !spec.isPinned() || !spec.replacedBy.isEmpty())
         return want; // nothing on this PC to install: no update can be offered either
     const QString pin = spec.pinnedVersion();
-    if (installed.isEmpty()) {
-        // a record without a version (an old or hand-edited install): the pin is the only version known
+    if (installed.isEmpty() || spec.isBrokenVersion(installed)) {
+        // a record without a version (an old or hand-edited install), or a version the catalog lists as
+        // broken: the pin is what to install
         want.version = pin;
         return want;
     }
@@ -894,8 +896,8 @@ bool RunnerManager::hasInstall(const QString& id) const { return !installRecord(
 
 bool RunnerManager::isKnownVersion(const RunnerSpec& spec, const QString& version) const
 {
-    if (version.isEmpty())
-        return false;
+    if (version.isEmpty() || spec.isBrokenVersion(version))
+        return false; // a repair never puts a broken version back
     if (spec.pinnedVersion().compare(version, Qt::CaseInsensitive) == 0)
         return true;
     // A custom runner only ever installs the commit it was imported at: an answer an earlier launcher
@@ -945,6 +947,12 @@ bool RunnerManager::isRunnable(const QString& id) const
 {
     const Status s = status(id);
     return s.state == State::BuiltIn || ((s.state == State::Installed || s.state == State::UpdateAvailable) && QFileInfo::exists(s.executable));
+}
+
+QString RunnerManager::mustUpdateReason(const RunnerSpec& spec, const Status& status)
+{
+    return QStringLiteral("%1 %2 is a broken version that cannot run games as meant. Update it to %3 on the Runners page. Nothing was started.")
+        .arg(spec.name, status.installedVersion, status.updateVersion.isEmpty() ? spec.pinnedVersion() : status.updateVersion);
 }
 
 bool RunnerManager::isInstallable(const QString& id) const

@@ -62,6 +62,9 @@ public:
         QString updateVersion;
         bool updateFromUpstream = false; // a newer release or commit from the runner's own repository
         bool updateVerified = true;      // the release published a SHA-256 (a commit id is its own check)
+        // The installed version is one the catalog lists as broken (RunnerSpec::brokenVersions): Play and
+        // Warm-up refuse it, and updateVersion is what replaces it.
+        bool mustUpdate = false;
         // A repair installs the version a left-over copy already has, when that is newer than the pin
         // and this launcher can make it again; empty when a repair takes the pin.
         QString repairVersion;
@@ -98,6 +101,8 @@ public:
 
     Status status(const QString& id) const;
     bool isRunnable(const QString& id) const; // built in, or installed (an update may be pending)
+    // Why Play and Warm-up refuse a copy at a broken version (Status::mustUpdate), as one sentence.
+    static QString mustUpdateReason(const RunnerSpec& spec, const Status& status);
     // True when the runner's folder holds an install record: what an update check asks about.
     bool hasInstall(const QString& id) const;
     // Installed or installable now: what the recommendation may pick.

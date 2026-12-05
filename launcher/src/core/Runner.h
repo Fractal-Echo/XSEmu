@@ -177,6 +177,12 @@ struct RunnerSpec {
     // they can be had (Runners::gpuUploadHeapsProblem) and otherwise names the disclaimer as the reason.
     bool recommendNeedsGpuUploadHeaps = false;
     QString cacheDir;        // its shader/pipeline cache (tokens allowed); empty: unknown
+    // Versions known not to run games as meant (a package that shipped without its files): a copy at one
+    // is offered the pin as an update, and Play and Warm-up refuse it until it is updated.
+    QStringList brokenVersions;
+    // Folders holding what one installed version made, inside {runnerDir}/ or {installDir}/: emptied
+    // before a run or pre-cache when the installed version is not the one that last ran.
+    QStringList clearOnVersionChange;
     // A config file written as TOML before every run and every pre-cache step, so the program finds
     // it wherever the runner is now: [paths] key = value for each entry (tokens allowed).
     struct ConfigPath {
@@ -228,6 +234,7 @@ struct RunnerSpec {
     QString pinnedVersion() const;
     // True when the list pins something installable on this OS (a tag with asset and hash, or a commit).
     bool isPinned() const;
+    bool isBrokenVersion(const QString& version) const { return !version.isEmpty() && brokenVersions.contains(version, Qt::CaseInsensitive); }
     QString repoUrl() const;     // the repository's web page: https://github.com/<repo>, or <forge>/<repo>
     QString forgeName() const;   // who answers for the repository, for people: "GitHub", a named forge's name, or the forge's host
     QString downloadUrl() const; // the asset or source archive: assetUrl, else the forge's release download URL
@@ -274,6 +281,10 @@ struct RunnerSpec {
     // Before every run and pre-cache: carries settings over (carrySettings), then writes configFile
     // atomically and makes the folders it names; returns why it could not (empty: done or nothing to do).
     QString writeConfig(const QList<QPair<QString, QString>>& tokens) const;
+    // Before every run and pre-cache: when the version runner.json names is not the one written to
+    // <runnerDir>/caches-version, empties each clearOnVersionChange folder and then writes it there;
+    // returns why it could not (empty: done or nothing to do).
+    QString clearCachesOfOtherVersions() const;
     // `text` with every line whose name starts with oldPrefix (after its indentation) renamed to newPrefix.
     static QString renamedSettings(const QString& text, const QString& oldPrefix, const QString& newPrefix);
 

@@ -11,6 +11,7 @@ schema cannot say:
     beside the {tag} folders lists its versions): otherwise nothing (the launcher's update check,
     scripts/pin_runners.py) can look for a newer release of it,
   * a mirror is not the runner's own repository, and no mirror is listed twice,
+  * brokenVersions never names the pin: the launcher would refuse to run the version it installs,
   * a switch that passes "--" (what follows is the game's) is the last to pass arguments: the launcher
     passes each switch's arguments in order and then each setting's, so any that came later would
     reach the game,
@@ -95,6 +96,13 @@ def problems(path: Path, validator) -> list[str]:
             if "--" in args:
                 out.append(f"{runner_id}: the switch {key!r} passes \"--\" but {passing[n + 1][0]!r} passes arguments after it, "
                            "which would reach the game")
+
+    for runner in runners:
+        broken = runner.get("brokenVersions")
+        tag, commit = runner.get("releaseTag"), runner.get("commit")
+        pin = tag if isinstance(tag, str) and tag else commit[:7] if isinstance(commit, str) else ""
+        if pin and isinstance(broken, list) and any(isinstance(v, str) and v.lower() == pin.lower() for v in broken):
+            out.append(f"{runner.get('id')}: brokenVersions names the pinned version {pin!r}")
 
     canonical = runner_catalog.dumps(catalog)
     if text != canonical:
