@@ -55,8 +55,13 @@ pub struct Stats {
     pub bound: AtomicU64,
     /// Each creation call, on the title's thread that made it.
     pub calls: Timed,
-    /// Of those calls' time: each shader container parsed into its program.
+    /// Of those calls' time: each shader container parsed into its program, each serialized pipeline's blocks parsed
+    /// into its programs, each program shared with the ones alive ([`super::compute::shared_native`]), and each
+    /// compute pipeline's origin looked up (`entry::from_bvh_builder`).
     pub parses: Timed,
+    pub deserializes: Timed,
+    pub shares: Timed,
+    pub origins: Timed,
     /// Each program translated, from its container to signed DXIL.
     pub translations: Timed,
     /// Each host pipeline's driver compile.
@@ -83,6 +88,9 @@ pub static STATS: Stats = Stats {
     bound: AtomicU64::new(0),
     calls: Timed::new(),
     parses: Timed::new(),
+    deserializes: Timed::new(),
+    shares: Timed::new(),
+    origins: Timed::new(),
     translations: Timed::new(),
     compiles: Timed::new(),
     waits: Timed::new(),
@@ -179,6 +187,12 @@ pub fn status() -> Vec<String> {
             "pipelines: container parses in creation calls {}, {} distinct containers",
             s.parses.describe(),
             CONTAINERS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, HashSet::len)
+        ),
+        format!(
+            "pipelines: serialized pipelines parsed {}; programs shared {}; origins looked up {}",
+            s.deserializes.describe(),
+            s.shares.describe(),
+            s.origins.describe()
         ),
         format!("pipelines: translations {}", s.translations.describe()),
         format!("pipelines: driver compiles {}", s.compiles.describe()),

@@ -737,7 +737,7 @@ unsafe fn create(
     let StageIo::Cs(io) = &native.io else { return Err((E_INVALIDARG, format!("{named}: the compute program has no dispatch settings"))) };
     let threads = io.threads;
     let program = StageRecipe::new(fitted(native, &root_signature), None, Vec::new(), named);
-    if super::entry::from_bvh_builder(cs as u64) {
+    if pipeline_stats::time(&STATS.origins, || super::entry::from_bvh_builder(cs as u64)) {
         let _ = program.rays.set(true);
     }
     let program = Arc::new(program);
@@ -747,12 +747,14 @@ unsafe fn create(
 
 /// `native`, shared, with its root layout fitted to the root signature it runs with ([`super::rootsig::Fit`]).
 fn fitted(native: &NativeProgram, root_signature: &Option<ComPtr<RootSignature>>) -> Arc<NativeProgram> {
-    let Some(r) = root_signature else { return compute::shared_native(native) };
-    let layout = r.inner.fit.apply(&native.layout, native.stage);
-    if layout == native.layout {
-        return compute::shared_native(native);
-    }
-    compute::shared_native(&NativeProgram { layout, ..native.clone() })
+    pipeline_stats::time(&STATS.shares, || {
+        let Some(r) = root_signature else { return compute::shared_native(native) };
+        let layout = r.inner.fit.apply(&native.layout, native.stage);
+        if layout == native.layout {
+            return compute::shared_native(native);
+        }
+        compute::shared_native(&NativeProgram { layout, ..native.clone() })
+    })
 }
 
 /// Hands out a pipeline built from `recipe` as `iid`: built now, or when first bound under `gpu.lazy_pipelines`.
@@ -1487,14 +1489,15 @@ unsafe fn deserialize_compute(
         (serialized_block(d.registers, "registers")?, serialized_block(d.metadata, "metadata")?, serialized_block(d.code, "code")?)
     };
     capture::capture_pipeline(&capture::Pipeline::Compute { registers, metadata, code });
-    let native = serialized::compute(registers, metadata, code).map_err(|why| (E_NOTIMPL, format!("the serialized pipeline: {why}")))?;
+    let native = pipeline_stats::time(&STATS.deserializes, || serialized::compute(registers, metadata, code))
+        .map_err(|why| (E_NOTIMPL, format!("the serialized pipeline: {why}")))?;
     // SAFETY: the caller's contract.
     let root_signature = unsafe { title_root(d.root_signature as *mut c_void) }?;
     let device = device_of(p)?;
     let StageIo::Cs(io) = &native.io else { unreachable!("a serialized compute program has dispatch settings") };
     let threads = io.threads;
     let program = StageRecipe::new(fitted(&native, &root_signature), None, Vec::new(), "the serialized compute program".into());
-    if super::entry::from_bvh_builder(code.as_ptr() as u64) {
+    if pipeline_stats::time(&STATS.origins, || super::entry::from_bvh_builder(code.as_ptr() as u64)) {
         let _ = program.rays.set(true);
     }
     let program = Arc::new(program);
@@ -1538,7 +1541,8 @@ unsafe fn deserialize_graphics(
                 serialized_block(d.vertex.metadata, "vertex metadata")?,
             ),
         };
-        serialized::graphics(serialized_block(d.registers, "registers")?, serialized_block(d.pipeline, "pipeline words")?, primitive, pixel)
+        let (registers, words) = (serialized_block(d.registers, "registers")?, serialized_block(d.pipeline, "pipeline words")?);
+        pipeline_stats::time(&STATS.deserializes, || serialized::graphics(registers, words, primitive, pixel))
     }
     .map_err(|why| (E_NOTIMPL, format!("the serialized pipeline: {why}")))?;
     // SAFETY: the caller's contract.
