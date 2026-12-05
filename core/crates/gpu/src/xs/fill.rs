@@ -7,9 +7,10 @@
 //! transitions left each subresource in ([`Tracked`]) and puts it back. A volume's subresources are its mips, each
 //! untiled slice by slice. Render targets, depth and UAV textures are GPU-only: their pages are never read.
 
+use std::collections::BTreeSet;
 use std::ffi::c_void;
 use std::ops::Range;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::System::Diagnostics::Debug::ReadProcessMemory;
@@ -173,8 +174,11 @@ enum Want {
     Used(Vec<u64>),
 }
 
+/// Each device's pages written since its last submit. The write watch is the process's, and a submit on any device
+/// drains it, so what one device takes is kept here for every other one.
+static WRITTEN: Mutex<Vec<Weak<Mutex<BTreeSet<u64>>>>> = Mutex::new(Vec::new());
+
 /// The device's textures waiting for their fill, and the queue that fills them.
-#[derive(Default)]
 pub struct Fills {
     pending: Mutex<Vec<Pending>>,
     /// Filled textures, whose pages are watched, and those waiting for their first fill, in the order of their last use.
@@ -185,9 +189,43 @@ pub struct Fills {
     host: Mutex<Option<Host>>,
     /// The tile heaps of placed textures made reserved ([`tiles`](super::tiles)), mapped on the fill queue.
     pub tiles: Arc<Tiles>,
+    /// Pages written since this device's last submit that another device's submit took from the write watch.
+    written: Arc<Mutex<BTreeSet<u64>>>,
+}
+
+impl Default for Fills {
+    fn default() -> Fills {
+        let written = Arc::default();
+        WRITTEN.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&written));
+        Fills {
+            pending: Mutex::default(),
+            watched: Mutex::default(),
+            bare: Mutex::default(),
+            host: Mutex::default(),
+            tiles: Arc::default(),
+            written,
+        }
+    }
 }
 
 impl Fills {
+    /// Every page written since this device's last submit: those still in the write watch, taken for every device in
+    /// the same step, and those another device took meanwhile.
+    fn take_written(&self) -> BTreeSet<u64> {
+        let mut all = WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+        let taken = super::descriptors::take_all_written();
+        all.retain(|w| {
+            let Some(other) = w.upgrade() else { return false };
+            if !Arc::ptr_eq(&other, &self.written) && !taken.is_empty() {
+                other.lock().unwrap_or_else(|e| e.into_inner()).extend(&taken);
+            }
+            true
+        });
+        let mut pages = std::mem::take(&mut *self.written.lock().unwrap_or_else(|e| e.into_inner()));
+        pages.extend(taken);
+        pages
+    }
+
     /// Fills `r` at the next submit, and again after each write to its pages.
     pub fn add(&self, r: &ComPtr<Resource>) {
         let _scope = owner_scope(Owner::GpuObjects);
@@ -263,7 +301,7 @@ impl Fills {
         let fresh = std::mem::take(&mut *self.pending.lock().unwrap_or_else(|e| e.into_inner()));
         // Every page written under any watched texture, taken once for all of them: textures can
         // share pages. A fresh texture's fill reads every page, so writes until now are in it.
-        let pages = super::descriptors::take_all_written();
+        let pages = self.take_written();
         let under = |p: &Pending| pages.range(p.address.saturating_sub(PAGE - 1)..p.address + p.bytes);
         let mut due: Vec<(ComPtr<Resource>, Want)> =
             fresh.iter().filter_map(|p| Resource::live(p.raw, p.serial)).map(|r| (r, Want::All)).collect();
