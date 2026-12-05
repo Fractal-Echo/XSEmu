@@ -254,6 +254,8 @@ pub enum Programs {
 
 #[cfg(test)]
 mod compile_cost;
+#[cfg(test)]
+mod compile_size;
 
 #[cfg(test)]
 impl PipelineState {

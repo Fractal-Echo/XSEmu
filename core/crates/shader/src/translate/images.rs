@@ -704,6 +704,29 @@ pub(super) fn lower(cx: &mut Ctx<'_, '_>, op: Op, m: &Mimg) -> Result<()> {
         _ => None,
     };
     let (class, views, write) = views(cx, &bound, position, class, m, level, quad);
+    #[cfg(any(test, feature = "testing"))]
+    {
+        let v = match &bound.view {
+            View::Read => "read".to_string(),
+            View::Write => "write".to_string(),
+            View::WriteIfStoredAt(s) => format!("write-if-stored-at x{}", s.len()),
+        };
+        *crate::testing::NOTE.lock().unwrap_or_else(|e| e.into_inner()) = format!(
+            "view {v}, place {}, sampler {}, cube {cube}, quad {quad}, sampled {:?}",
+            match &bound.place {
+                Place::At { load: None, .. } => "at".to_string(),
+                Place::At { .. } => "at+soffset".to_string(),
+                Place::Followed { ks, at, .. } => format!("followed ks{} at{:?}", ks.len(), at.as_ref().map(|a| a.len())),
+            },
+            match &bound.sampler {
+                None => "none",
+                Some(SamplerAt::Static(..)) => "static",
+                Some(SamplerAt::Heap(Place::Followed { .. })) => "heap followed",
+                Some(SamplerAt::Heap(_)) => "heap",
+            },
+            sampled.map(|s| s.lod)
+        );
+    }
     let word3 = (!store && views.contains(&true)).then(|| cx.get(Slot::from(m.srsrc) + 3));
     let sampler = bound.sampler.as_ref().map(|at| sampler_of_bound(cx, at, compared));
     let lod = match lod {

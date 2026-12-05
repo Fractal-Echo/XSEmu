@@ -83,6 +83,52 @@ pub fn take_op_costs() -> Vec<(&'static str, u64, u64)> {
     costs
 }
 
+/// SCRATCH: per DXIL instruction kind (dx.op calls by name), how many the finished functions hold, and their phi edges.
+pub(crate) static KINDS: std::sync::Mutex<std::collections::BTreeMap<String, u64>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+pub(crate) fn tally_kinds(m: &crate::dxil::Module, body: &crate::dxil::module::Body, when: &str) {
+    use crate::dxil::Op;
+    let mut k = KINDS.lock().unwrap_or_else(|e| e.into_inner());
+    for i in body.blocks.iter().flatten().map(|id| &body.insts[id.0 as usize]) {
+        let name = match &i.op {
+            Op::Bin(op, ..) => format!("bin {op:?}"),
+            Op::Cast(op, _) => format!("cast {op:?}"),
+            Op::Cmp(..) => "cmp".into(),
+            Op::Select { .. } => "select".into(),
+            Op::ExtractValue(..) => "extractvalue".into(),
+            Op::Call(f, _) => format!("call {}", m.function(*f).name),
+            Op::Alloca { .. } => "alloca".into(),
+            Op::Load { .. } => "load".into(),
+            Op::Store { .. } => "store".into(),
+            Op::Gep { .. } => "gep".into(),
+            Op::AtomicRmw { .. } | Op::CmpXchg { .. } => "atomic".into(),
+            Op::Phi(e) => {
+                *k.entry(format!("{when}phi edges")).or_default() += e.len() as u64;
+                "phi".into()
+            }
+            _ => "terminator".into(),
+        };
+        *k.entry(format!("{when}{name}")).or_default() += 1;
+    }
+    *k.entry(format!("{when}blocks")).or_default() += body.blocks.len() as u64;
+}
+
+pub(crate) static INSTANCES: std::sync::Mutex<Vec<(String, u64)>> = std::sync::Mutex::new(Vec::new());
+
+pub(crate) static NOTE: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+pub fn take_instances() -> Vec<(String, u64)> {
+    std::mem::take(&mut *INSTANCES.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+pub fn take_kinds() -> Vec<(String, u64)> {
+    let k = std::mem::take(&mut *KINDS.lock().unwrap_or_else(|e| e.into_inner()));
+    let mut v: Vec<_> = k.into_iter().collect();
+    v.sort_by_key(|(n, c)| (std::cmp::Reverse(*c), n.clone()));
+    v
+}
+
 /// The tests' layout of a linear image (swizzle mode 0): rows of `width` texels padded to 256 bytes, slices and layers
 /// to 512, as D3D12's copy footprints are. Only the tests' images are laid out this way; the console's own layouts are
 /// the gpu crate's.

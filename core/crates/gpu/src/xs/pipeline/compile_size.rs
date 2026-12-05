@@ -1,0 +1,76 @@
+//! SCRATCH lever (never merge): DXIL size of each captured compute program, CPU only, and for the big ones what the
+//! translation is made of. `XSEMU_COMPILE_LIST` as for compile_cost; `XSEMU_SIZE_KIB` the size worth a breakdown.
+
+use crate::xs::capture::Pipeline;
+use crate::xs::serialized;
+use xsemu_shader::translate::Known;
+
+#[test]
+#[ignore = "a scratch lever"]
+fn compile_size() {
+    let Some(list) = std::env::var_os("XSEMU_COMPILE_LIST") else { return };
+    let big: usize = std::env::var("XSEMU_SIZE_KIB").ok().and_then(|n| n.parse().ok()).unwrap_or(150) * 1024;
+    let only: Vec<usize> = std::env::var("XSEMU_SIZE_ONLY").unwrap_or_default().split(',').filter_map(|n| n.trim().parse().ok()).collect();
+    let list = std::fs::read_to_string(list).expect("the list");
+    let mut sizes = Vec::new();
+    for (n, path) in list.lines().filter(|l| !l.trim().is_empty()).enumerate() {
+        if !only.is_empty() && !only.contains(&n) {
+            continue;
+        }
+        let Ok(file) = std::fs::read(path.trim()) else { continue };
+        let Ok(Pipeline::Compute { registers, metadata, code }) = Pipeline::decode(&file) else { continue };
+        let Ok(native) = serialized::compute(registers, metadata, code) else { continue };
+        xsemu_shader::cache::forget();
+        xsemu_shader::testing::set_op_costs(true);
+        let _ = xsemu_shader::testing::take_op_costs();
+        let _ = xsemu_shader::testing::take_kinds();
+        let _ = xsemu_shader::testing::take_instances();
+        let place = &mut |_: &[u32; 4]| Some(0u32);
+        let t = xsemu_shader::cache::translate(&native, None, &[], place, &Known::default());
+        xsemu_shader::testing::set_op_costs(false);
+        let ops = xsemu_shader::testing::take_op_costs();
+        let kinds = xsemu_shader::testing::take_kinds();
+        let instances = xsemu_shader::testing::take_instances();
+        let Ok(t) = t else { continue };
+        let total = |pre: bool| -> u64 {
+            kinds
+                .iter()
+                .filter(|(k, _)| k.starts_with("pre ") == pre && !k.ends_with("phi edges") && !k.ends_with("blocks"))
+                .map(|k| k.1)
+                .sum()
+        };
+        let get = |k: &str| kinds.iter().find(|x| x.0 == k).map_or(0, |x| x.1);
+        let dw = native.code.len();
+        println!(
+            "#{n} cs {dw} dw, {} vgprs, {} KiB DXIL, {} insts ({} before simplify), {} blocks, {} phis / {} edges, {} selects",
+            native.vgprs,
+            t.container.len() / 1024,
+            total(false),
+            total(true),
+            get("blocks"),
+            get("phi"),
+            get("phi edges"),
+            get("select")
+        );
+        sizes.push((t.container.len(), n));
+        if t.container.len() >= big {
+            let lowered: u64 = ops.iter().map(|o| o.2).sum();
+            println!("  ops lowered to {lowered} insts of {} before simplify", total(true));
+            for (op, c, i) in ops.iter().take(15) {
+                println!("  op {op}: {c} x, {i} insts ({:.1}/op)", *i as f64 / (*c).max(1) as f64);
+            }
+            for (k, c) in kinds.iter().filter(|k| !k.0.starts_with("pre ")).take(25) {
+                println!("  kind {k}: {c}");
+            }
+            for (k, c) in kinds.iter().filter(|k| k.0.starts_with("pre ")).take(12) {
+                println!("  kind {k}: {c}");
+            }
+            for (text, c) in instances.iter().take(60) {
+                println!("  inst {c}: {text}");
+            }
+        }
+    }
+    sizes.sort();
+    let all: usize = sizes.iter().map(|s| s.0).sum();
+    println!("{} programs, {} MiB DXIL; biggest: {:?}", sizes.len(), all >> 20, sizes.iter().rev().take(12).collect::<Vec<_>>());
+}
