@@ -262,6 +262,9 @@ pub fn start() {
             if let Some(l) = super::call_times::take_dropped_line() {
                 eprintln!("xsemu-core: gpu activity: call times: {l}");
             }
+            if let Some(l) = crate::cpu_times::take_line() {
+                eprintln!("xsemu-core: gpu activity: cpu times: {l}");
+            }
             if let Some(l) = super::probe::take_line() {
                 eprintln!("xsemu-core: gpu activity: probe {l}");
             }
