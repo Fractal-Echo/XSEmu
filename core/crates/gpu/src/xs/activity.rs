@@ -234,7 +234,13 @@ pub fn start() {
                 .map(|(n, k)| format!("{k} {}", n.load(Ordering::Relaxed)))
                 .collect::<Vec<_>>()
                 .join(", ");
-            eprintln!("xsemu-core: gpu activity: live resources: {live}");
+            let refs = super::resource::diag_refs();
+            eprintln!(
+                "xsemu-core: gpu activity: live resources: {live}; made {}, releases {} ({} by the Core's own references), refs 1/2/3/4+ {refs:?}",
+                super::resource::DIAG_MADE.load(Ordering::Relaxed),
+                super::com::DIAG_RELEASES[0].load(Ordering::Relaxed),
+                super::com::DIAG_RELEASES[1].load(Ordering::Relaxed)
+            );
             let w = &xsemu_memory::watch::STATS;
             let faults = w.faults.load(Ordering::Relaxed);
             let fault_ns = w.fault_ns.load(Ordering::Relaxed);

@@ -17,7 +17,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -1231,6 +1231,7 @@ impl Resource {
         let states = States::new(subresource_count(&device, &host), state);
         let kind = backing_kind(&backing, is_buffer(&desc), desc.Width);
         BACKING_DIAG[kind].fetch_add(1, Ordering::Relaxed);
+        DIAG_MADE.fetch_add(1, Ordering::Relaxed);
         Resource {
             host,
             desc,
@@ -1582,6 +1583,20 @@ pub const BACKING_NAMES: [&str; 12] = [
     "title tex",
     "?",
 ];
+
+/// Diagnostics only: live resources by their reference count (1, 2, 3, 4+), and creations.
+pub static DIAG_MADE: AtomicI64 = AtomicI64::new(0);
+pub fn diag_refs() -> [u64; 4] {
+    let mut out = [0u64; 4];
+    if let Some(live) = LIVE.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        for &p in live.values() {
+            // SAFETY: a live object's header (diagnostics); its drop removes it from LIVE under this lock first.
+            let refs = unsafe { (*((p + 12) as *const AtomicU32)).load(Ordering::Relaxed) };
+            out[(refs.max(1) as usize - 1).min(3)] += 1;
+        }
+    }
+    out
+}
 
 fn backing_kind(b: &Backing, buffer: bool, width: u64) -> usize {
     match b {

@@ -145,8 +145,8 @@ impl Transition {
 /// One submitted fill, held until the GPU is past it.
 struct Flight {
     value: u64,
-    _allocator: ID3D12CommandAllocator,
-    _list: ID3D12GraphicsCommandList,
+    allocator: ID3D12CommandAllocator,
+    list: ID3D12GraphicsCommandList,
     upload: Upload,
     /// The textures it writes, alive until it's done even if the title releases them.
     _textures: Vec<ID3D12Resource>,
@@ -190,6 +190,8 @@ struct Host {
     flights: Vec<Flight>,
     /// Upload buffers of retired fills.
     spare: Spare<Upload>,
+    /// Command allocators and lists of retired fills.
+    lists: Vec<(ID3D12CommandAllocator, ID3D12GraphicsCommandList)>,
     /// Where each texture's bytes are copied before they are untiled, kept from fill to fill.
     scratch: Vec<u8>,
     tiles: Arc<Tiles>,
@@ -416,6 +418,7 @@ impl Host {
                 value: 0,
                 flights: Vec::new(),
                 spare: Spare(Vec::new()),
+                lists: Vec::new(),
                 scratch: Vec::new(),
                 tiles: tiles.clone(),
             })
@@ -429,6 +432,9 @@ impl Host {
         self.flights = flying;
         for f in retired {
             self.spare.give(f.upload.bytes, f.upload);
+            if self.lists.len() < 16 {
+                self.lists.push((f.allocator, f.list));
+            }
         }
     }
 
@@ -504,8 +510,18 @@ impl Host {
         unsafe { upload.buffer.Unmap(0, None) };
         // SAFETY: a valid device; the list records only resources alive until its flight retires.
         let (allocator, list) = unsafe {
-            let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
-            let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
+            let (allocator, list) = match self.lists.pop() {
+                Some((allocator, list)) => {
+                    allocator.Reset()?;
+                    list.Reset(&allocator, None)?;
+                    (allocator, list)
+                }
+                None => {
+                    let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+                    let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
+                    (allocator, list)
+                }
+            };
             for (r, states, _, footprints) in &plans {
                 let host = &r.inner.host;
                 let subresources: Vec<u32> = footprints.iter().map(|(i, ..)| *i).collect();
@@ -536,7 +552,7 @@ impl Host {
             (allocator, list)
         };
         let textures = plans.iter().map(|(r, ..)| r.inner.host.clone()).collect();
-        self.flights.push(Flight { value: self.value, _allocator: allocator, _list: list, upload, _textures: textures });
+        self.flights.push(Flight { value: self.value, allocator, list, upload, _textures: textures });
         Ok(())
     }
 }
