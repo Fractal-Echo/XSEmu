@@ -1408,7 +1408,10 @@ impl Resource {
     /// The resource's own host resource, placed now in the host state of its console state if it had none
     /// ([`Host`]).
     pub fn host(&self) -> &ID3D12Resource {
-        self.own(self.host_state_now())
+        match self.host.made.get() {
+            Some(made) => made,
+            None => self.own(self.host_state_now()),
+        }
     }
 
     /// The resource's own host resource, placed now in `state` if it had none.
