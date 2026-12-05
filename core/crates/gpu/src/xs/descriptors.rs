@@ -296,7 +296,11 @@ pub struct HeapMemory {
 /// shader-visible heap).
 enum Backing {
     Title(title_alloc::Block),
-    Own(Region),
+    /// Visible to the GPU while it lives when shader-visible, given back before the region.
+    Own {
+        _visible: Option<xsemu_memory::gpu_visible::Granted>,
+        region: Region,
+    },
 }
 
 impl Backing {
@@ -327,13 +331,14 @@ impl Backing {
             Region::reserve(None, len, Owner::TitleGraphics)?
         };
         region.commit(0, len, Protect::ReadWrite)?;
-        Ok(Backing::Own(region))
+        let visible = shader_visible.then(|| xsemu_memory::gpu_visible::grant(region.base()..region.base() + len as u64));
+        Ok(Backing::Own { _visible: visible, region })
     }
 
     fn base(&self) -> u64 {
         match self {
             Backing::Title(block) => block.base(),
-            Backing::Own(region) => region.base(),
+            Backing::Own { region, .. } => region.base(),
         }
     }
 }
@@ -490,7 +495,7 @@ impl DescriptorHeap {
                     Owed::get().add(block.base(), memory.bytes as u64);
                     xsemu_memory::watch::arm(block.base(), memory.bytes as u64);
                 }
-                Backing::Own(_) => {
+                Backing::Own { .. } => {
                     if let Err(e) = memory.take_written(&mut Vec::new()) {
                         eprintln!("xsemu-core: d3d12_xs: a new descriptor heap's written pages: {e}");
                     }
@@ -581,7 +586,7 @@ impl HeapMemory {
                 pages.dedup();
                 Ok(())
             }
-            Backing::Own(region) => region.take_written(pages),
+            Backing::Own { region, .. } => region.take_written(pages),
         }
     }
 

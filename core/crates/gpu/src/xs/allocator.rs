@@ -346,7 +346,7 @@ struct Placed {
 
 enum Memory {
     Title { _block: title_alloc::Block },
-    Own { _region: Region },
+    Own { _visible: xsemu_memory::gpu_visible::Granted, _region: Region },
 }
 
 impl Placed {
@@ -365,8 +365,9 @@ impl Placed {
         }
         let mut region = Region::reserve(None, bytes as usize, Owner::TitleGraphics)?;
         region.commit(0, bytes as usize, Protect::ReadWrite)?;
+        let visible = xsemu_memory::gpu_visible::grant(region.base()..region.base() + bytes);
         let buffer = place(device, region.base(), bytes)?;
-        Ok(Placed { buffer, _memory: Memory::Own { _region: region } })
+        Ok(Placed { buffer, _memory: Memory::Own { _visible: visible, _region: region } })
     }
 
     fn base(&self) -> u64 {

@@ -454,7 +454,9 @@ extern "system" fn virtual_protect(address: *const c_void, size: usize, new: u32
     let first = first.unwrap_or_default();
     let was = set_by_title(start).map_or(first, |cpu| cpu | (first & PAGE_GUARD_BIT));
     title_sets(start, end, (graphics.is_some() && host != new).then_some(new & 0xff));
-    gpu_visible::set(start..end, ConsoleProtect::parse(new).is_some_and(|p| p.gpu));
+    if ConsoleProtect::parse(new).is_some_and(|p| p.gpu) {
+        gpu_visible::set(start..end, true);
+    }
     // SAFETY: the title's out-parameter, checked non-null.
     unsafe { old.write(was) };
     1
@@ -938,6 +940,7 @@ fn mappable(at: u64, len: u64) -> Option<(PageSize, u32)> {
 pub fn remap(batch: &[Remap]) -> Result<(), RemapError> {
     let _scope = owner_scope(Owner::TitleHeap);
     let mut protect = Vec::with_capacity(batch.len());
+    let mut gpu = Vec::with_capacity(batch.len());
     for r in batch {
         if !r.at.is_multiple_of(PAGE) {
             return Err(RemapError::Misaligned { at: r.at });
@@ -951,8 +954,13 @@ pub fn remap(batch: &[Remap]) -> Result<(), RemapError> {
             return Err(RemapError::NotMappable { at: limit });
         }
         protect.push(mapping(reservation.protect).0);
+        gpu.push(reservation.flags.graphics || ConsoleProtect::parse(reservation.protect).is_some_and(|p| p.gpu));
     }
-    physical::remap(batch, &protect)
+    physical::remap(batch, &protect)?;
+    for (r, gpu) in batch.iter().zip(gpu) {
+        gpu_visible::set(r.at..r.at + r.pages * PAGE, gpu);
+    }
+    Ok(())
 }
 
 /// The host protection and cache attribute a mapping in a reservation of console protection
@@ -1665,6 +1673,42 @@ mod tests {
     fn read(at: u64) -> u64 {
         // SAFETY: a page the test mapped readable.
         unsafe { (at as *const u64).read_volatile() }
+    }
+
+    /// What the GPU may reach follows the title's protections: a commit with GPU access, a remap into a graphics
+    /// reservation, a CPU-only protection change keeping the GPU's access, and a release taking it away.
+    #[test]
+    fn the_gpu_reaches_the_memory_the_title_gave_it_access_to() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        use xsemu_memory::pages::Source;
+        gpu_visible::enforce();
+        let both = MEM_RESERVE.0 | MEM_COMMIT.0;
+        let cpu = xmem_virtual_alloc(std::ptr::null_mut(), 0x1_0000, both, XMEM_CPU, RW) as u64;
+        let gpu = xmem_virtual_alloc(std::ptr::null_mut(), 0x1_0000, both, XMEM_GRAPHICS, RW | GPU_RW) as u64;
+        assert!(cpu != 0 && gpu != 0);
+        assert!(!gpu_visible::all(cpu..cpu + 0x1_0000), "CPU memory");
+        assert!(gpu_visible::all(gpu..gpu + 0x1_0000), "graphics memory");
+        let mut was = 0;
+        assert_eq!(virtual_protect(gpu as *const c_void, 0x1000, 0x02, &mut was), 1);
+        assert!(gpu_visible::all(gpu..gpu + 0x1_0000), "a CPU-only protection keeps the GPU's access");
+
+        let mut count = 32usize;
+        let mut cluster = [0u64; 32];
+        assert_eq!(xmem_allocate_physical_pages(0x2000_0000, &mut count, cluster.as_mut_ptr()), 1);
+        let pool = mappable(0x20_0000, MEM_2MB_PAGES, RW | GPU_RW);
+        assert_eq!(xmem_map_physical_pages(pool as *mut c_void, 1, cluster.as_ptr()) as u64, pool);
+        let dest = mappable(0x4_0000, MEM_64K_PAGES, RW | GPU_RW);
+        assert!(!gpu_visible::all(dest..dest + PAGE), "reserved, nothing there yet");
+        assert_eq!(remap(&[Remap { at: dest, pages: 2, from: Source::Run(pool) }]), Ok(()));
+        assert!(gpu_visible::all(dest..dest + 2 * PAGE), "pages remapped into graphics memory");
+        assert!(!gpu_visible::all(dest + 2 * PAGE..dest + 3 * PAGE), "and only those");
+
+        assert_eq!(virtual_free(gpu as *mut c_void, 0, MEM_RELEASE.0), 1);
+        assert!(gpu_visible::within(gpu..gpu + 0x1_0000).is_empty(), "released");
+        assert_eq!(virtual_free(cpu as *mut c_void, 0, MEM_RELEASE.0), 1);
+        assert_eq!(virtual_free(dest as *mut c_void, 0, MEM_RELEASE.0), 1);
+        assert_eq!(virtual_free(pool as *mut c_void, 0, MEM_RELEASE.0), 1);
+        assert_eq!(xmem_free_physical_pages(32, cluster.as_ptr()), 1);
     }
 
     /// A page pool's pages, mapped again elsewhere in a batch: in order, one page many times, a

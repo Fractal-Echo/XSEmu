@@ -65,6 +65,21 @@ pub fn set(range: Range<u64>, gpu: bool) {
     CHANGES.fetch_add(1, Ordering::AcqRel);
 }
 
+/// Memory of the Core's own the GPU reaches as the title's would (a descriptor heap or command allocator memory the
+/// title's allocator didn't give), visible while this lives.
+pub struct Granted(Range<u64>);
+
+pub fn grant(range: Range<u64>) -> Granted {
+    set(range.clone(), true);
+    Granted(range)
+}
+
+impl Drop for Granted {
+    fn drop(&mut self) {
+        set(self.0.clone(), false);
+    }
+}
+
 /// From now on only the ranges [`set`] visible are; the kernel calls it when a title starts.
 pub fn enforce() {
     ENFORCED.store(true, Ordering::Relaxed);
