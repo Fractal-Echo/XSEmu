@@ -210,7 +210,10 @@ impl StageRecipe {
     }
 
     fn traces_rays(&self) -> bool {
-        *self.rays.get_or_init(|| translate::traces_rays(&self.native))
+        *self.rays.get_or_init(|| {
+            let _scope = owner_scope(Owner::GpuObjects);
+            translate::traces_rays(&self.native)
+        })
     }
 
     /// Where the program's V#s are read from ([`translate::buffer_places`]) and its image pairs ([`translate::image_pairs`]),
@@ -334,6 +337,15 @@ impl PipelineState {
         self.named.get_or_init(|| named)
     }
 
+    /// Whether one of its programs traces rays, or comes from the acceleration-structure builder, worked out once each.
+    fn traces_rays(&self) -> bool {
+        match &self.recipe {
+            Some(Recipe::Compute { program, .. }) => program.traces_rays(),
+            Some(Recipe::Graphics(r)) => r.stages.programs.iter().any(|(_, s)| s.traces_rays()),
+            None => false,
+        }
+    }
+
     /// What each of its root signature's parameters spans as a descriptor table; nothing without one.
     pub fn table_spans(&self) -> &[Option<TableSpan>] {
         self.root_signature.as_ref().map_or(&[], |r| &r.inner.tables)
@@ -360,6 +372,12 @@ impl PipelineState {
             if let Some(built) = self.built.get() {
                 named_when_built(built, &self.name);
             }
+        }
+        if !self.device.inner.raytracing && self.traces_rays() {
+            if first {
+                rays_off();
+            }
+            return Err((compile::RAYS_OFF, "its programs trace rays, and gpu.raytracing is off".into()));
         }
         let built = match self.shape(read)? {
             Some(shape) => self.variant(shape),
@@ -665,7 +683,11 @@ unsafe fn create(
     let native = compute::program_of(&shader, &[HwStage::Cs], "compute").map_err(refusal)?;
     let StageIo::Cs(io) = &native.io else { return Err((E_INVALIDARG, format!("{named}: the compute program has no dispatch settings"))) };
     let threads = io.threads;
-    let program = Arc::new(StageRecipe::new(fitted(native, &root_signature), None, Vec::new(), named));
+    let program = StageRecipe::new(fitted(native, &root_signature), None, Vec::new(), named);
+    if super::entry::from_bvh_builder(cs as u64) {
+        let _ = program.rays.set(true);
+    }
+    let program = Arc::new(program);
     // SAFETY: the caller's contract.
     unsafe { make(device, root_signature, Recipe::Compute { program, threads }, Expanded::None, iid, out, call) }
 }
@@ -1385,7 +1407,11 @@ unsafe fn deserialize_compute(
     let device = device_of(p)?;
     let StageIo::Cs(io) = &native.io else { unreachable!("a serialized compute program has dispatch settings") };
     let threads = io.threads;
-    let program = Arc::new(StageRecipe::new(fitted(&native, &root_signature), None, Vec::new(), "the serialized compute program".into()));
+    let program = StageRecipe::new(fitted(&native, &root_signature), None, Vec::new(), "the serialized compute program".into());
+    if super::entry::from_bvh_builder(code.as_ptr() as u64) {
+        let _ = program.rays.set(true);
+    }
+    let program = Arc::new(program);
     // SAFETY: the caller's contract.
     unsafe { make(device, root_signature, Recipe::Compute { program, threads }, Expanded::None, iid, out, call) }
 }

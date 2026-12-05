@@ -80,7 +80,7 @@ pub mod untile;
 pub mod views;
 
 #[cfg(windows)]
-pub use entry::{install, set_title_gdk};
+pub use entry::{install, set_place, set_title_gdk};
 #[cfg(windows)]
 pub use fence::signal_from_cpu as signal_fence;
 #[cfg(windows)]
