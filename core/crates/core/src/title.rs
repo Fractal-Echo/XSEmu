@@ -103,6 +103,7 @@ pub fn start(game: &Path, reserved: Reserved, sandbox: &Path, confine: fn(&Path)
     }
     let folder = package.exe.parent().unwrap_or(&package.folder);
     let dlls = TitleDlls::mapped(folder).map_err(|e| format!("{}: {e}", folder.display()))?;
+    xsemu_memory::gpu_visible::enforce();
     let title = title::install(Binder::live(crate::title_exports(), dlls))?;
 
     let staged = stage(reserved, &pe, &file).map_err(|e| at(&e))?;

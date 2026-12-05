@@ -392,6 +392,44 @@ impl Packed {
     }
 }
 
+/// The directory's pages holding any byte of `ranges` (in order), as page-aligned ranges, touching ones merged: the
+/// pages of title memory the GPU may reach (`xsemu_memory::gpu_visible`), a page going in whole when any of it does.
+pub fn pages_holding(ranges: &[Range<u64>]) -> Vec<Range<u64>> {
+    let page = 1u64 << PAGE_SHIFT;
+    let mut out: Vec<Range<u64>> = Vec::new();
+    for r in ranges.iter().filter(|r| r.start < r.end) {
+        let (start, end) = (r.start & !(page - 1), r.end.next_multiple_of(page));
+        match out.last_mut() {
+            Some(last) if last.end >= start => last.end = last.end.max(end),
+            _ => out.push(start..end),
+        }
+    }
+    out
+}
+
+/// The parts of `a` outside `b`, both in order and disjoint.
+fn minus(a: &[Range<u64>], b: &[Range<u64>]) -> Vec<Range<u64>> {
+    let mut out = Vec::new();
+    for r in a {
+        let mut at = r.start;
+        for c in b.iter().filter(|c| c.end > r.start && c.start < r.end) {
+            if c.start > at {
+                out.push(at..c.start);
+            }
+            at = at.max(c.end);
+        }
+        if at < r.end {
+            out.push(at..r.end);
+        }
+    }
+    out
+}
+
+/// What changes from the pages `old` to `new`, both in order and disjoint: the ranges now in, then those now out.
+pub fn page_changes(old: &[Range<u64>], new: &[Range<u64>]) -> (Vec<Range<u64>>, Vec<Range<u64>>) {
+    (minus(new, old), minus(old, new))
+}
+
 /// Live resources by title address, overlaps and all (titles alias placed resources): which
 /// buffer holds an address, and which texture starts at one. The newest wins where several do.
 /// Buffers are kept by length class, the class of lengths in `[2^k, 2^(k+1))`, so a lookup reads
@@ -647,6 +685,18 @@ impl Dependents {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn title_memory_reaches_the_directory_by_whole_pages_and_changes_by_difference() {
+        const P: u64 = 0x1_0000;
+        assert_eq!(pages_holding(&[0x10..0x20, P + 0x100..2 * P + 1, 5 * P..6 * P]), [0..3 * P, 5 * P..6 * P], "any byte takes its page");
+        assert_eq!(pages_holding(&[P..P, 2 * P..2 * P]), [], "an empty range holds no page");
+        let old = [0..3 * P, 5 * P..6 * P];
+        let new = [P..2 * P, 4 * P..7 * P];
+        assert_eq!(page_changes(&old, &new), (vec![4 * P..5 * P, 6 * P..7 * P], vec![0..P, 2 * P..3 * P]));
+        assert_eq!(page_changes(&old, &old), (vec![], vec![]), "nothing changes");
+        assert_eq!(page_changes(&[], &new), (new.to_vec(), vec![]));
+    }
 
     #[test]
     fn slots_naming_an_address_go_stale_when_a_resource_changes_there() {

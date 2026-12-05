@@ -7,6 +7,7 @@
 pub mod commit;
 pub mod console;
 pub mod core_view;
+pub mod gpu_visible;
 pub mod pages;
 pub mod profile;
 mod protect;

@@ -30,6 +30,7 @@ use windows::Win32::System::Memory::{
 };
 use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessId};
 use xsemu_memory::console::{ADDRESS_END, ConsoleProtect};
+use xsemu_memory::gpu_visible;
 use xsemu_memory::pages::{Remap, RemapError};
 use xsemu_memory::tracking::Class;
 use xsemu_memory::watch;
@@ -453,6 +454,7 @@ extern "system" fn virtual_protect(address: *const c_void, size: usize, new: u32
     let first = first.unwrap_or_default();
     let was = set_by_title(start).map_or(first, |cpu| cpu | (first & PAGE_GUARD_BIT));
     title_sets(start, end, (graphics.is_some() && host != new).then_some(new & 0xff));
+    gpu_visible::set(start..end, ConsoleProtect::parse(new).is_some_and(|p| p.gpu));
     // SAFETY: the title's out-parameter, checked non-null.
     unsafe { old.write(was) };
     1
@@ -482,7 +484,9 @@ fn title_sets(start: u64, end: u64, cpu: Option<u32>) {
 
 /// The title gave `[start, end)` the console protection `protect`: what the host can't show of it.
 fn note(start: u64, end: u64, protect: u32) {
-    let widened = ConsoleProtect::parse(protect).is_some_and(|p| p.host & 0xff != protect & 0xff);
+    let split = ConsoleProtect::parse(protect);
+    gpu_visible::set(start..end, split.is_some_and(|p| p.gpu));
+    let widened = split.is_some_and(|p| p.host & 0xff != protect & 0xff);
     title_sets(start, end, widened.then_some(protect & 0xff));
 }
 
@@ -504,6 +508,7 @@ extern "system" fn virtual_free(address: *mut c_void, size: usize, free_type: u3
     if let Some((base, len, page)) = placeholder {
         if free_type & MEM_RELEASE.0 != 0 && address as u64 == base && size == 0 {
             reservations().remove(&base);
+            gpu_visible::set(base..base + len, false);
             let freed = physical::release(base, len);
             xsemu_memory::released();
             return i32::from(freed);
@@ -517,6 +522,7 @@ extern "system" fn virtual_free(address: *mut c_void, size: usize, free_type: u3
                 (address as u64).checked_add(size as u64).and_then(|e| e.checked_next_multiple_of(page))
             };
             let Some(end) = end.filter(|&e| e <= base + len) else { return fail(ERROR_INVALID_PARAMETER, 0) };
+            gpu_visible::set(start..end, false);
             return match physical::decommit(start, end - start) {
                 Ok(()) => 1,
                 Err(code) => fail(code, 0),
@@ -528,6 +534,9 @@ extern "system" fn virtual_free(address: *mut c_void, size: usize, free_type: u3
     let freed = unsafe { VirtualFree(address, size, VIRTUAL_FREE_TYPE(free_type)) }.is_ok();
     if freed {
         follow_free(address as u64, size as u64, free_type);
+        if free_type & MEM_DECOMMIT.0 != 0 && size != 0 {
+            gpu_visible::set(address as u64..address as u64 + size as u64, false);
+        }
         if free_type & MEM_RELEASE.0 != 0 {
             let len = {
                 let all = reservations();
@@ -535,6 +544,7 @@ extern "system" fn virtual_free(address: *mut c_void, size: usize, free_type: u3
             };
             if let Some(len) = len {
                 title_sets(address as u64, address as u64 + len, None);
+                gpu_visible::set(address as u64..address as u64 + len, false);
             }
             watch::titles_own_log_released(address as u64);
             xsemu_memory::released();
@@ -710,6 +720,7 @@ fn pool(a: &Attributes) -> Option<HANDLE> {
         let (protect, flags) = (a.memory_type.protect(), a.xmem_flags());
         let (Some(flags), Some(split)) = (XFlags::parse(flags), ConsoleProtect::parse(protect)) else { return base as usize };
         let pages = a.pages();
+        gpu_visible::set(base..base + extent(base), split.gpu);
         let pooled = Reservation {
             len: extent(base),
             flags,

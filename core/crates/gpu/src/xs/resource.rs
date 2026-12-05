@@ -63,11 +63,11 @@ pub struct Chunk {
     section: Option<u64>,
     /// A buffer over the whole heap, for translated shaders that reach it by address.
     _raw: Option<ID3D12Resource>,
-    bound: Mutex<Option<Bound>>,
-    /// A window's raw views. An allocation's whole heap is in the directory at its base (`bound`);
-    /// a section's views can map its bytes anywhere and in any order, so its pages go in the
-    /// directory as the resources placed on them ask ([`Held`]).
+    /// The raw views over `_raw`. An allocation's pages the GPU may reach are in the directory at its base
+    /// ([`Reached`]); a section's views can map its bytes anywhere and in any order, so its pages go in the directory
+    /// as the resources placed on them ask ([`Held`]).
     views: Option<Views>,
+    reached: Mutex<Reached>,
     pages: Arc<HeldPages>,
     bindless: Arc<Bindless>,
     /// [`xsemu_memory::releases`] when an allocation's chunk was last found to hold its addresses.
@@ -127,10 +127,59 @@ impl Drop for SectionView {
     }
 }
 
+/// An allocation chunk's pages in the directory: those the GPU may reach (`xsemu_memory::gpu_visible`) as of
+/// [`xsemu_memory::gpu_visible::changes`] `seen`.
+#[derive(Default)]
+struct Reached {
+    seen: Option<u64>,
+    pages: Vec<std::ops::Range<u64>>,
+}
+
+impl Chunk {
+    /// Brings an allocation's pages in the directory up to what the GPU may reach of `[base, base + size)` now: the
+    /// title's pages with a GPU access value, the rest left out, so a translated program's stray store to the title's
+    /// CPU memory is dropped and its read gives 0, as the console's GPU would fault. An error when the directory is
+    /// full.
+    fn reach(&self, base: u64) -> windows::core::Result<()> {
+        let (Some(views), None) = (&self.views, self.section) else { return Ok(()) };
+        let _scope = owner_scope(Owner::GpuObjects);
+        let mut reached = self.reached.lock().unwrap_or_else(|e| e.into_inner());
+        let now = xsemu_memory::gpu_visible::changes();
+        if reached.seen == Some(now) {
+            return Ok(());
+        }
+        let pages = super::bindless::pages_holding(&xsemu_memory::gpu_visible::within(base..base + self.size));
+        let (gained, lost) = super::bindless::page_changes(&reached.pages, &pages);
+        let out = |rs: &[std::ops::Range<u64>]| rs.iter().map(|r| (r.end - r.start) / PAGE64K).sum::<u64>();
+        let left_out = match reached.seen {
+            None if reached.pages.is_empty() => self.size.div_ceil(PAGE64K).saturating_sub(out(&pages)),
+            _ => out(&lost),
+        };
+        super::activity::add(super::activity::Count::KeptFromGpu, left_out);
+        for r in lost {
+            self.bindless.unmap_pages(r.start, r.end - r.start);
+        }
+        for (i, r) in gained.iter().enumerate() {
+            if !self.bindless.map_pages(views, r.start, r.end - r.start, r.start - base) {
+                self.bindless.unmap_pages(r.start, r.end - r.start);
+                reached.pages = super::bindless::page_changes(&gained[i..], &pages).0;
+                reached.seen = None;
+                return Err(windows::core::Error::new(
+                    windows::core::HRESULT(super::com::E_OUTOFMEMORY),
+                    "the GPU address directory is full",
+                ));
+            }
+        }
+        reached.pages = pages;
+        reached.seen = Some(now);
+        Ok(())
+    }
+}
+
 impl Drop for Chunk {
     fn drop(&mut self) {
-        if let Some(b) = self.bound.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            self.bindless.unmap(b);
+        for r in std::mem::take(&mut self.reached.lock().unwrap_or_else(|e| e.into_inner()).pages) {
+            self.bindless.unmap_pages(r.start, r.end - r.start);
         }
         if let Some(v) = self.views.take() {
             self.bindless.free_views(v);
@@ -143,8 +192,9 @@ impl Chunk {
     /// window's bytes from heap offset `into` (where `address` is) on, for as long as the returned
     /// [`Held`] lives. A page already held as the same section bytes keeps its entry, whichever
     /// window put it there: the same title page is the same section bytes for every resource on it.
-    /// `None` for an allocation (its whole heap is in the directory already) or a window with no
-    /// views; an error when the directory is full.
+    /// Pages the GPU may not reach (`xsemu_memory::gpu_visible`) stay out of the directory until a resource placed
+    /// on them once they may goes in. `None` for an allocation (its pages the GPU may reach are in the directory
+    /// already, [`Chunk::reach`]) or a window with no views; an error when the directory is full.
     pub(super) fn hold(self: &Arc<Self>, address: u64, len: u64, into: u64) -> windows::core::Result<Option<Held>> {
         let (Some(views), Some(section)) = (&self.views, self.section) else { return Ok(None) };
         let start = address & !(PAGE64K - 1);
@@ -154,20 +204,35 @@ impl Chunk {
         let mut held = self.pages.0.lock().unwrap_or_else(|e| e.into_inner());
         let mut fresh = Vec::new();
         let mut replaced = Vec::new();
+        let mut left_out = 0;
         for p in 0..pages {
             let bytes = (section, self.base + first + p * PAGE64K);
-            match held.get_mut(&(start + p * PAGE64K)) {
-                Some(h) if h.bytes == bytes => h.count += 1,
+            let at = start + p * PAGE64K;
+            let visible = !xsemu_memory::gpu_visible::within(at..at + PAGE64K).is_empty();
+            match held.get_mut(&at) {
+                Some(h) if h.bytes == bytes => {
+                    h.count += 1;
+                    if visible && !h.mapped {
+                        h.mapped = true;
+                        fresh.push(p);
+                    }
+                }
                 entry => {
-                    let page = HeldPage { count: 1, bytes, _chunk: self.clone() };
+                    let page = HeldPage { count: 1, bytes, mapped: visible, _chunk: self.clone() };
                     match entry {
                         Some(h) => replaced.push(std::mem::replace(h, page)),
-                        None => _ = held.insert(start + p * PAGE64K, page),
+                        None => _ = held.insert(at, page),
                     }
-                    fresh.push(p);
+                    if visible {
+                        fresh.push(p);
+                    } else {
+                        left_out += 1;
+                        self.bindless.unmap_pages(at, PAGE64K);
+                    }
                 }
             }
         }
+        super::activity::add(super::activity::Count::KeptFromGpu, left_out);
         let held_pages = Held {
             pages: self.pages.clone(),
             bindless: self.bindless.clone(),
@@ -211,6 +276,8 @@ struct HeldPage {
     count: u32,
     /// The section's id and offset.
     bytes: (u64, u64),
+    /// It is in the directory: the GPU may reach some of it (`xsemu_memory::gpu_visible`).
+    mapped: bool,
     _chunk: Arc<Chunk>,
 }
 
@@ -347,6 +414,9 @@ impl Chunks {
             }
         };
         chunk.confirmed.fetch_max(releases, Ordering::Relaxed);
+        if let Source::Allocation(base) = source {
+            chunk.reach(base)?;
+        }
         if into + len > chunk.size {
             return Err(windows::core::Error::new(
                 windows::core::HRESULT(E_INVALIDARG),
@@ -448,8 +518,8 @@ impl Chunks {
                 base: start,
                 section: Some(id),
                 _raw: Some(raw),
-                bound: Mutex::new(None),
                 views: Some(views),
+                reached: Mutex::default(),
                 pages: self.pages.clone(),
                 bindless: bindless.clone(),
                 confirmed: AtomicU64::new(0),
@@ -460,12 +530,9 @@ impl Chunks {
         let raw = whole_chunk(device, &heap, size)
             .inspect_err(|e| eprintln!("xsemu-core: d3d12_xs: title memory at {base:#x} isn't reachable by address: {e}"))
             .ok();
-        let bound = match &raw {
-            Some(r) => Some(bindless.map_buffer(r, base, size, true).ok_or_else(|| {
-                windows::core::Error::new(
-                    windows::core::HRESULT(super::com::E_OUTOFMEMORY),
-                    "the bindless heap or the GPU address directory is full",
-                )
+        let views = match &raw {
+            Some(r) => Some(bindless.views_over(r, size).ok_or_else(|| {
+                windows::core::Error::new(windows::core::HRESULT(super::com::E_OUTOFMEMORY), "the bindless heap is full")
             })?),
             None => None,
         };
@@ -475,8 +542,8 @@ impl Chunks {
             base: 0,
             section: None,
             _raw: raw,
-            bound: Mutex::new(bound),
-            views: None,
+            views,
+            reached: Mutex::default(),
             pages: self.pages.clone(),
             bindless: bindless.clone(),
             confirmed: AtomicU64::new(0),

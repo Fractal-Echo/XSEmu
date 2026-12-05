@@ -70,9 +70,15 @@ pub enum Count {
     /// KiB).
     ShadowCopies,
     ShadowBytes,
+    /// Title pages (64 KiB) left out of the address directory because the title gave none of them GPU access
+    /// (`xsemu_memory::gpu_visible`): an allocation's when it is first reached and those it loses later, a section's
+    /// as resources are placed on them.
+    KeptFromGpu,
+    /// Host commands refused because they would write title memory the title gave no GPU access.
+    WritesRefused,
 }
 
-const COUNTS: usize = Count::ShadowBytes as usize + 1;
+const COUNTS: usize = Count::WritesRefused as usize + 1;
 /// The counters kept in microseconds and logged in milliseconds.
 const MICROS: [Count; 4] = [Count::FillTakeUs, Count::FillUntileUs, Count::FillUs, Count::SyncUs];
 /// The counters kept in nanoseconds and logged in milliseconds.
@@ -112,6 +118,8 @@ const NAMES: [&str; COUNTS] = [
     "ms waiting for the binding state",
     "depth shadow copies",
     "KiB copied for depth shadows",
+    "title pages kept from the GPU",
+    "host writes refused outside GPU memory",
 ];
 /// How often the counters are logged.
 pub const PERIOD: Duration = Duration::from_secs(10);

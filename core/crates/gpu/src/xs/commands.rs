@@ -869,6 +869,10 @@ pub(super) fn host_spans(rec: &Recorder, address: u64, len: u64, write: bool) ->
         }
         return Ok((pieces, None));
     }
+    if write && !xsemu_memory::gpu_visible::all(address..address + len) {
+        super::activity::add(super::activity::Count::WritesRefused, 1);
+        return Err(format!("{len:#x} bytes at {address:#x} aren't all title memory the title gave the GPU access to"));
+    }
     let d = &rec.device().inner;
     let (chunk, at) = d.chunks.open(&d.gpu.device, &d.bindless, address, len).map_err(|e| e.message())?;
     let raw = chunk.raw().cloned().ok_or_else(|| format!("the host has no buffer over the title memory at {address:#x}"))?;
