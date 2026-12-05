@@ -61,15 +61,15 @@ jobs:
         run: |
           cargo test -p xsemu-gpu --lib --locked --no-run
           $fails = 0
-          for ($i = 0; $i -lt 25; $i++) {
+          for ($i = 0; $i -lt 40; $i++) {
             $out = cargo test -p xsemu-gpu --lib --locked 2>&1 | Out-String
-            if ($out -match "FAILED|FLAKEDIAG|wasn't unmapped") {
+            if ($out -cmatch "FAILED|FLAKEDIAG|wasn.t unmapped") {
               $fails++
               Write-Host "=== iteration $i"
               $out -split "`n" | Select-String -Pattern "FAILED|FLAKEDIAG|wasn't unmapped|panicked|test result" | ForEach-Object { Write-Host $_ }
             }
           }
-          Write-Host "iterations with a failure: $fails of 25"
+          Write-Host "iterations with a failure: $fails of 40"
       - run: cargo test -p xsemu-gpu --test dispatch --test translated --locked -- --nocapture
         timeout-minutes: 20
       - run: cargo build --release --locked -p xsemu-core
