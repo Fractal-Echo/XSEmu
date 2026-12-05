@@ -257,22 +257,31 @@ fn candidates(program: &Program, lds: bool, crosses: impl Fn(After<'_>) -> bool)
 }
 
 /// `pieces - 1` cuts, each dominating the next, that split the program's cost most evenly, in order, or `None` with
-/// too few places to cut.
+/// too few places to cut: each first cut in turn, nearest its share first, the rest each the nearest to its share
+/// that the cut before dominates.
 fn choose(idom: &[u32], candidates: &[(Cut, u64)], total: u64, pieces: usize) -> Option<Vec<Cut>> {
     let pieces = pieces.max(2);
-    let mut cuts: Vec<(Cut, u64)> = Vec::new();
-    let follows = |last: &(Cut, u64), c: &Cut| {
-        if last.0.block == c.block { c.index > last.0.index } else { Program::dominates(idom, last.0.block as u32, c.block as u32) }
+    let follows = |last: &(Cut, u64), c: &(Cut, u64)| {
+        c.1 > last.1
+            && if last.0.block == c.0.block {
+                c.0.index > last.0.index
+            } else {
+                Program::dominates(idom, last.0.block as u32, c.0.block as u32)
+            }
     };
-    for j in 1..pieces {
-        let target = total * j as u64 / pieces as u64;
-        let best = candidates
-            .iter()
-            .filter(|(c, w)| *w > 0 && *w < total && cuts.last().is_none_or(|l| *w > l.1 && follows(l, c)))
-            .min_by_key(|(_, w)| w.abs_diff(target))?;
-        cuts.push(*best);
-    }
-    Some(cuts.into_iter().map(|c| c.0).collect())
+    let target = |j: usize| total * j as u64 / pieces as u64;
+    let inside: Vec<&(Cut, u64)> = candidates.iter().filter(|(_, w)| *w > 0 && *w < total).collect();
+    let mut firsts = inside.clone();
+    firsts.sort_by_key(|(_, w)| w.abs_diff(target(1)));
+    firsts.into_iter().find_map(|first| {
+        let mut cuts = vec![*first];
+        for j in 2..pieces {
+            let last = cuts[cuts.len() - 1];
+            let next = inside.iter().filter(|c| follows(&last, c)).min_by_key(|(_, w)| w.abs_diff(target(j)))?;
+            cuts.push(**next);
+        }
+        Some(cuts.into_iter().map(|c| c.0).collect())
+    })
 }
 
 impl Ctx<'_, '_> {
