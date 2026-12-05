@@ -246,6 +246,27 @@ fn the_reference_packs_two_16_bit_results_from_32_bit_sources() {
 }
 
 #[test]
+fn the_reference_saturates_32_bit_adds_and_subtractions_with_clamp() {
+    let case = cases().into_iter().find(|c| c.name == "int32-clamped-32").unwrap();
+    let mut saturated = 0;
+    for t in 0..64u32 {
+        let (x, y) = (t.wrapping_mul(0x9E37_79B9), t.wrapping_mul(0x85EB_CA6B));
+        let (i, j) = (x as i32, y as i32);
+        let want = [
+            x.saturating_add(y),
+            i.saturating_add(j) as u32,
+            x.saturating_sub(y),
+            i.saturating_sub(j) as u32,
+            y.saturating_sub(x),
+            x.wrapping_add(y),
+        ];
+        assert_eq!(dump_of(&case, 0, t), want, "thread {t}");
+        saturated += usize::from(x.checked_add(y).is_none()) + usize::from(i.checked_sub(j).is_none());
+    }
+    assert!(saturated > 8, "the hashed lanes saturate often enough to check it");
+}
+
+#[test]
 fn the_reference_takes_16_bit_halves_and_keeps_the_other_half() {
     let case = cases().into_iter().find(|c| c.name == "int16-32").unwrap();
     for t in [0u32, 1, 5, 17, 31, 40, 63] {

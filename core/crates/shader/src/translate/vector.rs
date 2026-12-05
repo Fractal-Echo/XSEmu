@@ -305,6 +305,24 @@ pub(super) fn fout(cx: &mut Ctx<'_, '_>, v: &Valu, mut x: Value) -> Result<()> {
     Ok(())
 }
 
+/// `r`, the wrapped `a + b` (`add`) or `a - b`, clamped to the range of its type as VOP3's clamp bit has an integer
+/// add or subtract do: unsigned, to 0 and 2^32 - 1; `signed`, to -2^31 and 2^31 - 1.
+fn saturated(cx: &mut Ctx<'_, '_>, a: Value, b: Value, r: Value, add: bool, signed: bool) -> Value {
+    if signed {
+        let x = cx.b.bin(BinOp::Xor, a, r);
+        let y = if add { cx.b.bin(BinOp::Xor, b, r) } else { cx.b.bin(BinOp::Xor, a, b) };
+        let o = cx.b.bin(BinOp::And, x, y);
+        let zero = cx.i32(0);
+        let overflow = cx.b.cmp(Pred::ISlt, o, zero);
+        let negative = cx.b.cmp(Pred::ISlt, a, zero);
+        let (min, max) = (cx.i32(i64::from(i32::MIN)), cx.i32(i64::from(i32::MAX)));
+        let bound = cx.b.select(negative, min, max);
+        return cx.b.select(overflow, bound, r);
+    }
+    let (out, bound) = if add { (cx.b.cmp(Pred::IUlt, r, a), cx.i32(-1)) } else { (cx.b.cmp(Pred::IUlt, a, b), cx.i32(0)) };
+    cx.b.select(out, bound, r)
+}
+
 fn iout(cx: &mut Ctx<'_, '_>, v: &Valu, x: Value) -> Result<()> {
     if v.clamp || v.omod != 0 {
         return Err(Refusal::Form(cx.op, "an integer clamp or output modifier"));
@@ -801,17 +819,17 @@ fn integer(cx: &mut Ctx<'_, '_>, v: &Valu, name: &str) -> Result<bool> {
     let three = |cx: &mut Ctx<'_, '_>| -> Result<(Value, Value, Value)> { Ok((int(cx, v, 0)?, int(cx, v, 1)?, int(cx, v, 2)?)) };
     let r = match name {
         "v_mov_b32" => raw(cx, v, 0)?,
-        "v_add_nc_u32" | "v_add_nc_i32" => {
+        "v_add_nc_u32" | "v_add_nc_i32" | "v_sub_nc_u32" | "v_sub_nc_i32" | "v_subrev_nc_u32" => {
             let (a, b) = two(cx)?;
-            cx.b.bin(BinOp::Add, a, b)
-        }
-        "v_sub_nc_u32" | "v_sub_nc_i32" => {
-            let (a, b) = two(cx)?;
-            cx.b.bin(BinOp::Sub, a, b)
-        }
-        "v_subrev_nc_u32" => {
-            let (a, b) = two(cx)?;
-            cx.b.bin(BinOp::Sub, b, a)
+            let (a, b) = if name == "v_subrev_nc_u32" { (b, a) } else { (a, b) };
+            let add = name.starts_with("v_add");
+            let r = cx.b.bin(if add { BinOp::Add } else { BinOp::Sub }, a, b);
+            if v.omod != 0 {
+                return Err(Refusal::Form(cx.op, "an integer output modifier"));
+            }
+            let r = if v.clamp { saturated(cx, a, b, r, add, name.ends_with("_i32")) } else { r };
+            cx.vdst(v.vdst, r);
+            return Ok(true);
         }
         "v_mul_lo_u32" | "v_mul_lo_i32" => {
             let (a, b) = two(cx)?;
