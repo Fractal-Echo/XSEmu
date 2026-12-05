@@ -6,6 +6,7 @@ pub mod bitcode;
 mod bitstream;
 pub mod container;
 pub mod entry;
+mod facts;
 pub mod md5;
 pub mod mesh;
 pub mod module;

@@ -6,8 +6,10 @@
 //! and a flag it sets is set whether anything reads it; the host compiler would remove all of these, but its time grows
 //! with what it is given. Calls are repeated or dropped only where their function reads no memory (dropped where it
 //! reads only memory too), never wave or quad operations, whose lanes depend on where they run, but for the resource
-//! reads [`super::reads`] proves the same value.
+//! reads [`super::reads`] proves the same value. Branch facts ([`super::facts`]) make constants of what a branch's
+//! side knows, and send a branch on a constant to its one side.
 
+use super::facts::{facts, fold_branches};
 use super::module::{Attr, BinOp, BlockId, Body, CastOp, FuncId, InstId, Module, Op, Pred, TypeId, Value};
 use super::module::{Const, Md, Type};
 use super::reads::{Read, Reads};
@@ -538,16 +540,26 @@ fn fold(m: &mut Module, op: &Op, ty: TypeId, r: impl Fn(Value) -> Value) -> Opti
 
 /// Cleans up `body` (see the module's note).
 pub fn simplify(m: &mut Module, body: &mut Body) {
-    let (idom, rpo) = dominators(body);
-    let reads = Reads::new(m, body);
     let mut map = FxMap::default();
-    let mut rounds = 0;
+    let mut idom;
+    let mut passes = 0;
     loop {
-        let phis = trivial_phis(body, &mut map);
-        let hoisted = reads.hoist(m, body, &idom, &map);
-        let repeated = repeats(m, body, &idom, &rpo, &mut map, &reads);
-        rounds += 1;
-        if !(phis || hoisted || repeated) || rounds == 4 {
+        let rpo;
+        (idom, rpo) = dominators(body);
+        let reads = Reads::new(m, body);
+        let mut rounds = 0;
+        loop {
+            let phis = trivial_phis(body, &mut map);
+            let known = facts(m, body, &idom, &rpo, &mut map);
+            let hoisted = reads.hoist(m, body, &idom, &map);
+            let repeated = repeats(m, body, &idom, &rpo, &mut map, &reads);
+            rounds += 1;
+            if !(phis || known || hoisted || repeated) || rounds == 4 {
+                break;
+            }
+        }
+        passes += 1;
+        if passes == 4 || !fold_branches(m, body, &map) {
             break;
         }
     }
@@ -1092,5 +1104,45 @@ mod tests {
                 "a write view's reads are fixed only where nothing writes"
             );
         }
+    }
+
+    #[test]
+    fn a_branchs_condition_and_its_terms_are_known_on_each_side_alone() {
+        let Fixture { mut m, thread_id, store } = fixture();
+        let (void, i32_ty) = (m.void(), m.int(32));
+        let mut b = m.define("main", void, &[], &[]);
+        let (yes, inner, dead, no, join) = (b.new_block(), b.new_block(), b.new_block(), b.new_block(), b.new_block());
+        let x = opaque(&mut b, thread_id);
+        let (zero, one, two) = (b.module.i32(0), b.module.i32(1), b.module.i32(2));
+        let (low, high) = (b.cmp(Pred::IUlt, x, one), b.cmp(Pred::INe, x, two));
+        let both = b.bin(BinOp::And, low, high);
+        b.cond_br(both, yes, no);
+        b.at(yes);
+        let picked = b.select(high, x, zero);
+        let opposite = b.cmp(Pred::IUge, x, one);
+        let flipped = b.select(opposite, zero, picked);
+        b.cond_br(low, inner, dead);
+        b.at(dead);
+        b.br(inner);
+        b.at(inner);
+        let from_yes = b.phi(i32_ty, vec![(flipped, yes), (one, dead)]);
+        b.br(join);
+        b.at(no);
+        let either = b.bin(BinOp::Or, low, high);
+        let unknown = b.select(either, one, x);
+        b.br(join);
+        b.at(join);
+        let p = b.phi(i32_ty, vec![(from_yes, inner), (unknown, no)]);
+        let at_join = b.select(both, one, x);
+        b.call(store, vec![p, at_join, x, x]);
+        b.ret(None);
+        let main = b.finish();
+        let body = m.functions[main.0 as usize].body.as_ref().expect("a body");
+        assert_eq!(body.blocks.len(), 5, "the branch on what is known goes to its one side, and the block it skipped goes");
+        let ops = ops(&m, main);
+        let selects = ops.iter().filter(|op| matches!(op, Op::Select { .. })).count();
+        assert_eq!(selects, 2, "both selects behind the 'and' fold; the 'or' of its terms and the join know nothing");
+        let Op::Phi(incoming) = ops.iter().find(|op| matches!(op, Op::Phi(_))).expect("the join's phi") else { unreachable!() };
+        assert_eq!(incoming[0].0, x, "x < 1 and x != 2 picks x");
     }
 }
