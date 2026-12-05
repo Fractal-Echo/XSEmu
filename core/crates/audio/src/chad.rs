@@ -105,6 +105,10 @@ pub struct Stats {
     pub blocks: AtomicU64,
     /// Blocks given silence because their kind isn't computed.
     pub silent: AtomicU64,
+    /// Blocks whose input and tail were silent: silence out with no arithmetic.
+    pub skipped: AtomicU64,
+    /// Blocks whose input was silent while the tail still rang: no forward transform.
+    pub silent_inputs: AtomicU64,
     pub nanos: AtomicU64,
 }
 
@@ -113,6 +117,8 @@ pub static STATS: Stats = Stats {
     streams: AtomicU32::new(0),
     blocks: AtomicU64::new(0),
     silent: AtomicU64::new(0),
+    skipped: AtomicU64::new(0),
+    silent_inputs: AtomicU64::new(0),
     nanos: AtomicU64::new(0),
 };
 
@@ -129,10 +135,18 @@ pub struct Stream {
     status: Box<Status>,
     pending: Mutex<VecDeque<(u32, Command)>>,
     /// Touched by \`audio.dsp\` only, and held while it processes a block.
-    engine: Mutex<Option<Vec<Convolver>>>,
+    engine: Mutex<Option<Engine>>,
     /// Set by \`XDspDeactivate\` while it holds \`engine\`: after that \`audio.dsp\` touches none of
     /// the title's buffers for this stream.
     closed: AtomicBool,
+}
+
+/// A computed stream's convolvers, one per channel, and its scratch: the block's input by channel
+/// and one channel's output.
+struct Engine {
+    convolvers: Vec<Convolver>,
+    input: Vec<f32>,
+    out: Vec<f32>,
 }
 
 static CONNECTIONS: Mutex<Vec<Arc<Connection>>> = Mutex::new(Vec::new());
@@ -220,7 +234,11 @@ pub(crate) extern "system" fn activate(
         .then(|| {
             // SAFETY: the title's parameters say the response holds this many floats.
             let response = unsafe { std::slice::from_raw_parts(a.response as *const f32, a.response_floats as usize) };
-            Convolver::new(response, frames).map(|c| vec![c; channels])
+            Convolver::new(response, frames).map(|c| Engine {
+                convolvers: vec![c; channels],
+                input: vec![0.0; frames * channels],
+                out: vec![0.0; frames],
+            })
         })
         .flatten();
     let stream = Arc::new(Stream {
@@ -324,7 +342,7 @@ fn process_submitted() {
                 };
                 ran = true;
                 let start = Instant::now();
-                stream.process(engine.as_deref_mut(), &command);
+                stream.process(engine.as_mut(), &command);
                 STATS.nanos.fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
                 stream.status.result.store(S_OK, Ordering::Relaxed);
                 stream.status.last_processed.store(sequence, Ordering::Release);
@@ -339,36 +357,43 @@ fn process_submitted() {
 
 impl Stream {
     /// One block: the convolution where it is computed, silence otherwise, then the scale.
-    fn process(&self, convolvers: Option<&mut [Convolver]>, command: &Command) {
+    fn process(&self, engine: Option<&mut Engine>, command: &Command) {
         let (frames, channels) = (self.frames, self.channels);
         if command.output == 0 {
             return;
         }
         STATS.blocks.fetch_add(1, Ordering::Relaxed);
-        // The input is copied before the output is made: a title may convolve in place.
-        let input = (command.input != 0).then(|| {
-            // SAFETY: the title's input holds one block of the stream.
-            unsafe { std::slice::from_raw_parts(command.input as *const f32, frames * channels) }.to_vec()
-        });
         // SAFETY: the title's output holds one block of the stream, and no other slice of it is
         // alive.
         let output = unsafe { std::slice::from_raw_parts_mut(command.output as *mut f32, frames * channels) };
-        let (Some(convolvers), Some(input)) = (convolvers, input) else {
+        let Some(engine) = engine.filter(|_| command.input != 0) else {
             STATS.silent.fetch_add(1, Ordering::Relaxed);
             output.fill(0.0);
             return;
         };
-        let mut block = vec![0.0f32; frames];
-        let mut out = vec![0.0f32; frames];
-        for (c, convolver) in convolvers.iter_mut().enumerate() {
-            let at = |i: usize| if self.deinterleaved { c * frames + i } else { i * channels + c };
-            for (i, s) in block.iter_mut().enumerate() {
-                *s = input[at(i)];
+        // The input is copied before the output is made, a channel at a time: a title may
+        // convolve in place.
+        // SAFETY: the title's input holds one block of the stream.
+        let input = unsafe { std::slice::from_raw_parts(command.input as *const f32, frames * channels) };
+        let at = |c: usize, i: usize| if self.deinterleaved { c * frames + i } else { i * channels + c };
+        for c in 0..channels {
+            for (i, s) in engine.input[c * frames..(c + 1) * frames].iter_mut().enumerate() {
+                *s = input[at(c, i)];
             }
-            convolver.process(&block, &mut out);
-            for (i, s) in out.iter().enumerate() {
-                output[at(i)] = *s;
+        }
+        let (mut skipped, mut silent_input) = (true, true);
+        for (c, convolver) in engine.convolvers.iter_mut().enumerate() {
+            let done = convolver.process(&engine.input[c * frames..(c + 1) * frames], &mut engine.out);
+            skipped &= done == Block::Skipped;
+            silent_input &= done != Block::Computed;
+            for (i, s) in engine.out.iter().enumerate() {
+                output[at(c, i)] = *s;
             }
+        }
+        if skipped {
+            STATS.skipped.fetch_add(1, Ordering::Relaxed);
+        } else if silent_input {
+            STATS.silent_inputs.fetch_add(1, Ordering::Relaxed);
         }
         let (begin, end) = (command.begin_scale, command.end_scale);
         if (begin, end) != (1.0, 1.0) {
@@ -384,60 +409,170 @@ impl Stream {
     }
 }
 
-/// A complex radix-2 FFT, its twiddles and bit reversal made once per size.
-struct Fft {
-    n: usize,
-    cos: Vec<f32>,
-    sin: Vec<f32>,
+/// The convolution's transforms for blocks of `b` frames: the `2b`-point FFT of a real block (its
+/// second half zero) and back, each done as a `b`-point complex FFT, with every table made once
+/// per size.
+struct Transforms {
+    /// `b`, the complex FFT's size.
+    m: usize,
     reverse: Vec<u32>,
+    /// The radix-2 stages' twiddles, `e^(-iπk/h)` for `k < h`, the stage of half size `h` from
+    /// `h - 1` on.
+    stage_re: Vec<f32>,
+    stage_im: Vec<f32>,
+    /// `e^(-2πik/2b)` for `k < b`, which joins the even and odd samples' halves.
+    join_re: Vec<f32>,
+    join_im: Vec<f32>,
 }
 
-fn fft(n: usize) -> &'static Fft {
-    static SIZES: [OnceLock<Fft>; 2] = [OnceLock::new(), OnceLock::new()];
-    SIZES[usize::from(n == 2048)].get_or_init(|| {
+fn transforms(b: usize) -> &'static Transforms {
+    static SIZES: [OnceLock<Transforms>; 2] = [OnceLock::new(), OnceLock::new()];
+    SIZES[usize::from(b == 1024)].get_or_init(|| {
         let _scope = owner_scope(Owner::Audio);
-        let bits = n.trailing_zeros();
-        let reverse = (0..n as u32).map(|i| i.reverse_bits() >> (u32::BITS - bits)).collect();
-        let (cos, sin) = (0..n / 2)
-            .map(|k| {
-                let a = -2.0 * std::f64::consts::PI * k as f64 / n as f64;
-                (a.cos() as f32, a.sin() as f32)
-            })
-            .unzip();
-        Fft { n, cos, sin, reverse }
+        let m = b;
+        let bits = m.trailing_zeros();
+        let reverse = (0..m as u32).map(|i| i.reverse_bits() >> (u32::BITS - bits)).collect();
+        let turn = |k: usize, of: usize| {
+            let a = -std::f64::consts::PI * k as f64 / of as f64;
+            (a.cos() as f32, a.sin() as f32)
+        };
+        let (stage_re, stage_im) = (0..bits).flat_map(|s| (0..1usize << s).map(move |k| turn(k, 1 << s))).unzip();
+        let (join_re, join_im) = (0..m).map(|k| turn(k, m)).unzip();
+        Transforms { m, reverse, stage_re, stage_im, join_re, join_im }
     })
 }
 
-impl Fft {
-    /// In place; \`inverse\` flips the exponent's sign and doesn't scale.
-    fn run(&self, re: &mut [f32], im: &mut [f32], inverse: bool) {
-        let n = self.n;
-        for (i, &j) in self.reverse.iter().enumerate() {
-            let j = j as usize;
-            if i < j {
-                re.swap(i, j);
-                im.swap(i, j);
-            }
-        }
-        let sign = if inverse { -1.0 } else { 1.0 };
-        let mut len = 2;
-        while len <= n {
-            let half = len / 2;
-            let step = n / len;
-            for start in (0..n).step_by(len) {
-                for k in 0..half {
-                    let (wr, wi) = (self.cos[k * step], sign * self.sin[k * step]);
-                    let (a, b) = (start + k, start + k + half);
-                    let (br, bi) = (re[b] * wr - im[b] * wi, re[b] * wi + im[b] * wr);
-                    re[b] = re[a] - br;
-                    im[b] = im[a] - bi;
-                    re[a] += br;
-                    im[a] += bi;
+impl Transforms {
+    /// A forward complex FFT of `m` points in place, from natural order to bit-reversed order
+    /// (decimation in frequency).
+    #[inline(always)]
+    fn bit_reversed_out(&self, re: &mut [f32], im: &mut [f32]) {
+        let m = self.m;
+        let (re, im) = (&mut re[..m], &mut im[..m]);
+        let mut h = m / 2;
+        while h >= 4 {
+            let (wr, wi) = (&self.stage_re[h - 1..2 * h - 1], &self.stage_im[h - 1..2 * h - 1]);
+            for (r, i) in re.chunks_exact_mut(2 * h).zip(im.chunks_exact_mut(2 * h)) {
+                let (ar, br) = r.split_at_mut(h);
+                let (ai, bi) = i.split_at_mut(h);
+                let (br, bi, wr, wi) = (&mut br[..h], &mut bi[..h], &wr[..h], &wi[..h]);
+                for k in 0..h {
+                    let (dr, di) = (ar[k] - br[k], ai[k] - bi[k]);
+                    ar[k] += br[k];
+                    ai[k] += bi[k];
+                    br[k] = dr * wr[k] - di * wi[k];
+                    bi[k] = dr * wi[k] + di * wr[k];
                 }
             }
-            len *= 2;
+            h /= 2;
+        }
+        // The last two stages, whose twiddles are 1 and -i.
+        for (r, i) in re.as_chunks_mut::<4>().0.iter_mut().zip(im.as_chunks_mut::<4>().0) {
+            let (a0r, a0i, a2r, a2i) = (r[0] + r[2], i[0] + i[2], r[0] - r[2], i[0] - i[2]);
+            let (a1r, a1i, a3r, a3i) = (r[1] + r[3], i[1] + i[3], r[1] - r[3], i[1] - i[3]);
+            *r = [a0r + a1r, a0r - a1r, a2r + a3i, a2r - a3i];
+            *i = [a0i + a1i, a0i - a1i, a2i - a3r, a2i + a3r];
         }
     }
+
+    /// A forward complex FFT of `m` points in place, from bit-reversed order to natural order
+    /// (decimation in time); called with `re` and `im` swapped, it is the inverse, unscaled.
+    #[inline(always)]
+    fn bit_reversed_in(&self, re: &mut [f32], im: &mut [f32]) {
+        let m = self.m;
+        let (re, im) = (&mut re[..m], &mut im[..m]);
+        // The first two stages, whose twiddles are 1 and -i.
+        for (r, i) in re.as_chunks_mut::<4>().0.iter_mut().zip(im.as_chunks_mut::<4>().0) {
+            let (a0r, a0i, a1r, a1i) = (r[0] + r[1], i[0] + i[1], r[0] - r[1], i[0] - i[1]);
+            let (a2r, a2i, a3r, a3i) = (r[2] + r[3], i[2] + i[3], r[2] - r[3], i[2] - i[3]);
+            *r = [a0r + a2r, a1r + a3i, a0r - a2r, a1r - a3i];
+            *i = [a0i + a2i, a1i - a3r, a0i - a2i, a1i + a3r];
+        }
+        let mut h = 4;
+        while h < m {
+            let (wr, wi) = (&self.stage_re[h - 1..2 * h - 1], &self.stage_im[h - 1..2 * h - 1]);
+            for (r, i) in re.chunks_exact_mut(2 * h).zip(im.chunks_exact_mut(2 * h)) {
+                let (ar, br) = r.split_at_mut(h);
+                let (ai, bi) = i.split_at_mut(h);
+                let (br, bi, wr, wi) = (&mut br[..h], &mut bi[..h], &wr[..h], &wi[..h]);
+                for k in 0..h {
+                    let (tr, ti) = (br[k] * wr[k] - bi[k] * wi[k], br[k] * wi[k] + bi[k] * wr[k]);
+                    br[k] = ar[k] - tr;
+                    bi[k] = ai[k] - ti;
+                    ar[k] += tr;
+                    ai[k] += ti;
+                }
+            }
+            h *= 2;
+        }
+    }
+
+    /// Bins 0 to `m - 1` of the `2m`-point FFT of `input` (`m` samples, then `m` zeros), bin 0's
+    /// imaginary part 0; `zr` and `zi` are scratch of `m`.
+    #[inline(always)]
+    fn forward(&self, input: &[f32], zr: &mut [f32], zi: &mut [f32], out_re: &mut [f32], out_im: &mut [f32]) {
+        let m = self.m;
+        // The even samples as the real part, the odd as the imaginary.
+        for ((r, i), pair) in zr.iter_mut().zip(zi.iter_mut()).zip(input[..m].as_chunks::<2>().0) {
+            *r = pair[0];
+            *i = pair[1];
+        }
+        zr[m / 2..m].fill(0.0);
+        zi[m / 2..m].fill(0.0);
+        self.bit_reversed_out(zr, zi);
+        let (out_re, out_im) = (&mut out_re[..m], &mut out_im[..m]);
+        out_re[0] = zr[0] + zi[0];
+        out_im[0] = 0.0;
+        // Bins k and m - k from the same two points of the complex transform.
+        for k in 1..=m / 2 {
+            let (j, l) = (self.reverse[k] as usize, self.reverse[m - k] as usize);
+            let (pr, pi, qr, qi) = (zr[j], zi[j], zr[l], zi[l]);
+            for (k, (ar, ai), (br, bi)) in [(k, (pr, pi), (qr, -qi)), (m - k, (qr, qi), (pr, -pi))] {
+                let (er, ei, or, oi) = (ar + br, ai + bi, ai - bi, br - ar);
+                let (wr, wi) = (self.join_re[k], self.join_im[k]);
+                out_re[k] = 0.5 * (er + (or * wr - oi * wi));
+                out_im[k] = 0.5 * (ei + (or * wi + oi * wr));
+            }
+        }
+    }
+
+    /// The second half of the `2m`-point inverse FFT, scaled by `1/2m`, of the real signal whose
+    /// bins 0 to `m - 1` are `y_re`, `y_im` (no Nyquist bin); `zr` and `zi` are scratch of `m`.
+    #[inline(always)]
+    fn inverse(&self, y_re: &[f32], y_im: &[f32], zr: &mut [f32], zi: &mut [f32], output: &mut [f32]) {
+        let m = self.m;
+        let (y_re, y_im) = (&y_re[..m], &y_im[..m]);
+        // Bin 0's partner is the Nyquist bin, which is 0.
+        zr[0] = y_re[0] - y_im[0];
+        zi[0] = y_im[0] + y_re[0];
+        // Points k and m - k from the same two bins.
+        for k in 1..=m / 2 {
+            let (pr, pi, qr, qi) = (y_re[k], y_im[k], y_re[m - k], y_im[m - k]);
+            for (k, (ar, ai), (cr, ci)) in [(k, (pr, pi), (qr, -qi)), (m - k, (qr, qi), (pr, -pi))] {
+                let (er, ei, dr, di) = (ar + cr, ai + ci, ar - cr, ai - ci);
+                let (wr, wi) = (self.join_re[k], -self.join_im[k]);
+                let (or, oi) = (dr * wr - di * wi, dr * wi + di * wr);
+                let at = self.reverse[k] as usize;
+                zr[at] = er - oi;
+                zi[at] = ei + or;
+            }
+        }
+        self.bit_reversed_in(zi, zr);
+        let scale = 0.5 / m as f32;
+        for ((pair, &r), &i) in output[..m].as_chunks_mut::<2>().0.iter_mut().zip(&zr[m / 2..m]).zip(&zi[m / 2..m]) {
+            *pair = [r * scale, i * scale];
+        }
+    }
+}
+
+/// What a convolver did with a block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Block {
+    Computed,
+    /// Silent input, so no forward transform; the tail still rang.
+    SilentInput,
+    /// Silent input and a silent tail: silence out, no arithmetic.
+    Skipped,
 }
 
 /// One channel's uniformly partitioned convolution.
@@ -445,20 +580,27 @@ impl Fft {
 struct Convolver {
     /// Frames per block; windows and transforms are twice that.
     b: usize,
-    /// The response's windows: \`parts\` of \`b\` bins, real and imaginary apart.
+    /// The response's windows: `parts` of `b` bins, real and imaginary apart.
     h_re: Vec<f32>,
     h_im: Vec<f32>,
     parts: usize,
-    /// The last \`parts\` input spectra, a ring; \`head\` is the newest.
+    /// The last `parts` input spectra, a ring; `head` is the newest.
     x_re: Vec<f32>,
     x_im: Vec<f32>,
+    /// Which of the ring's spectra came from a block that wasn't silent; a silent one adds nothing.
+    loud: Vec<bool>,
     head: usize,
     /// Silent input blocks in a row: once the ring holds only silence, so does the output.
     quiet: usize,
+    /// Scratch of `b` each: the complex transform's halves, and the summed spectrum.
+    zr: Vec<f32>,
+    zi: Vec<f32>,
+    yr: Vec<f32>,
+    yi: Vec<f32>,
 }
 
 impl Convolver {
-    /// \`None\` when the response isn't in the coprocessor's layout for blocks of \`b\` frames.
+    /// `None` when the response isn't in the coprocessor's layout for blocks of `b` frames.
     fn new(response: &[f32], b: usize) -> Option<Convolver> {
         let n = 2 * b;
         if response.is_empty() || !response.len().is_multiple_of(n) {
@@ -476,54 +618,80 @@ impl Convolver {
         let window = |k: usize| response[k * n..(k + 1) * n].as_chunks::<2>().0;
         let h_re = (0..parts).flat_map(|k| window(k).iter().map(|c| c[0])).collect();
         let h_im = (0..parts).flat_map(|k| window(k).iter().enumerate().map(|(bin, c)| if bin == 0 { 0.0 } else { c[1] })).collect();
-        Some(Convolver { b, h_re, h_im, parts, x_re: vec![0.0; parts * b], x_im: vec![0.0; parts * b], head: 0, quiet: usize::MAX })
+        transforms(b);
+        Some(Convolver {
+            b,
+            h_re,
+            h_im,
+            parts,
+            x_re: vec![0.0; parts * b],
+            x_im: vec![0.0; parts * b],
+            loud: vec![false; parts],
+            head: 0,
+            quiet: usize::MAX,
+            zr: vec![0.0; b],
+            zi: vec![0.0; b],
+            yr: vec![0.0; b],
+            yi: vec![0.0; b],
+        })
     }
 
-    /// One block of \`b\` frames in, one out.
-    fn process(&mut self, input: &[f32], output: &mut [f32]) {
-        let (b, n) = (self.b, 2 * self.b);
+    /// One block of `b` frames in, one out.
+    fn process(&mut self, input: &[f32], output: &mut [f32]) -> Block {
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx") {
+            // SAFETY: the CPU has AVX.
+            return unsafe { self.process_avx(input, output) };
+        }
+        self.process_with(input, output)
+    }
+
+    /// [`Self::process`] in AVX's 8 lanes: the same operations in the same order, so the same bits.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx")]
+    fn process_avx(&mut self, input: &[f32], output: &mut [f32]) -> Block {
+        self.process_with(input, output)
+    }
+
+    #[inline(always)]
+    fn process_with(&mut self, input: &[f32], output: &mut [f32]) -> Block {
+        let b = self.b;
         let silent = input.iter().all(|&v| v == 0.0 || !v.is_finite());
         self.quiet = if silent { self.quiet.saturating_add(1) } else { 0 };
         self.head = (self.head + 1) % self.parts;
+        self.loud[self.head] = !silent;
+        if silent && self.quiet >= self.parts {
+            output.fill(0.0);
+            return Block::Skipped;
+        }
         let slot = self.head * b;
-        if silent {
-            self.x_re[slot..slot + b].fill(0.0);
-            self.x_im[slot..slot + b].fill(0.0);
-            if self.quiet >= self.parts {
-                output.fill(0.0);
-                return;
+        let t = transforms(b);
+        if !silent {
+            // The block's samples, a non-finite one as 0, are read from `output`'s room.
+            for (o, &v) in output.iter_mut().zip(input) {
+                *o = if v.is_finite() { v } else { 0.0 };
             }
-        } else {
-            let (mut re, mut im) = (vec![0.0f32; n], vec![0.0f32; n]);
-            for (r, &v) in re.iter_mut().zip(input) {
-                *r = if v.is_finite() { v } else { 0.0 };
-            }
-            fft(n).run(&mut re, &mut im, false);
-            self.x_re[slot..slot + b].copy_from_slice(&re[..b]);
-            self.x_im[slot..slot + b].copy_from_slice(&im[..b]);
+            t.forward(output, &mut self.zr, &mut self.zi, &mut self.x_re[slot..slot + b], &mut self.x_im[slot..slot + b]);
         }
-        // The sum over k of X[t-k] H[k].
-        let (mut yr, mut yi) = (vec![0.0f32; n], vec![0.0f32; n]);
+        // The sum over k of X[t-k] H[k], the silent spectra left out.
+        let (yr, yi) = (&mut self.yr[..b], &mut self.yi[..b]);
+        yr.fill(0.0);
+        yi.fill(0.0);
         for k in 0..self.parts {
-            let x = ((self.head + self.parts - k) % self.parts) * b;
-            let h = k * b;
-            let (xr, xi, hr, hi) = (&self.x_re[x..x + b], &self.x_im[x..x + b], &self.h_re[h..h + b], &self.h_im[h..h + b]);
-            for bin in 0..b {
-                yr[bin] += xr[bin] * hr[bin] - xi[bin] * hi[bin];
-                yi[bin] += xr[bin] * hi[bin] + xi[bin] * hr[bin];
+            let at = (self.head + self.parts - k) % self.parts;
+            if !self.loud[at] {
+                continue;
             }
-        }
-        // A real signal's spectrum: the upper half mirrors the lower; no Nyquist bin.
-        for bin in 1..b {
-            yr[n - bin] = yr[bin];
-            yi[n - bin] = -yi[bin];
+            let (x, h) = (at * b, k * b);
+            let (xr, xi, hr, hi) = (&self.x_re[x..x + b], &self.x_im[x..x + b], &self.h_re[h..h + b], &self.h_im[h..h + b]);
+            for (((((yr, yi), &xr), &xi), &hr), &hi) in yr.iter_mut().zip(yi.iter_mut()).zip(xr).zip(xi).zip(hr).zip(hi) {
+                *yr += xr * hr - xi * hi;
+                *yi += xr * hi + xi * hr;
+            }
         }
         yi[0] = 0.0;
-        fft(n).run(&mut yr, &mut yi, true);
-        let scale = 1.0 / n as f32;
-        for (o, &v) in output.iter_mut().zip(&yr[b..]) {
-            *o = v * scale;
-        }
+        t.inverse(&self.yr, &self.yi, &mut self.zr, &mut self.zi, output);
+        if silent { Block::SilentInput } else { Block::Computed }
     }
 }
 
@@ -534,9 +702,11 @@ pub fn status() -> Option<String> {
     let connections = s.connections.load(Ordering::Relaxed);
     (connections > 0 || blocks > 0).then(|| {
         format!(
-            "Audio DSP: {connections} connected, {} streams, {blocks} blocks ({} silent, not computed), {:.1} ms processing",
+            "Audio DSP: {connections} connected, {} streams, {blocks} blocks ({} silent, not computed; {} skipped as silent, {} with silent input), {:.1} ms processing",
             s.streams.load(Ordering::Relaxed),
             s.silent.load(Ordering::Relaxed),
+            s.skipped.load(Ordering::Relaxed),
+            s.silent_inputs.load(Ordering::Relaxed),
             s.nanos.load(Ordering::Relaxed) as f64 / 1e6
         )
     })
@@ -547,6 +717,61 @@ mod tests {
     use std::mem::offset_of;
 
     use super::*;
+
+    /// A plain complex radix-2 FFT of `n` points, the reference the tests lay responses out with.
+    struct Fft {
+        n: usize,
+        cos: Vec<f32>,
+        sin: Vec<f32>,
+        reverse: Vec<u32>,
+    }
+
+    fn fft(n: usize) -> &'static Fft {
+        static SIZES: [OnceLock<Fft>; 2] = [OnceLock::new(), OnceLock::new()];
+        SIZES[usize::from(n == 2048)].get_or_init(|| {
+            let bits = n.trailing_zeros();
+            let reverse = (0..n as u32).map(|i| i.reverse_bits() >> (u32::BITS - bits)).collect();
+            let (cos, sin) = (0..n / 2)
+                .map(|k| {
+                    let a = -2.0 * std::f64::consts::PI * k as f64 / n as f64;
+                    (a.cos() as f32, a.sin() as f32)
+                })
+                .unzip();
+            Fft { n, cos, sin, reverse }
+        })
+    }
+
+    impl Fft {
+        /// In place; \`inverse\` flips the exponent's sign and doesn't scale.
+        fn run(&self, re: &mut [f32], im: &mut [f32], inverse: bool) {
+            let n = self.n;
+            for (i, &j) in self.reverse.iter().enumerate() {
+                let j = j as usize;
+                if i < j {
+                    re.swap(i, j);
+                    im.swap(i, j);
+                }
+            }
+            let sign = if inverse { -1.0 } else { 1.0 };
+            let mut len = 2;
+            while len <= n {
+                let half = len / 2;
+                let step = n / len;
+                for start in (0..n).step_by(len) {
+                    for k in 0..half {
+                        let (wr, wi) = (self.cos[k * step], sign * self.sin[k * step]);
+                        let (a, b) = (start + k, start + k + half);
+                        let (br, bi) = (re[b] * wr - im[b] * wi, re[b] * wi + im[b] * wr);
+                        re[b] = re[a] - br;
+                        im[b] = im[a] - bi;
+                        re[a] += br;
+                        im[a] += bi;
+                    }
+                }
+                len *= 2;
+            }
+        }
+    }
 
     /// A response in the coprocessor's layout for blocks of \`b\` frames, from its samples.
     fn layout(response: &[f32], b: usize) -> Vec<f32> {
@@ -653,10 +878,61 @@ mod tests {
         let mut c = Convolver::new(&layout(&[1.0, 0.5], 1024), 1024).unwrap();
         let mut out = vec![1.0f32; 1024];
         for _ in 0..3 {
-            c.process(&[0.0; 1024], &mut out);
+            assert_eq!(c.process(&[0.0; 1024], &mut out), Block::Skipped);
         }
         assert!(out.iter().all(|&v| v == 0.0));
         assert!(Convolver::new(&[0.0; 100], 1024).is_none(), "not whole windows");
+    }
+
+    /// Silent blocks between loud ones: the tail rings on through them, matching the direct sum,
+    /// and once it has rung out the blocks are skipped and silent.
+    #[test]
+    fn silence_lets_the_tail_ring_out_then_skips() {
+        let b = 512;
+        let response: Vec<f32> = (0..1800).map(|i| ((i * 37 % 101) as f32 - 50.0) / 400.0 * (-(i as f32) / 900.0).exp()).collect();
+        let mut c = Convolver::new(&layout(&response, b), b).unwrap();
+        let loud = [true, false, true, true, false, false, false, false, false, false, false];
+        let input: Vec<f32> =
+            loud.iter().flat_map(|&on| (0..b).map(move |i| if on { ((i * 13 % 29) as f32 - 14.0) / 20.0 } else { 0.0 })).collect();
+        let mut got = vec![1.0f32; input.len()];
+        let done: Vec<Block> = input.chunks(b).zip(got.chunks_mut(b)).map(|(i, o)| c.process(i, o)).collect();
+        for (n, got) in got.iter().enumerate() {
+            let want = direct(&input, &response, n);
+            // The layout keeps no Nyquist bin; after a silent block that leaves up to about 2e-3.
+            assert!((got - want).abs() < 3e-3, "sample {n}: {got} vs {want}");
+        }
+        let parts = c.parts;
+        assert!(parts < 8, "{parts} windows");
+        assert_eq!(&done[..5], &[Block::Computed, Block::SilentInput, Block::Computed, Block::Computed, Block::SilentInput]);
+        // Blocks 4 on are silent; `parts` blocks after the last loud one, its spectrum has left the
+        // ring and the tail has rung out.
+        assert!(done[4..3 + parts].iter().all(|&d| d == Block::SilentInput), "{done:?}");
+        assert!(done[3 + parts..].iter().all(|&d| d == Block::Skipped), "{done:?}");
+        assert!(got[(3 + parts) * b..].iter().all(|&v| v == 0.0));
+    }
+
+    /// The AVX path gives the same bits as the baseline one.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn avx_matches_the_baseline_bit_for_bit() {
+        if !std::arch::is_x86_feature_detected!("avx") {
+            eprintln!("SKIPPED: no AVX");
+            return;
+        }
+        for b in [512, 1024] {
+            let response: Vec<f32> = (0..9000).map(|i| ((i * 7919 % 1000) as f32 - 500.0) / 5e4).collect();
+            let mut base = Convolver::new(&layout(&response, b), b).unwrap();
+            let mut avx = base.clone();
+            let (mut want, mut got) = (vec![0.0f32; b], vec![0.0f32; b]);
+            for block in 0..40 {
+                let input: Vec<f32> =
+                    (0..b).map(|i| if block % 9 < 6 { (((block * b + i) * 31 % 17) as f32 - 8.0) / 8.0 } else { 0.0 }).collect();
+                // SAFETY: the CPU has AVX, checked above.
+                let kinds = (base.process_with(&input, &mut want), unsafe { avx.process_avx(&input, &mut got) });
+                assert_eq!(kinds.0, kinds.1);
+                assert!(want.iter().zip(&got).all(|(a, b)| a.to_bits() == b.to_bits()), "{b}-frame blocks, block {block}");
+            }
+        }
     }
 
     /// A stream as a title drives it: blocks submitted, the status block read back, the scale
@@ -778,20 +1054,43 @@ mod tests {
         assert_eq!(disconnect(dsp), S_OK);
     }
 
-    /// Time per 1024-frame block for responses of 2 and 24 seconds; a block lasts 21.3 ms.
+    /// Time per 1024-frame block for responses of 2 and 24 seconds, loud, then once the input
+    /// has gone silent (the tail rings out, then silence); a block lasts 21.3 ms:
+    /// `cargo test --release -p xsemu-audio convolution_throughput -- --ignored --nocapture --test-threads=1`.
     #[test]
     #[ignore = "benchmark"]
     fn convolution_throughput() {
         for seconds in [2, 24] {
             let response: Vec<f32> = (0..seconds * 48_000).map(|i| ((i * 7919 % 1000) as f32 - 500.0) / 5e5).collect();
-            let mut c = Convolver::new(&layout(&response, 1024), 1024).unwrap();
+            let mut warm = Convolver::new(&layout(&response, 1024), 1024).unwrap();
             let input: Vec<f32> = (0..1024).map(|i| ((i * 31 % 17) as f32 - 8.0) / 8.0).collect();
+            let silence = vec![0.0f32; 1024];
             let mut out = vec![0.0f32; 1024];
-            let start = Instant::now();
-            for _ in 0..50 {
-                c.process(&input, &mut out);
+            // Every window of the ring loud, as in a reverb that has been playing.
+            for _ in 0..warm.parts {
+                warm.process(&input, &mut out);
             }
-            println!("{seconds} s response ({} windows): {:.3} ms a block", c.parts, start.elapsed().as_secs_f64() * 1e3 / 50.0);
+            let fresh = warm;
+            let blocks = if seconds == 2 { 400 } else { 100 };
+            let (mut loud, mut quiet) = (f64::MAX, f64::MAX);
+            for _ in 0..5 {
+                let mut c = fresh.clone();
+                let start = Instant::now();
+                for _ in 0..blocks {
+                    c.process(std::hint::black_box(&input), &mut out);
+                }
+                loud = loud.min(start.elapsed().as_secs_f64() * 1e6 / blocks as f64);
+                let start = Instant::now();
+                for _ in 0..2 * c.parts {
+                    c.process(std::hint::black_box(&silence), &mut out);
+                }
+                quiet = quiet.min(start.elapsed().as_secs_f64() * 1e6 / (2 * c.parts) as f64);
+                std::hint::black_box(&out);
+            }
+            println!(
+                "{seconds} s response ({} windows): {loud:.1} us a loud block, {quiet:.1} us a silent one (tail, then silence)",
+                fresh.parts
+            );
         }
     }
 
