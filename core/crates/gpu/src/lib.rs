@@ -67,6 +67,14 @@ pub const SETTINGS: &[Def] = &[
         apply: Apply::Restart,
     },
     Def {
+        id: "gpu.slow_compiles",
+        group: "GPU",
+        label: "Log slow pipeline compiles",
+        help: "Diagnostics: log each driver compile of a pipeline that takes at least this many seconds, with its programs as gpu.time_calls names them, each one's DXIL size and VGPRs, and the buffer words it was built for. 0 is off.",
+        kind: Kind::Int { min: 0, max: 3600, default: 0, unit: "s" },
+        apply: Apply::Restart,
+    },
+    Def {
         id: "gpu.probe",
         group: "GPU",
         label: "Watch one dword of title memory",

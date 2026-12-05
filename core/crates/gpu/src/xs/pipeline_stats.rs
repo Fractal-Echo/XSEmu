@@ -121,6 +121,33 @@ pub fn time<T>(timed: &Timed, work: impl FnOnce() -> T) -> T {
     out
 }
 
+/// Driver compiles at least this long are logged (`gpu.slow_compiles`), in milliseconds; 0 logs none.
+static SLOW_COMPILE_MS: AtomicU64 = AtomicU64::new(0);
+
+/// Logs each driver compile that takes at least `secs` seconds from now on, naming its programs; 0 logs none.
+pub fn set_slow_compiles(secs: u64) {
+    SLOW_COMPILE_MS.store(secs.saturating_mul(1000), Ordering::Relaxed);
+}
+
+/// A driver compile of `programs`: `work`'s result, its time added to the driver compiles and logged when slow.
+pub fn compile<T>(programs: &str, work: impl FnOnce() -> T) -> T {
+    let started = Instant::now();
+    let out = work();
+    let took = started.elapsed();
+    STATS.compiles.add(took);
+    if let Some(line) = slow_compile(took, programs) {
+        eprintln!("{line}");
+    }
+    out
+}
+
+/// The line logged for a driver compile of `programs` that took `took`, if `gpu.slow_compiles` asks for it.
+fn slow_compile(took: Duration, programs: &str) -> Option<String> {
+    let at_least = SLOW_COMPILE_MS.load(Ordering::Relaxed);
+    (at_least != 0 && took.as_millis() >= u128::from(at_least))
+        .then(|| format!("xsemu-core: d3d12_xs: a driver compile took {:.1} s: {programs}", took.as_secs_f64()))
+}
+
 /// The stop notes' lines.
 pub fn status() -> Vec<String> {
     let s = &STATS;
@@ -180,5 +207,21 @@ mod tests {
         let spread: Vec<u64> = t.spread.iter().map(|n| n.load(Ordering::Relaxed)).collect();
         assert_eq!(spread, [2, 1, 0, 1, 1]);
         assert_eq!(t.describe(), "5, 284.0 ms (longest 250.0 ms; <=1 ms 2, <=5 ms 1, <=20 ms 0, <=100 ms 1, more 1)");
+    }
+
+    #[test]
+    fn slow_compiles_are_logged_from_the_setting_on() {
+        let programs = "compute 0123456789abcdef/224 (3 KiB of DXIL, 12 VGPRs), built for any buffer, read as it runs";
+        assert_eq!(slow_compile(Duration::from_secs(600), programs), None);
+        set_slow_compiles(5);
+        assert_eq!(slow_compile(Duration::from_millis(4999), programs), None);
+        assert_eq!(
+            slow_compile(Duration::from_millis(12_340), programs).as_deref(),
+            Some(
+                "xsemu-core: d3d12_xs: a driver compile took 12.3 s: compute 0123456789abcdef/224 (3 KiB of DXIL, 12 VGPRs), built for any buffer, read as it runs"
+            )
+        );
+        set_slow_compiles(0);
+        assert_eq!(slow_compile(Duration::from_secs(600), programs), None);
     }
 }
