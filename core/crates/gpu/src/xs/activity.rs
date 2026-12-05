@@ -3,6 +3,8 @@
 //! `gpu.activity` thread logs what each counter gained every [`PERIOD`] and the host queues' load, and the host
 //! descriptors the console's slots and the directory's raw views hold, by kind.
 
+use std::collections::HashSet;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -76,13 +78,21 @@ pub enum Count {
     KeptFromGpu,
     /// Host commands refused because they would write title memory the title gave no GPU access.
     WritesRefused,
+    /// Slots of mirrored heaps a sync found written with a T#, and of them those whose bytes some slot was written
+    /// with before: a cache of host views by descriptor bytes would have them made already.
+    ImageSlotsWritten,
+    ImageSlotsRepeated,
+    /// Of the sync's time: finding the heaps' written pages, and reading, comparing and mirroring the slots on them.
+    /// In nanoseconds, logged as milliseconds.
+    SyncTakeNs,
+    SyncPagesNs,
 }
 
-const COUNTS: usize = Count::WritesRefused as usize + 1;
+const COUNTS: usize = Count::SyncPagesNs as usize + 1;
 /// The counters kept in microseconds and logged in milliseconds.
 const MICROS: [Count; 4] = [Count::FillTakeUs, Count::FillUntileUs, Count::FillUs, Count::SyncUs];
 /// The counters kept in nanoseconds and logged in milliseconds.
-const NANOS: [Count; 4] = [Count::SyncWaitNs, Count::LookupNs, Count::ViewNs, Count::BindingWaitNs];
+const NANOS: [Count; 6] = [Count::SyncWaitNs, Count::LookupNs, Count::ViewNs, Count::BindingWaitNs, Count::SyncTakeNs, Count::SyncPagesNs];
 const NAMES: [&str; COUNTS] = [
     "presents",
     "frame events",
@@ -120,6 +130,10 @@ const NAMES: [&str; COUNTS] = [
     "KiB copied for depth shadows",
     "title pages kept from the GPU",
     "host writes refused outside GPU memory",
+    "slots written with a T#",
+    "of them with bytes written before",
+    "ms finding written descriptor pages",
+    "ms on written descriptor pages",
 ];
 /// How often the counters are logged.
 pub const PERIOD: Duration = Duration::from_secs(10);
@@ -148,6 +162,36 @@ pub fn timed<R>(count: Count, f: impl FnOnce() -> R) -> R {
     let r = f();
     add(count, started.elapsed().as_nanos() as u64);
     r
+}
+
+/// Hashes of the T#s slots were written with since counting started, forgotten when there are this many.
+static IMAGE_VALUES: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
+const IMAGE_VALUES_HELD: usize = 1 << 22;
+
+/// A sync found a mirrored slot written with the T# `words`, while counting is on: counted, and counted as a repeat
+/// when some slot was written with the same bytes before.
+pub fn image_slot_written(words: &[u32; 8]) {
+    if !on() {
+        return;
+    }
+    add(Count::ImageSlotsWritten, 1);
+    let mut values = IMAGE_VALUES.lock().unwrap_or_else(|e| e.into_inner());
+    if written_before(values.get_or_insert_with(HashSet::new), words, IMAGE_VALUES_HELD) {
+        add(Count::ImageSlotsRepeated, 1);
+    }
+}
+
+/// Whether `words` are in `values`, the hashes of the slot bytes written so far, which they join; past `held` hashes
+/// the earlier ones are forgotten.
+fn written_before(values: &mut HashSet<u64>, words: &[u32; 8], held: usize) -> bool {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in words.iter().flat_map(|w| w.to_le_bytes()) {
+        hash = (hash ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    if values.len() >= held {
+        values.clear();
+    }
+    !values.insert(hash)
 }
 
 /// The kinds of host descriptors a console slot holds: a read and a write view, a read view only or a write view
@@ -278,6 +322,17 @@ pub fn start() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_slot_value_is_a_repeat_once_written_before() {
+        let mut values = HashSet::new();
+        let (a, b) = ([1, 2, 3, 4, 5, 6, 7, 8], [1, 2, 3, 4, 5, 6, 7, 9]);
+        assert!(!written_before(&mut values, &a, 4));
+        assert!(!written_before(&mut values, &b, 4));
+        assert!(written_before(&mut values, &a, 4));
+        assert!(written_before(&mut values, &b, 3), "both held");
+        assert!(!written_before(&mut values, &a, 2), "past two held, the earlier ones are forgotten");
+    }
 
     #[test]
     fn the_census_line_names_each_kind() {
