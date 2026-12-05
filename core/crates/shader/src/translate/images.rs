@@ -764,8 +764,7 @@ pub(super) fn lower(cx: &mut Ctx<'_, '_>, op: Op, m: &Mimg) -> Result<()> {
         let class = CLASSES.iter().position(|&c| c == ty).expect("a kind's class");
         (class + 3 * view) as i64
     };
-    let mut cases: Vec<_> =
-        (1..blocks.len()).map(|c| (cx.b.module.constant(Const::Int(cx.t.i32, value(kinds[c]))), blocks[c])).collect();
+    let mut cases: Vec<_> = (1..blocks.len()).map(|c| (cx.b.module.constant(Const::Int(cx.t.i32, value(kinds[c]))), blocks[c])).collect();
     let stale = stale.map(|stale| (stale, cx.b.new_block()));
     let chosen = match stale {
         Some((stale, block)) => {

@@ -33,14 +33,14 @@ use super::graphics::Stage;
 use super::heaps::KnownCheck;
 use super::labels::Wait;
 use super::pipeline::{
-    BINDINGS_PARAM, GRAPHICS_BINDINGS_PARAM, PipelineState, Programs, USER_DATA_PARAM, graphics_root, host_root, user_data_param,
+    BINDINGS_PARAM, Found, GRAPHICS_BINDINGS_PARAM, PipelineState, Programs, USER_DATA_PARAM, graphics_root, host_root, user_data_param,
 };
 use super::resource::Chunk;
 use super::rootsig::TableSpan;
 use xsemu_shader::binding::{Bindings, CODE_ADDRESS_DWORD, ConstantTable, MAX_USER_SGPRS, UNRESOLVED};
 use xsemu_shader::binding::{KNOWN_RUNS, KnownRun};
 use xsemu_shader::container::native::{HwStage, RootParam};
-use xsemu_shader::translate::{BufferPlace, ImagePair, Known};
+use xsemu_shader::translate::Known;
 use xsemu_telemetry::Owner;
 use xsemu_telemetry::alloc::owner_scope;
 
@@ -505,21 +505,21 @@ impl Recorder {
     /// program runs). Under `gpu.specialize_volatile`, until a submit of `pso` found one changed, a volatile table's are
     /// read too, into `words` for the list's submits to read again. A V# whose range one directory run covers takes the next of `runs`, the draw's
     /// `Bindings::known_runs`, while there is one. Its image `pairs` are apart where the root arguments put each pair's
-    /// two descriptors at different places ([`binder::images_apart`]).
-    #[allow(clippy::too_many_arguments)]
+    /// two descriptors at different places ([`binder::images_apart`]). Each T# at a fixed place gives its number class
+    /// ([`binder::classes`]), guarded where it is in a volatile table or the resource heap.
     fn known(
         &self,
         compute: bool,
         pso: &PipelineState,
         layout: &[RootParam],
-        places: &[BufferPlace],
-        pairs: &[ImagePair],
+        found: &Found,
         runs: &RefCell<Vec<(KnownRun, u64, u64)>>,
         words: &RefCell<Vec<WordCheck>>,
     ) -> Known {
         let static_tables = pso.static_tables();
         let volatile = super::compile::specializes_volatile() && !pso.volatile_changed.load(Ordering::Relaxed);
-        if places.is_empty() && pairs.is_empty() {
+        let (places, pairs) = (&found.places[..], &found.pairs[..]);
+        if places.is_empty() && pairs.is_empty() && found.images.is_empty() {
             return Known::default();
         }
         let r = self.lock();
@@ -535,8 +535,17 @@ impl Recorder {
             Some(runs.len() as u8 - 1)
         };
         let mut checks = words.borrow_mut();
-        let checks = volatile.then_some(&mut *checks);
-        let mut known = binder::known(layout, args, static_tables, places, |at| bindless.heap_word(at), run, checks);
+        let mut known =
+            binder::known(layout, args, static_tables, places, |at| bindless.heap_word(at), run, volatile.then_some(&mut *checks));
+        (known.image_classes, known.image_guarded) = binder::classes(
+            layout,
+            args,
+            &r.roots,
+            static_tables,
+            &found.images,
+            |at| bindless.heap_word(at),
+            volatile.then_some(&mut *checks),
+        );
         if known.buffer_word3.len() < places.len() {
             let _scope = owner_scope(Owner::GpuObjects);
             for &place in places {
@@ -597,7 +606,7 @@ impl Recorder {
         let pso = &pipeline.inner;
         let _scope = owner_scope(Owner::GpuObjects);
         let (runs, words) = (RefCell::new(Vec::new()), RefCell::new(Vec::new()));
-        let (programs, host) = pso.bind(&|layout, places, pairs| self.known(true, pso, layout, places, pairs, &runs, &words))?;
+        let (programs, host) = pso.bind(&|layout, found| self.known(true, pso, layout, found, &runs, &words))?;
         let Programs::Compute { program, threads } = programs else {
             return Err((E_INVALIDARG, "the pipeline set is a graphics pipeline".into()));
         };
@@ -672,8 +681,7 @@ impl Recorder {
         let Some(pipeline) = pipeline else { return Err((E_INVALIDARG, "no pipeline is set".into())) };
         let _scope = owner_scope(Owner::GpuObjects);
         let (runs, words) = (RefCell::new(Vec::new()), RefCell::new(Vec::new()));
-        let (programs, host) =
-            pipeline.inner.bind(&|layout, places, pairs| self.known(false, &pipeline.inner, layout, places, pairs, &runs, &words))?;
+        let (programs, host) = pipeline.inner.bind(&|layout, found| self.known(false, &pipeline.inner, layout, found, &runs, &words))?;
         let Programs::Graphics(stages) = programs else {
             return Err((E_INVALIDARG, "the pipeline set is a compute pipeline".into()));
         };

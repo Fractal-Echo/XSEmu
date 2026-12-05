@@ -435,7 +435,7 @@ fn read_place(r: &mut Reader<'_>) -> Option<BufferPlace> {
 
 /// Writes `k`.
 pub fn known(w: &mut Writer, k: &Known) {
-    let Known { buffer_word3, buffer_runs, buffer_guarded, images_apart } = k;
+    let Known { buffer_word3, buffer_runs, buffer_guarded, image_classes, image_guarded, images_apart } = k;
     w.list(buffer_word3, |w, (p, word)| {
         place(w, p);
         w.u32(*word);
@@ -445,6 +445,15 @@ pub fn known(w: &mut Writer, k: &Known) {
         w.u8(*run);
     });
     w.list(buffer_guarded, place);
+    w.list(image_classes, |w, &((k, offset), class)| {
+        w.u32(k);
+        w.u64(offset as u64);
+        w.u8(class);
+    });
+    w.list(image_guarded, |w, &(k, offset)| {
+        w.u32(k);
+        w.u64(offset as u64);
+    });
     w.bool(*images_apart);
 }
 
@@ -454,6 +463,8 @@ pub fn read_known(r: &mut Reader<'_>) -> Option<Known> {
         buffer_word3: r.list(12, |r| Some((read_place(r)?, r.u32()?)))?,
         buffer_runs: r.list(9, |r| Some((read_place(r)?, r.u8()?)))?,
         buffer_guarded: r.list(8, read_place)?,
+        image_classes: r.list(13, |r| Some(((r.u32()?, r.u64()? as i64), r.u8()?)))?,
+        image_guarded: r.list(12, |r| Some((r.u32()?, r.u64()? as i64)))?,
         images_apart: r.bool()?,
     })
 }
@@ -546,6 +557,8 @@ mod tests {
             buffer_word3: vec![(BufferPlace { param: 2, offset: 16 }, 0x3004_DFAC)],
             buffer_runs: vec![(BufferPlace { param: 1, offset: 0 }, 3)],
             buffer_guarded: vec![BufferPlace { param: 3, offset: 32 }],
+            image_classes: vec![((2, -16), 1), ((0, 64), 0)],
+            image_guarded: vec![(2, -16)],
             images_apart: true,
         };
         let mut w = Writer::default();

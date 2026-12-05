@@ -1060,3 +1060,27 @@ fn the_op_cost_tally_counts_each_operation_and_its_instructions() {
     assert!(costs.iter().all(|c| c.lowered > 0) && costs.iter().any(|c| c.made > 0), "{costs:?}");
     assert!(costs.iter().all(|c| c.kept <= c.made) && costs.iter().any(|c| c.kept < c.made), "{costs:?}");
 }
+
+/// An image access whose T#'s number class a bind read translates for that class alone: smaller than the generic
+/// switch over all three, and a guarded one, which works the class out as it runs too, still smaller.
+#[test]
+fn images_of_a_known_class_translate_for_that_class() {
+    let case = suite().into_iter().find(|c| c.name == "image-samples-W32").unwrap();
+    let native = case.native();
+    let places = crate::translate::image_places(&native);
+    assert!(!places.is_empty());
+    let generic = crate::translate::translate_dumping_known(&native, &case.dump, &Known::default()).unwrap();
+    let classes: Vec<_> = places.iter().map(|&p| (p, 0)).collect();
+    let known = Known { image_classes: classes.clone(), ..Known::default() };
+    let classed = crate::translate::translate_dumping_known(&native, &case.dump, &known).unwrap();
+    let known = Known { image_classes: classes, image_guarded: places, ..Known::default() };
+    let guarded = crate::translate::translate_dumping_known(&native, &case.dump, &known).unwrap();
+    let (g, c, k) = (generic.container.len(), classed.container.len(), guarded.container.len());
+    for (name, t) in [("classed", &classed), ("guarded", &guarded)] {
+        if let Some(verdict) = dxv(name, &t.container) {
+            verdict.unwrap_or_else(|e| panic!("{name}: {e}"));
+        }
+    }
+    eprintln!("{c} bytes of DXIL for known classes, {k} guarded, {g} generic");
+    assert!(c < k && k < g, "{c} known, {k} guarded, {g} generic");
+}

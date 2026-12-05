@@ -229,3 +229,49 @@ fn guarded_words_compute_what_the_reference_does_and_stale_ones_reach_nothing() 
         stale.check(&got.dump, &got.ranges, &got.targets).unwrap_or_else(|e| panic!("stale words: {e}"));
     }
 }
+
+/// Each T# at a fixed place taken as of the number class its format has (`Known::image_classes`, as a bind reads it),
+/// checked as it runs or not: every image case computes what the reference does.
+#[test]
+fn images_of_a_known_class_compute_what_the_reference_does() {
+    let warp = match xsemu_gpu::dispatch::warp() {
+        Ok(warp) => warp,
+        Err(e) if std::env::var_os("XSEMU_REQUIRE_WARP").is_none() => {
+            eprintln!("SKIPPED: {e}");
+            return;
+        }
+        Err(e) => panic!("XSEMU_REQUIRE_WARP is set: {e}"),
+    };
+    let (mut classed, mut failures) = (0, Vec::new());
+    for case in suite().into_iter().filter(|c| c.name.starts_with("image-") && c.pixel.is_none()) {
+        if avx512_warp_skips(&case.name) {
+            continue;
+        }
+        let native = case.native();
+        let Some((_, table)) = case.memory.iter().find(|(at, _)| *at == IMAGE_TABLE) else { continue };
+        let class = |&(k, offset): &(u32, i64)| {
+            let at = usize::try_from(offset).ok().filter(|_| k == 0)? + 4;
+            let word1 = u32::from_le_bytes(table.get(at..at + 4)?.try_into().ok()?);
+            Some(((k, offset), xsemu_shader::translate::image_class(word1 >> 20 & 0x1FF)))
+        };
+        let image_classes: Vec<_> = xsemu_shader::translate::image_places(&native).iter().filter_map(class).collect();
+        if image_classes.is_empty() {
+            continue;
+        }
+        classed += 1;
+        for guarded in [false, true] {
+            let image_guarded = if guarded { image_classes.iter().map(|&(p, _)| p).collect() } else { Vec::new() };
+            let known = xsemu_shader::translate::Known { image_classes: image_classes.clone(), image_guarded, ..case.known(&native) };
+            let translated = translate_dumping_known(&native, &case.dump, &known).unwrap_or_else(|e| panic!("{}: {e}", case.name));
+            if warp.lacks(&translated.container).is_some() {
+                continue;
+            }
+            if let Err(e) = run(warp, &translated, &case).and_then(|got| case.check(&got.dump, &got.ranges, &got.targets)) {
+                failures.push(format!("{} (guarded: {guarded}): {e}", case.name));
+            }
+        }
+    }
+    eprintln!("{classed} image cases with known classes");
+    assert!(classed > 0);
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
