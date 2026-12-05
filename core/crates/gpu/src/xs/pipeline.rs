@@ -806,7 +806,7 @@ fn build(device: &ComPtr<Device>, recipe: &Recipe, on_pool: bool, shape: &[Known
                     }
                 }
                 let place = &mut |w: &[u32; 4]| owner.inner.bindless.static_sampler(w);
-                match super::split::build(d, &native, &known, place, |root, dxil| compute_pipeline(d, root, dxil)) {
+                match super::split::build(d, &native, &known, place, dxil.len(), |root, part| compute_pipeline(d, root, part)) {
                     Ok(made) => {
                         let first = made.pipelines[0].clone();
                         let _ = into.set(made);
