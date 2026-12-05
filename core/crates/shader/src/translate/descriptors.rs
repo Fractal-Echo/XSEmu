@@ -333,62 +333,19 @@ fn load_of(sources: &Sources, native: &NativeProgram, made: Made) -> Result<(Loa
     }
 }
 
-/// The definition of `reg` reaching instruction `index` of block `block`, seen through SGPR copies (`s_mov_b32` and
-/// `s_mov_b64` of SGPRs): where the value was made, and the register it was made in. Where several definitions reach
-/// it, the one they all come down to, a loop that copies the value round aside; [`Source::Many`] where they come down
-/// to more than one.
+/// The definition of `reg` reaching instruction `index` of block `block`, seen through SGPR copies and spill lanes
+/// ([`walk`]): where the value was made, and the register it was made in. Where several definitions reach it, the one
+/// they all come down to, a loop that copies the value round aside; [`Source::Many`] where they come down to more than
+/// one. Where [`walk`] gives up, the definition that reaches it directly.
 fn def(sources: &Sources, block: BlockId, index: usize, reg: u8) -> (Source, u8) {
-    match origin(sources, block, index, reg, &mut Vec::new(), &mut 64) {
-        Reached::One(s, r) => (s, r),
-        Reached::Cycle | Reached::Several => (Source::Many, reg),
-    }
-}
-
-/// Where [`def`] finds a value made.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Reached {
-    One(Source, u8),
-    /// Every way back leads through copies to a copy still being followed.
-    Cycle,
-    Several,
-}
-
-/// [`def`]'s search: `open` the copies being followed, each by the register it writes (an `s_mov_b64` writes two, from
-/// different sources), `steps` the copies it may still look through.
-fn origin(sources: &Sources, block: BlockId, index: usize, reg: u8, open: &mut Vec<Def>, steps: &mut u32) -> Reached {
-    let definitions = match sources.source(block, index, Reg::S(reg)) {
-        Source::Many => match sources.definitions(block, index, Reg::S(reg)) {
-            Some(d) => d,
-            None => return Reached::Several,
+    match walk(sources, block, index, reg).map(|w| w.made) {
+        Ok(made) if made.len() == 1 => match made[0] {
+            Made::At(b, i, r) => (Source::At(b, i), r),
+            Made::Entry(r) => (Source::Entry, r),
         },
-        s => vec![s],
-    };
-    let mut found = Reached::Cycle;
-    for d in definitions {
-        let one = match d {
-            Source::At(b, i) => match copied(&sources.program.blocks[b as usize].insts[i], reg) {
-                Some(_) if open.contains(&(b, i, reg)) => Reached::Cycle,
-                Some(from) => {
-                    let Some(left) = steps.checked_sub(1) else { return Reached::Several };
-                    *steps = left;
-                    open.push((b, i, reg));
-                    let o = origin(sources, b, i, from, open, steps);
-                    open.pop();
-                    o
-                }
-                None => Reached::One(d, reg),
-            },
-            d => Reached::One(d, reg),
-        };
-        found = match (found, one) {
-            (_, Reached::Several) | (Reached::Several, _) => return Reached::Several,
-            (f, Reached::Cycle) => f,
-            (Reached::Cycle, o) => o,
-            (f, o) if f == o => f,
-            _ => return Reached::Several,
-        };
+        Ok(_) => (Source::Many, reg),
+        Err(_) => (sources.source(block, index, Reg::S(reg)), reg),
     }
-    found
 }
 
 /// The SGPR an operand names, VCC's halves (106 and 107) among them.
@@ -1105,6 +1062,34 @@ mod tests {
         assert_eq!(
             traced(a, 20, 8),
             Origin::Indexed { param: 1, root: RootType::Table, load: (0, 1), offset: 0x40, soffset: None, high, address: None }
+        );
+    }
+
+    #[test]
+    fn a_table_address_spilled_to_vgpr_lanes_is_traced_through_them() {
+        let mut a = Asm::new();
+        a.sop1("s_mov_b32", Sgpr(20), Sgpr(4));
+        a.sopk("s_movk_i32", Sgpr(21), 0);
+        a.v("v_writelane_b32", 40, &[Sgpr(20), Int(3)]);
+        a.v("v_writelane_b32", 40, &[Sgpr(21), Int(4)]);
+        a.sop1("s_mov_b64", Sgpr(20), Int(0));
+        a.v("v_readlane_b32", 30, &[Vgpr(40), Int(3)]);
+        a.v("v_readlane_b32", 31, &[Vgpr(40), Int(4)]);
+        a.smem("s_load_dwordx8", 8, 30, 0x40, None);
+        let high = "high half a constant".to_string();
+        assert_eq!(
+            traced(a.clone(), 8, 8),
+            Origin::Indexed { param: 1, root: RootType::Table, load: (0, 7), offset: 0x40, soffset: None, high, address: None }
+        );
+        let mut b = Asm::new();
+        b.v("v_mov_b32", 40, &[Int(0)]);
+        b.v("v_readlane_b32", 30, &[Vgpr(40), Int(3)]);
+        b.sopk("s_movk_i32", Sgpr(31), 0);
+        b.smem("s_load_dwordx8", 8, 30, 0x40, None);
+        assert_eq!(
+            traced(b, 8, 8),
+            Origin::Other("s_load from an address by v_readlane_b32, high half a constant".into()),
+            "a lane the program didn't spill an SGPR to"
         );
     }
 
