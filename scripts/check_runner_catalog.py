@@ -11,6 +11,9 @@ schema cannot say:
     beside the {tag} folders lists its versions): otherwise nothing (the launcher's update check,
     scripts/pin_runners.py) can look for a newer release of it,
   * a mirror is not the runner's own repository, and no mirror is listed twice,
+  * a switch that passes "--" (what follows is the game's) is the last to pass arguments: the launcher
+    passes each switch's arguments in order and then each setting's, so any that came later would
+    reach the game,
   * the file is exactly what runner_catalog.dumps writes for it, so every change is the lines it
     changes and nothing else.
 
@@ -83,6 +86,14 @@ def problems(path: Path, validator) -> list[str]:
         if runner.get("install") == "release" and not runner.get("repo") and not replaced_by and "{tag}" not in as_text(runner.get("assetUrl")):
             out.append(f"{runner_id}: a release runner that is not replaced must name a repo or an assetUrl holding {{tag}}, "
                        "or nothing can look for a newer release")
+        passing = [(o.get("key"), (o.get("arguments") or []) + (o.get("offArguments") or []))
+                   for o in runner.get("options") or [] if isinstance(o, dict)]
+        passing += [(s.get("key"), s.get("arguments") or []) for s in runner.get("settings") or [] if isinstance(s, dict)]
+        passing = [(key, args) for key, args in passing if isinstance(args, list) and args]
+        for n, (key, args) in enumerate(passing[:-1]):
+            if "--" in args:
+                out.append(f"{runner_id}: the switch {key!r} passes \"--\" but {passing[n + 1][0]!r} passes arguments after it, "
+                           "which would reach the game")
 
     canonical = runner_catalog.dumps(catalog)
     if text != canonical:
