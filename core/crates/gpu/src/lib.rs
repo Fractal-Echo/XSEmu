@@ -134,8 +134,8 @@ pub const SETTINGS: &[Def] = &[
         id: "gpu.spill_user_data",
         group: "GPU",
         label: "Spill compute user data past 16 registers",
-        help: "A compute program whose root layout reaches past the stage's 16 user registers gets the dwords from 16 on in a table of the list's allocator, its address in SGPRs 0 and 1, as the console's driver spills them. Off, such a dispatch is dropped and counted. Off by default while a title's heap corruption with it on is found.",
-        kind: Kind::Bool { default: false },
+        help: "A compute program whose root layout reaches past the stage's 16 user registers gets the dwords from 16 on in a table of the list's allocator, its address in SGPRs 0 and 1, as the console's driver spills them. Off, such a dispatch is dropped and counted.",
+        kind: Kind::Bool { default: true },
         apply: Apply::Restart,
     },
     Def {
