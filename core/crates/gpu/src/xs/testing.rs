@@ -1554,6 +1554,23 @@ mod resources {
         crate::xs::entry::tests::assert_no_debug_errors();
     }
 
+    /// A submit on another device takes the process's write watch, and the title's device still fills its texture
+    /// again from the pages written before.
+    #[test]
+    fn another_devices_submit_leaves_the_written_pages_to_each_device() {
+        let Some(d) = title_device() else { return };
+        let Some(other) = crate::xs::entry::tests::private_device() else { return };
+        let p = Placed::new(d.clone(), 64, 1);
+        p.write(0, 1);
+        let texture = p.place();
+        p.check(&texture, 0, 1);
+        p.write(0, 2);
+        run(&other, DIRECT, |_| {});
+        p.check(&texture, 0, 2);
+        drop(texture);
+        crate::xs::entry::tests::assert_no_debug_errors();
+    }
+
     /// `Map` of a filled texture's first subresource gives its title address, and the title's writes through it fill
     /// the host texture at the next submit. Its other subresources, a committed texture's, and a placed texture the Core
     /// can't untile (a depth format without the depth flag) can't be mapped.
@@ -4894,6 +4911,16 @@ mod compute {
     /// group counts read from a title buffer by the GPU.
     #[test]
     fn an_indirect_dispatch_reads_its_group_counts_from_title_memory() {
+        indirect_dispatch_reads_its_group_counts(D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH.0 as u32);
+    }
+
+    /// The console's own dispatch argument type runs as a dispatch.
+    #[test]
+    fn the_consoles_dispatch_argument_type_dispatches() {
+        indirect_dispatch_reads_its_group_counts(crate::xs::pageables::CONSOLE_DISPATCH);
+    }
+
+    fn indirect_dispatch_reads_its_group_counts(argument_type: u32) {
         let Some(d) = title_device() else { return };
         if let Some(lacks) = host_lacks() {
             super::skip(&format!("the host can't run translated programs ({lacks})"));
@@ -4911,7 +4938,7 @@ mod compute {
         let arguments = committed(&d, D3D12_HEAP_TYPE_UPLOAD, &buffer(256), 0xAC3);
         // SAFETY: a mapped upload buffer of 256 bytes: one group, at offset 16.
         unsafe { std::ptr::copy_nonoverlapping([1u32, 1, 1].as_ptr(), map(&arguments).add(16).cast(), 3) };
-        let dispatches = super::graphics::command_signature(&d, &[[2, 0, 0, 0]], 12);
+        let dispatches = super::graphics::command_signature(&d, &[[argument_type, 0, 0, 0]], 12);
         super::resources::run(&d, DIRECT, |l| {
             let raw = l.as_raw();
             let set_signature: unsafe extern "system" fn(*mut c_void, *mut c_void) = call(raw, "SetComputeRootSignature");

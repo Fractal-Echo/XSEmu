@@ -431,7 +431,7 @@ impl Warp {
         };
         let reads = if bound.remap.is_empty() { &[NULL_VIEW][..] } else { bound.remap };
         let resource_remap: Vec<[u32; 2]> = reads.iter().map(|&r| [r, r + UAV_OFFSET]).collect();
-        let mut directory = packed.directory(MEMORY_VIEW, MEMORY_UAV);
+        let directory = packed.directory(MEMORY_VIEW, MEMORY_UAV);
         for (entry, &(address, bytes)) in bindings.known_runs.iter_mut().zip(bound.known_runs) {
             let (srv, uav, delta) = directory.run_covering(address, bytes).unwrap_or((NULL_VIEW, NULL_VIEW + UAV_OFFSET, 0));
             *entry = KnownRun { srv, uav, delta, reserved: 0 };

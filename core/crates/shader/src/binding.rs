@@ -339,9 +339,10 @@ pub mod directory {
         pub offset: u32,
         /// How many pages after this one continue it: each with the same `srv` and `uav`, its `offset` a page past the
         /// one before. 0 when the next page doesn't, and never past the end of the page's block, so an access that
-        /// stays within `run` pages of this one reads no other entry. The host keeps it exact as pages are mapped,
-        /// unmapped and mapped again, shortening the runs of the pages before them, and copies a page's entry to the GPU
-        /// only after the entries of the pages its run names.
+        /// stays within `run` pages of this one reads no other entry. The host keeps it exact up to a cap of its own
+        /// (a page further into a longer run counts only that many) as pages are mapped, unmapped and mapped again,
+        /// shortening the runs of the pages before them, and copies a page's entry to the GPU only after the entries of
+        /// the pages its run names.
         pub run: u32,
     }
 
