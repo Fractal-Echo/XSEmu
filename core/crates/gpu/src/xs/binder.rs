@@ -9,6 +9,8 @@ use xsemu_shader::binding::{Bindings, ConstantTable, KnownRun, MAX_TABLES, MAX_U
 use xsemu_shader::container::native::{HwStage, RootParam, RootType};
 use xsemu_shader::translate::{BufferPlace, ImagePair, Known};
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use super::rootsig::TableSpan;
 
 /// Root parameters a root signature can have.
@@ -99,6 +101,17 @@ pub fn user_registers(stage: HwStage) -> u32 {
 /// here on into a table in memory, dword `SPILL_FROM + k` at byte `4 * k`, and passes the table's address in user
 /// SGPRs 0 and 1, from which the program loads them.
 pub const SPILL_FROM: u32 = 16;
+
+static SPILL: AtomicBool = AtomicBool::new(false);
+
+/// Spills compute layouts past the stage's registers from now on (`gpu.spill_user_data`), or drops their dispatches.
+pub fn set_spill(on: bool) {
+    SPILL.store(on, Ordering::Relaxed);
+}
+
+pub fn spills() -> bool {
+    SPILL.load(Ordering::Relaxed)
+}
 
 /// A program's user data: its user SGPRs, and the dwords spilled to a table in memory, whose address goes in SGPRs 0
 /// and 1 (none for a layout within the stage's registers).

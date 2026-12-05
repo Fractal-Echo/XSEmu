@@ -5076,6 +5076,7 @@ mod compute {
             super::skip(&format!("the host can't run translated programs ({lacks})"));
             return;
         }
+        crate::xs::binder::set_spill(true);
         let mut a = Asm::new();
         a.smem("s_load_dwordx2", 4, 0, 0, None);
         a.smem("s_load_dword", 6, 0, 8, None);
