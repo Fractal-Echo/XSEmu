@@ -1,8 +1,8 @@
 //! A program in parts computes what it does whole: each compute capture (`.xsp`, `gpu.capture_shaders`) that
 //! `XSEMU_COMPILE_LIST` names, one path a line, translated whole and cut into parts (`XSEMU_PARTS_PIECES`, `6,8`), with
-//! the test dump of the first `XSEMU_PARTS_DUMP` (16) VGPRs it writes. Each runs two groups over a seeded title memory:
-//! a table of raw V#s at the user data's addresses, each over the rest, which holds small integers and floats under 1,
-//! so loads read and stores write memory the dispatch maps, and loop counts read from memory stay small.
+//! the test dump of the first `XSEMU_PARTS_DUMP` (16) VGPRs it writes. Each runs two groups over a seeded title memory
+//! (a table of raw V#s over the rest, which holds values of one kind) and seeded user data: of `XSEMU_PARTS_SEARCH` (48)
+//! seeds, the one under which the reference interpreter runs the most of the program's instructions.
 //!
 //! The reference interpreter (`xsemu_shader::testing::reference`) runs each over the same memory; then, on the first
 //! hardware adapter with `XSEMU_DISPATCH_HARDWARE` (and on WARP too with `XSEMU_PARTS_WARP`, else WARP alone), the
@@ -44,37 +44,81 @@ fn env(name: &str, default: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| default.into())
 }
 
-/// The seeded title memory: raw V#s, then small integers and floats under 1.
-fn memory(seed: u64) -> Vec<u8> {
-    let mut state = seed | 1;
-    let mut next = move || {
-        state ^= state << 13;
-        state ^= state >> 7;
-        state ^= state << 17;
-        state
-    };
-    let data = (MEMORY_BYTES - TABLE_BYTES) as u64 - u64::from(RECORDS);
-    let mut words = Vec::with_capacity(MEMORY_BYTES / 4);
-    while words.len() < TABLE_BYTES / 4 {
-        let at = BASE + TABLE_BYTES as u64 + ((next() % data) & !15);
-        words.extend([at as u32, (at >> 32) as u32, RECORDS, WORD3]);
-    }
-    while words.len() < MEMORY_BYTES / 4 {
-        let r = next();
-        words.push(if r & 1 == 0 { (r >> 8) as u32 & 15 } else { (((r >> 8) as u32 & 0xFF_FFFF) as f32 / 16_777_216.0).to_bits() });
-    }
-    words.iter().flat_map(|w| w.to_le_bytes()).collect()
+/// How a seed fills title memory and the user data: the table's V#s (word 3 and record count), the rest's values and
+/// what each user SGPR holds. [`Env::of`] picks each from the seed, so a search over seeds finds one that takes the
+/// program furthest (the reference's instruction count).
+#[derive(Clone, Copy, Debug)]
+struct Env {
+    seed: u64,
+    word3: u32,
+    records: u32,
+    fill: u8,
+    user: u8,
 }
 
-/// The user data: each SGPR pair an address in the table.
-fn user_data(native: &NativeProgram) -> Vec<u32> {
-    let StageIo::Cs(io) = &native.io else { return Vec::new() };
-    let mut b0: Vec<u32> = (0..u32::from(io.user_sgprs()))
-        .map(|i| if i % 2 == 0 { (BASE + u64::from(i) * 128) as u32 } else { (BASE >> 32) as u32 })
-        .collect();
-    b0.resize(CODE_ADDRESS_DWORD as usize, 0);
-    b0.extend([CODE_ADDRESS as u32, (CODE_ADDRESS >> 32) as u32]);
-    b0
+impl Env {
+    fn of(seed: u64) -> Env {
+        let mut r = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+        let word3 = [WORD3, 0x3004_DFAC, 0x2_7FAC, 0][(r.next() % 4) as usize];
+        let records = [RECORDS, 64, 1 << 20, u32::MAX][(r.next() % 4) as usize];
+        Env { seed, word3, records, fill: (r.next() % 6) as u8, user: (r.next() % 4) as u8 }
+    }
+
+    /// The table of V#s over the rest of memory, then the rest: small integers and floats under 1, bytes, ones,
+    /// 1.0, wide integers or floats up to 1024 by `fill`.
+    fn memory(&self) -> Vec<u8> {
+        let mut r = Rng(self.seed | 1);
+        let data = (MEMORY_BYTES - TABLE_BYTES) as u64 - 4096;
+        let mut words = Vec::with_capacity(MEMORY_BYTES / 4);
+        while words.len() < TABLE_BYTES / 4 {
+            let at = BASE + TABLE_BYTES as u64 + ((r.next() % data) & !15);
+            words.extend([at as u32, (at >> 32) as u32, self.records, self.word3]);
+        }
+        while words.len() < MEMORY_BYTES / 4 {
+            let x = r.next();
+            let unit = ((x >> 8) as u32 & 0xFF_FFFF) as f32 / 16_777_216.0;
+            words.push(match self.fill {
+                0 if x & 1 == 0 => (x >> 8) as u32 & 15,
+                0 => unit.to_bits(),
+                1 => (x >> 8) as u32 & 0xFF,
+                2 => u32::MAX,
+                3 => 1.0f32.to_bits(),
+                4 => (x >> 8) as u32,
+                _ => (unit * 1024.0).to_bits(),
+            });
+        }
+        words.iter().flat_map(|w| w.to_le_bytes()).collect()
+    }
+
+    /// The user data: each SGPR pair an address in the table, each four a V# over it, small integers, or the table's
+    /// address in each, by `user`; then the code's address.
+    fn user_data(&self, native: &NativeProgram) -> Vec<u32> {
+        let StageIo::Cs(io) = &native.io else { return Vec::new() };
+        let at = |i: u32| BASE + u64::from(i) * 128;
+        let mut b0: Vec<u32> = (0..u32::from(io.user_sgprs()))
+            .map(|i| match self.user {
+                0 if i % 2 == 0 => at(i) as u32,
+                0 => (at(i) >> 32) as u32,
+                1 => [at(i & !3) as u32, (at(i & !3) >> 32) as u32, self.records, self.word3][(i % 4) as usize],
+                2 => i % 8,
+                _ => BASE as u32,
+            })
+            .collect();
+        b0.resize(CODE_ADDRESS_DWORD as usize, 0);
+        b0.extend([CODE_ADDRESS as u32, (CODE_ADDRESS >> 32) as u32]);
+        b0
+    }
+}
+
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
 }
 
 /// The first `most` VGPRs `native` writes.
@@ -187,24 +231,40 @@ fn captured_programs_in_parts_compute_what_the_whole_does() {
         let name = format!("#{n} ({} dw)", native.code.len());
         let dump = written(&native, most);
         let threads = io.threads.iter().product::<u32>();
-        let setup =
-            Setup { user_data: user_data(&native), memory: memory(n as u64 + 1), out_bytes: (GROUPS * threads) as usize * dump.len() * 4 };
-        let memory = [(BASE, setup.memory.clone())];
-        let dispatch = reference::Dispatch {
-            code: &native.code,
-            wave: native.wave,
-            pixel: None,
-            got: None,
-            threads,
-            groups: GROUPS,
-            user_data: &setup.user_data,
-            dump: &dump,
-            memory: &memory,
-            lds_bytes: native.lds_bytes,
-            compute: Some(io),
+        let search: u64 = env("XSEMU_PARTS_SEARCH", "48").parse().unwrap_or(48);
+        let out_bytes = (GROUPS * threads) as usize * dump.len() * 4;
+        let run_reference = |e: &Env, memory: &[(u64, Vec<u8>)], user_data: &[u32]| {
+            reference::run(&reference::Dispatch {
+                code: &native.code,
+                wave: native.wave,
+                pixel: None,
+                got: None,
+                threads,
+                groups: GROUPS,
+                user_data,
+                dump: &dump,
+                memory,
+                lds_bytes: native.lds_bytes,
+                compute: Some(io),
+            })
+            .map_err(|why| format!("{why} (seed {})", e.seed))
         };
-        let want = match timed(&format!("{name} on the reference interpreter"), || reference::run(&dispatch)) {
-            Ok(ran) => ran,
+        let found = timed(&format!("{name}: searching {search} seeds on the reference interpreter"), || {
+            let mut best: Option<(Env, Setup, reference::Ran)> = None;
+            let mut last = String::new();
+            for seed in 1..=search.max(1) {
+                let e = Env::of(seed * 7919 + n as u64);
+                let setup = Setup { user_data: e.user_data(&native), memory: e.memory(), out_bytes };
+                match run_reference(&e, &[(BASE, setup.memory.clone())], &setup.user_data) {
+                    Ok(ran) if best.as_ref().is_none_or(|b| ran.visited > b.2.visited) => best = Some((e, setup, ran)),
+                    Ok(_) => {}
+                    Err(why) => last = why,
+                }
+            }
+            best.ok_or(last)
+        });
+        let (e, setup, want) = match found {
+            Ok(found) => found,
             Err(e) => {
                 println!("{name}: the reference interpreter refused it: {e}");
                 println!("  its operations: {}", operations(&native.code).0);
@@ -212,6 +272,7 @@ fn captured_programs_in_parts_compute_what_the_whole_does() {
                 continue;
             }
         };
+        println!("{name}: the furthest seed is {e:?}");
         let want_memory: Vec<Option<u32>> = want.memory.first().map(|m| words(m).into_iter().map(Some).collect()).unwrap_or_default();
         let defined = want.dump.iter().flatten().count();
         let written = words(&setup.memory).iter().zip(&want_memory).filter(|(a, b)| Some(**a) != **b).count();
