@@ -41,7 +41,16 @@ fn compile_size() {
                             format!("indexed {root:?} soffset {:?} address {}", soffset, address.is_some())
                         }
                         Origin::Followed { loads, .. } => format!("followed {} loads", loads.len()),
-                        Origin::Other(s) => format!("other {s}"),
+                        Origin::Other(s) => {
+                            let w3 = match trace(&sources, &native, b as u32, i, buf.srsrc + 3, 1) {
+                                Origin::Indexed { root, soffset, address, offset, .. } => {
+                                    format!("indexed {root:?} soffset {soffset:?} address {} at {offset}", address.is_some())
+                                }
+                                Origin::Followed { loads, .. } => format!("followed {} loads", loads.len()),
+                                Origin::Other(s) => format!("other {s}"),
+                            };
+                            format!("other {s}; word 3 alone: {w3}")
+                        }
                     };
                     *kinds.entry(format!("{} {kind}", inst.op.name())).or_insert(0) += 1;
                 }
