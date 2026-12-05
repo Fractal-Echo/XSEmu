@@ -438,6 +438,7 @@ impl Recorder {
         constant_tables: &[ConstantTable],
         spans: &[Option<TableSpan>],
     ) -> Result<([u32; MAX_USER_SGPRS as usize], Bindings), String> {
+        let _scope = owner_scope(Owner::GpuObjects);
         let r = self.lock();
         let args = if compute { &r.roots.compute } else { &r.roots.graphics };
         let binder::UserData { sgprs: mut user, spilled } = binder::user_data(layout, stage, args, &r.roots)?;
