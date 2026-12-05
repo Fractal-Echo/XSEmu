@@ -256,32 +256,68 @@ fn candidates(program: &Program, lds: bool, crosses: impl Fn(After<'_>) -> bool)
     (out, total)
 }
 
-/// `pieces - 1` cuts, each dominating the next, that split the program's cost most evenly, in order, or `None` with
-/// too few places to cut: each first cut in turn, nearest its share first, the rest each the nearest to its share
-/// that the cut before dominates.
+/// `pieces - 1` cuts, each dominating the next, whose parts' largest cost is the least, in order, or `None` with too
+/// few places to cut. A block keeps at most eight of its places, spread by cost, so the search stays small.
 fn choose(idom: &[u32], candidates: &[(Cut, u64)], total: u64, pieces: usize) -> Option<Vec<Cut>> {
-    let pieces = pieces.max(2);
-    let follows = |last: &(Cut, u64), c: &(Cut, u64)| {
-        c.1 > last.1
-            && if last.0.block == c.0.block {
-                c.0.index > last.0.index
-            } else {
-                Program::dominates(idom, last.0.block as u32, c.0.block as u32)
+    const PER_BLOCK: usize = 8;
+    let cuts = pieces.max(2) - 1;
+    let mut by_block: crate::hash::FxMap<usize, Vec<(Cut, u64)>> = Default::default();
+    for c in candidates.iter().filter(|(_, w)| *w > 0 && *w < total) {
+        by_block.entry(c.0.block).or_default().push(*c);
+    }
+    let mut inside: Vec<(Cut, u64)> = by_block
+        .into_values()
+        .flat_map(|mut v| {
+            v.sort_by_key(|c| c.0.index);
+            let n = v.len();
+            let keep = n.min(PER_BLOCK);
+            (0..keep).map(move |k| v[k * n / keep]).collect::<Vec<_>>()
+        })
+        .collect();
+    inside.sort_by_key(|c| (c.1, c.0.block, c.0.index));
+    let n = inside.len();
+    let blocks = idom.len();
+    let mut dom = vec![false; blocks * blocks];
+    for b in 0..blocks {
+        let mut a = b;
+        loop {
+            dom[a * blocks + b] = true;
+            if a == 0 || idom[a] as usize >= blocks {
+                break;
             }
-    };
-    let target = |j: usize| total * j as u64 / pieces as u64;
-    let inside: Vec<&(Cut, u64)> = candidates.iter().filter(|(_, w)| *w > 0 && *w < total).collect();
-    let mut firsts = inside.clone();
-    firsts.sort_by_key(|(_, w)| w.abs_diff(target(1)));
-    firsts.into_iter().find_map(|first| {
-        let mut cuts = vec![*first];
-        for j in 2..pieces {
-            let last = cuts[cuts.len() - 1];
-            let next = inside.iter().filter(|c| follows(&last, c)).min_by_key(|(_, w)| w.abs_diff(target(j)))?;
-            cuts.push(**next);
+            a = idom[a] as usize;
         }
-        Some(cuts.into_iter().map(|c| c.0).collect())
-    })
+    }
+    let follows = |a: &(Cut, u64), b: &(Cut, u64)| {
+        b.1 > a.1 && if a.0.block == b.0.block { b.0.index > a.0.index } else { dom[a.0.block * blocks + b.0.block] }
+    };
+    let mut best: Vec<u64> = inside.iter().map(|c| c.1).collect();
+    let mut from: Vec<Vec<usize>> = vec![vec![usize::MAX; n]];
+    for _ in 1..cuts {
+        let mut next = vec![u64::MAX; n];
+        let mut back = vec![usize::MAX; n];
+        for i in 0..n {
+            for j in 0..i {
+                if best[j] == u64::MAX || !follows(&inside[j], &inside[i]) {
+                    continue;
+                }
+                let cost = best[j].max(inside[i].1 - inside[j].1);
+                if cost < next[i] {
+                    (next[i], back[i]) = (cost, j);
+                }
+            }
+        }
+        best = next;
+        from.push(back);
+    }
+    let (mut i, _) = (0..n).filter(|&i| best[i] != u64::MAX).map(|i| (i, best[i].max(total - inside[i].1))).min_by_key(|x| x.1)?;
+    let mut chain = vec![inside[i].0];
+    for back in from.iter().skip(1).rev() {
+        i = back[i];
+        chain.push(inside[i].0);
+    }
+    chain.reverse();
+    Some(chain)
 }
 
 impl Ctx<'_, '_> {
