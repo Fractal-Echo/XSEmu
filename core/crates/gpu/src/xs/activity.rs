@@ -248,6 +248,9 @@ pub fn start() {
             (faults_before, fault_ns_before, digests_before, take_ns_before) = (faults, fault_ns, digests, take_ns);
             let slots = std::array::from_fn(|k| SLOTS[k].load(Ordering::Relaxed));
             eprintln!("xsemu-core: gpu activity: {}", descriptors_line(&slots, RAW.load(Ordering::Relaxed)));
+            if let Some(l) = super::call_times::take_line() {
+                eprintln!("xsemu-core: gpu activity: call times: {l}");
+            }
         }
     });
     if let Err(e) = spawned {

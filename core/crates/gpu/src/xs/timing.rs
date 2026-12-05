@@ -70,6 +70,9 @@ impl Timer {
         // SAFETY (whole block): a valid device and queue; every list is recorded once and closed.
         unsafe {
             let frequency = queue.GetTimestampFrequency()?;
+            if kind != Kind::Dma {
+                super::call_times::set_frequency(frequency);
+            }
             let mut heap: Option<ID3D12QueryHeap> = None;
             device.CreateQueryHeap(&D3D12_QUERY_HEAP_DESC { Type: heap_type, Count: SLOTS * 2, NodeMask: 0 }, &mut heap)?;
             let heap = heap.ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))?;

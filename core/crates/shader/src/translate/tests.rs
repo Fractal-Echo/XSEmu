@@ -2018,6 +2018,30 @@ fn position_exports_past_pos0_are_the_clip_and_cull_distances_the_register_names
     assert_eq!(outputs(1 << 22 | 1 << 18).unwrap_err(), "exp with a render target or viewport index from the vertex program");
 }
 
+/// A T# spilled to lanes of a VGPR and read back after more places than a register's definitions are listed at, each on
+/// a path of its own, spill other values to other lanes of that VGPR: only the writes of the T#'s own lanes define it.
+#[test]
+fn a_spill_lane_is_defined_only_by_the_writes_of_that_lane() {
+    let mut a = crate::testing::Asm::new();
+    image_descriptors(&mut a);
+    for k in 0..8u8 {
+        a.v("v_writelane_b32", 60, &[Operand::Sgpr(8 + k), Operand::Int(k as i8)]);
+    }
+    for r in 0..crate::ir::sources::MAX_DEFINITIONS as u8 + 4 {
+        let skip = a.label();
+        a.sopc("s_cmp_eq_u32", Operand::Sgpr(11), Operand::Literal(r as u32));
+        a.branch("s_cbranch_scc1", skip);
+        a.v("v_writelane_b32", 60, &[Operand::Sgpr(0), Operand::Int(8 + r as i8)]);
+        a.place(skip);
+    }
+    for k in 0..8u8 {
+        a.v("v_readlane_b32", 32 + k, &[Operand::Vgpr(60), Operand::Int(k as i8)]);
+    }
+    a.image("image_load", 4, 0, 32, 0, 0x1, 1);
+    let t = translate(&with_images(a.finish())).unwrap_or_else(|e| panic!("{e}"));
+    check("spill-lane-defined-by-its-lane", &t);
+}
+
 /// A program of about `insts` instructions with one image load per 25 of them, each in a block of its own behind a
 /// branch: the T# loaded once at the start, read back from VGPR lanes before each load where `spill`.
 fn readers(insts: usize, spill: bool) -> NativeProgram {
