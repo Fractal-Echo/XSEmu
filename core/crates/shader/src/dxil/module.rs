@@ -215,6 +215,17 @@ pub struct Body {
     pub blocks: Vec<Vec<InstId>>,
 }
 
+impl Body {
+    /// Whether each instruction, by id, is in a block: not one the cleanup took out.
+    pub fn placed(&self) -> Vec<bool> {
+        let mut placed = vec![false; self.insts.len()];
+        for id in self.blocks.iter().flatten() {
+            placed[id.0 as usize] = true;
+        }
+        placed
+    }
+}
+
 #[cfg(test)]
 impl Body {
     pub(crate) fn op(&self, id: InstId) -> &Op {
@@ -539,6 +550,11 @@ impl Builder<'_> {
     /// Instructions the function holds so far.
     pub fn emitted(&self) -> usize {
         self.body.blocks.iter().map(Vec::len).sum()
+    }
+
+    /// Instructions made so far, wherever they went: the next one's id.
+    pub fn made(&self) -> u32 {
+        self.body.insts.len() as u32
     }
 
     pub fn new_block(&mut self) -> BlockId {
