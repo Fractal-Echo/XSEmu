@@ -165,9 +165,9 @@ impl Stalls {
         self.threads.retain(|_, s| s.seen == now);
     }
 
-    /// How long thread `tid` had stayed at its stack when last sampled, if it was.
-    pub fn still_for(&self, tid: u64) -> Option<std::time::Duration> {
-        self.threads.get(&tid).map(|s| s.seen.saturating_duration_since(s.since))
+    /// How long thread `tid` had stayed at `frames` when last sampled, if it was sampled there.
+    pub fn still_at(&self, tid: u64, frames: &[u64]) -> Option<std::time::Duration> {
+        self.threads.get(&tid).filter(|s| s.frames == frames).map(|s| s.seen.saturating_duration_since(s.since))
     }
 }
 
@@ -177,7 +177,7 @@ pub use self::win::{Installed, install, no_crash_ui, set_notes, watch_stalls};
 #[cfg(windows)]
 mod win {
     use std::sync::Mutex;
-    use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
     use std::time::{Duration, Instant};
 
     use windows::Win32::Foundation::{CloseHandle, ERROR_IO_PENDING, HANDLE, HLOCAL, HMODULE, LocalFree, WAIT_OBJECT_0};
@@ -235,6 +235,8 @@ mod win {
 
     pub(super) static PIPE: AtomicPtr<core::ffi::c_void> = AtomicPtr::new(std::ptr::null_mut());
     static STALLS: Mutex<Option<Stalls>> = Mutex::new(None);
+    /// The stall watch's thread id, which a crash leaves out of its sample: the two never suspend each other.
+    static WATCHER: AtomicU64 = AtomicU64::new(0);
     static REPORTED: AtomicBool = AtomicBool::new(false);
     static NOTES: AtomicPtr<()> = AtomicPtr::new(std::ptr::null_mut());
     static NOTED: AtomicBool = AtomicBool::new(false);
@@ -285,10 +287,15 @@ mod win {
     pub fn watch_stalls(every: Duration) -> std::io::Result<()> {
         *STALLS.lock().unwrap_or_else(|e| e.into_inner()) = Some(Stalls::default());
         xsemu_telemetry::thread::spawn("crash.stall-watch", Role::Telemetry, move || {
+            let _scope = xsemu_telemetry::alloc::owner_scope(xsemu_telemetry::owner::Owner::Telemetry);
+            // SAFETY: no preconditions.
+            WATCHER.store(u64::from(unsafe { GetCurrentThreadId() }), Ordering::SeqCst);
             loop {
                 std::thread::sleep(every);
                 let mut sampled = Vec::new();
-                each_other_thread(16, |thread| sampled.push(thread));
+                if each_other_thread(16, |thread| sampled.push(thread)).is_none() {
+                    continue;
+                }
                 let now = Instant::now();
                 let mut guard = STALLS.lock().unwrap_or_else(|e| e.into_inner());
                 let Some(stalls) = guard.as_mut() else { return };
@@ -352,13 +359,13 @@ mod win {
         let stalls = STALLS.try_lock().ok();
         let count = each_other_thread(16, |thread| {
             let name = thread.name.as_deref().unwrap_or("");
-            let still = match stalls.as_ref().and_then(|s| s.as_ref()).and_then(|s| s.still_for(thread.id)) {
+            let still = match stalls.as_ref().and_then(|s| s.as_ref()).and_then(|s| s.still_at(thread.id, &thread.frames)) {
                 Some(d) => format!(" (same stack {}s)", d.as_secs()),
                 None => String::new(),
             };
             eprintln!("xsemu-core: thread {} {} \"{name}\"{still}: {}", thread.id, thread.role.label(), frames_text(&thread.frames));
         });
-        eprintln!("xsemu-core: crash: {count} other threads");
+        eprintln!("xsemu-core: crash: {} other threads", count.unwrap_or(0));
         Some(code)
     }
 
@@ -475,11 +482,15 @@ mod win {
     /// room turns out too small, the thread runs again, more is allocated and it is tried
     /// again); the stack is walked from the copy once the thread runs again, so neither a thread
     /// holding the heap's lock nor one holding the unwinder's can stop this, and the walk can't
-    /// read past what the thread's own walk could. Returns how many threads there were.
-    pub(super) fn each_other_thread(depth: usize, mut f: impl FnMut(Thread)) -> usize {
+    /// read past what the thread's own walk could. The stall watch's thread is left out of
+    /// every sample but its own, so it and a crash never suspend each other. Returns how many
+    /// threads there were, or `None` when the registrations were busy and nothing was sampled.
+    pub(super) fn each_other_thread(depth: usize, mut f: impl FnMut(Thread)) -> Option<usize> {
         // SAFETY: no preconditions.
         let me = u64::from(unsafe { GetCurrentThreadId() });
-        let held: Vec<_> = xsemu_telemetry::thread::try_held().unwrap_or_default().into_iter().filter(|h| h.named.tid != me).collect();
+        let watcher = WATCHER.load(Ordering::SeqCst);
+        let held: Vec<_> =
+            xsemu_telemetry::thread::try_held()?.into_iter().filter(|h| h.named.tid != me && h.named.tid != watcher).collect();
         let count = held.len();
         /// Zeroed room past the copy, for an unwind that reads just above the stack's top.
         const SLACK: usize = 512;
@@ -529,7 +540,7 @@ mod win {
             }
             f(Thread { id: h.named.tid, role: h.named.role, name, frames });
         }
-        count
+        Some(count)
     }
 
     fn description(handle: HANDLE) -> Option<String> {
@@ -664,13 +675,14 @@ mod tests {
         let waiting = [0x1000, 0x2000];
         let logged: Vec<u64> = (0..=300).step_by(5).filter(|&s| stalls.observe(at(s), 7, &waiting).1).collect();
         assert_eq!(logged, [60, 120, 240]);
-        assert_eq!(stalls.still_for(7), Some(std::time::Duration::from_secs(300)));
+        assert_eq!(stalls.still_at(7, &waiting), Some(std::time::Duration::from_secs(300)));
+        assert_eq!(stalls.still_at(7, &[0x1000]), None, "a crash at another stack isn't given the old time");
         let (still, logged) = stalls.observe(at(305), 7, &[0x1000, 0x3000]);
         assert_eq!((still.as_secs(), logged), (0, false), "a thread that moves starts again");
         stalls.observe(at(310), 8, &waiting);
         stalls.forget_unseen(at(310));
-        assert_eq!(stalls.still_for(7), None, "a thread no sample sees any more is forgotten");
-        assert_eq!(stalls.still_for(8), Some(std::time::Duration::ZERO));
+        assert_eq!(stalls.still_at(7, &[0x1000, 0x3000]), None, "a thread no sample sees any more is forgotten");
+        assert_eq!(stalls.still_at(8, &waiting), Some(std::time::Duration::ZERO));
     }
 
     #[test]
