@@ -20,6 +20,11 @@ use xsemu_shader::translate::{PIXEL_DUMP_WIDTH, Translated};
 /// Runs `container` with the case's user data and title memory, and returns the dump, the memory after it and a pixel
 /// program's render targets.
 fn run(warp: &Warp, translated: &Translated, case: &Case) -> Result<Drawn, String> {
+    run_parts(warp, translated, &[], 0, case)
+}
+
+/// [`run`] for a compute program in parts: `translated` the first, `rest` after it, `group_bytes` of scratch a group.
+fn run_parts(warp: &Warp, translated: &Translated, rest: &[&[u8]], group_bytes: u64, case: &Case) -> Result<Drawn, String> {
     let container = &translated.container[..];
     let memory: Vec<_> = case.memory.iter().map(|(address, bytes)| TitleMemory { address: *address, bytes }).collect();
     let images: Vec<Image> = case
@@ -53,6 +58,11 @@ fn run(warp: &Warp, translated: &Translated, case: &Case) -> Result<Drawn, Strin
             let targets = Targets { colour, depth, clear_colour: draw::CLEAR_COLOUR, clear_depth: draw::CLEAR_DEPTH };
             let size = [PIXEL_DUMP_WIDTH, 1];
             warp.draw_bound(&vertex, geometry.as_deref(), container, &case.b0(), &memory, bound, case.out_bytes(), size, targets)
+        }
+        _ if !rest.is_empty() => {
+            let parts: Vec<&[u8]> = std::iter::once(container).chain(rest.iter().copied()).collect();
+            warp.run_split(&parts, group_bytes, &case.b0(), &memory, bound, case.out_bytes(), [case.groups, 1, 1])
+                .map(|(dump, ranges)| Drawn { dump, ranges, targets: Vec::new() })
         }
         _ => warp.run_bound(container, &case.b0(), &memory, bound, case.out_bytes(), [case.groups, 1, 1]).map(|(dump, ranges)| Drawn {
             dump,
@@ -184,4 +194,43 @@ fn translated_programs_compute_what_the_reference_does() {
     assert!(with_memory > 0, "no case reads title memory");
     assert!(with_targets > 0, "no case draws to render targets");
     assert!(failures.is_empty(), "{} programs differ from the reference:\n{}", failures.len(), failures.join("\n"));
+}
+
+/// Every compute case that has places to cut, cut into two and into three parts ([`xsemu_shader::translate::split`])
+/// and run part after part on WARP with the scratch between them, computes what the reference does.
+#[test]
+fn programs_in_parts_compute_what_the_reference_does() {
+    let device =
+        if std::env::var_os("XSEMU_DISPATCH_HARDWARE").is_some() { xsemu_gpu::dispatch::hardware() } else { xsemu_gpu::dispatch::warp() };
+    let warp = match device {
+        Ok(warp) => warp,
+        Err(e) if std::env::var_os("XSEMU_REQUIRE_WARP").is_none() => {
+            eprintln!("SKIPPED: {e}");
+            return;
+        }
+        Err(e) => panic!("XSEMU_REQUIRE_WARP is set: {e}"),
+    };
+    let on_warp = !warp.caps.warp.as_os_str().is_empty();
+    let (mut ran, mut failures) = (0, Vec::new());
+    for case in suite().into_iter().filter(|c| c.pixel.is_none()) {
+        if on_warp && avx512_warp_skips(&case.name) {
+            continue;
+        }
+        for pieces in [2, 3] {
+            let Ok(split) = case.translate_split(pieces) else { continue };
+            if split.parts.iter().any(|p| warp.lacks(&p.container).is_some()) {
+                continue;
+            }
+            let rest: Vec<&[u8]> = split.parts[1..].iter().map(|p| &p.container[..]).collect();
+            let verdict = run_parts(warp, &split.parts[0], &rest, split.group_bytes(), &case)
+                .and_then(|got| case.check(&got.dump, &got.ranges, &got.targets));
+            ran += 1;
+            if let Err(e) = verdict {
+                failures.push(format!("{} in {pieces} parts: {e}", case.name));
+            }
+        }
+    }
+    eprintln!("dispatch in parts on {}: {ran} programs, {} differ from the reference", warp.caps.adapter, failures.len());
+    assert!(ran > 0, "no case cut into parts");
+    assert!(failures.is_empty(), "{} programs in parts differ from the reference:\n{}", failures.len(), failures.join("\n"));
 }

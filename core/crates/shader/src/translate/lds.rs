@@ -330,7 +330,7 @@ pub(super) fn counter(cx: &mut Ctx<'_, '_>, op: Op, d: &Ds) -> Result<()> {
 }
 
 /// The groupshared array, declared at its first use: the allocation's dwords, at least one.
-fn array(cx: &mut Ctx<'_, '_>) -> Value {
+pub(super) fn array(cx: &mut Ctx<'_, '_>) -> Value {
     if let Some(a) = cx.lds {
         return a;
     }

@@ -36,6 +36,7 @@ mod packed;
 mod pixel;
 mod rect;
 mod scalar;
+pub mod split;
 mod ssa;
 mod swizzle;
 #[cfg(test)]
@@ -361,8 +362,24 @@ fn translate_with(
     pairs: bool,
     params: Option<&[(u8, u8)]>,
     attributes: &[Attribute],
+    host: Option<&mut PlaceSampler<'_>>,
+    known: &Known,
+) -> std::result::Result<Translated, Refusals> {
+    translate_part(native, dump, pairs, params, attributes, host, known, &mut None)
+}
+
+/// [`translate_with`] for one part of a program run in parts, or the whole program with `part` `None`; the part comes
+/// back with the registers it read from the part before.
+#[allow(clippy::too_many_arguments)]
+fn translate_part(
+    native: &NativeProgram,
+    dump: &[Operand],
+    pairs: bool,
+    params: Option<&[(u8, u8)]>,
+    attributes: &[Attribute],
     mut host: Option<&mut PlaceSampler<'_>>,
     known: &Known,
+    part: &mut Option<split::Part>,
 ) -> std::result::Result<Translated, Refusals> {
     let code = native.code_with_exports(|_| ExportFormat::Abgr32);
     let program = Program::build(&code, native.stage, native.wave).map_err(Refusal::Cfg)?;
@@ -451,6 +468,9 @@ fn translate_with(
         cx.lds_bytes = native.lds_bytes;
         cx.vgprs = native.vgprs;
         cx.refused = refused;
+        if let Some(p) = part.take() {
+            cx.enter_part(p);
+        }
         match (&native.io, &pixel) {
             (StageIo::Cs(io), _) => {
                 cx.threads = group_threads(io)?;
@@ -481,10 +501,15 @@ fn translate_with(
         cx.mesh_exit = exit;
         cx.mesh_pads = mesh.as_ref().map(|m| m.pads.clone()).unwrap_or_default();
         for block in program.rpo() {
+            if cx.part.as_ref().is_some_and(|p| !p.blocks[block as usize]) {
+                continue;
+            }
             if let Err(e) = cx.block(block as usize) {
                 return Err(std::mem::take(&mut cx.refused).with(e));
             }
         }
+        cx.leave_part();
+        *part = cx.part.take();
         if let (Some(m), Some(exit)) = (&mesh, exit)
             && let Err(e) = cx.mesh_epilogue(m, exit)
         {
@@ -549,6 +574,9 @@ fn translate_with(
     }
     if !dump.is_empty() {
         entry.resources.push(Resource::new(Class::Uav, shape::RAW_BUFFER, DUMP_SPACE, 0, 1));
+    }
+    if part.is_some() {
+        entry.resources.push(Resource::new(Class::Uav, shape::RAW_BUFFER, split::SPLIT_SPACE, 0, 1));
     }
     if m.declares(|name| name == "dx.op.sampleCmpLevel.f32") {
         entry.model = entry.model.max(SAMPLE_CMP_LEVEL_MODEL);
@@ -800,6 +828,8 @@ pub(crate) struct Ctx<'m, 'p> {
     lds: Option<Value>,
     /// The program's VGPR allocation: v0 up to this, what a relative move's index is checked against.
     vgprs: u16,
+    /// The part being translated of a program run in parts ([`split`]).
+    part: Option<split::Part>,
 }
 
 impl<'m, 'p> Ctx<'m, 'p> {
@@ -863,6 +893,7 @@ impl<'m, 'p> Ctx<'m, 'p> {
             lds_bytes: 0,
             lds: None,
             vgprs: 256,
+            part: None,
         }
     }
 
@@ -1045,10 +1076,13 @@ impl<'m, 'p> Ctx<'m, 'p> {
     }
 
     fn end_prologue(&mut self) {
+        self.part_prologue(host_threads(self.layout, self.threads));
         let n = self.prologue_index();
         self.exit[n] = self.b.current();
         self.filled[n] = true;
-        self.b.br(self.first[0]);
+        if self.part.as_ref().is_none_or(|p| p.start.is_none()) {
+            self.b.br(self.first[0]);
+        }
         self.seal_ready();
     }
 
@@ -1148,10 +1182,17 @@ impl<'m, 'p> Ctx<'m, 'p> {
         let program = self.program;
         let block = &program.blocks[i];
         let mut next = block.at;
+        let (from, to) = self.part.as_ref().map_or((0, None), |p| p.range(i));
         for (index, inst) in block.insts.iter().enumerate() {
             self.index = index;
             next += u32::from(inst.words);
             self.next = next;
+            if to.is_some_and(|to| index >= to) {
+                break;
+            }
+            if index < from {
+                continue;
+            }
             #[cfg(any(test, feature = "testing"))]
             let before = crate::testing::OP_COSTS_ON.load(std::sync::atomic::Ordering::Relaxed).then(|| self.b.emitted());
             let lowered = self.inst(inst);
@@ -1173,6 +1214,10 @@ impl<'m, 'p> Ctx<'m, 'p> {
         }
         let pads = self.mesh_pads.get(i).copied().unwrap_or_default();
         match block.term {
+            _ if to.is_some() => {
+                self.save(host_threads(self.layout, self.threads));
+                self.b.ret(None);
+            }
             Term::Jump(to) => {
                 self.group_barriers(pads[0]);
                 self.b.br(self.first[to as usize]);

@@ -209,6 +209,12 @@ impl Case {
         translate_dumping_known(&native, &self.dump, &self.known(&native))
     }
 
+    /// [`Case::translate`] in `pieces` parts ([`crate::translate::split`]), for a compute program.
+    pub fn translate_split(&self, pieces: usize) -> Result<crate::translate::split::Split, Refusals> {
+        let native = self.native();
+        crate::translate::split::translate_dumping(&native, &self.dump, &self.known(&native), pieces)
+    }
+
     /// Whether `memory` holds a table at [`IMAGE_TABLE`], which a compute program takes as its root parameter 0.
     fn has_table(&self) -> bool {
         self.memory.iter().any(|(at, _)| *at == IMAGE_TABLE)

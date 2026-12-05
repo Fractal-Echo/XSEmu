@@ -243,7 +243,34 @@ impl Warp {
         let packed = Packed::new(memory.iter().map(|m| (m.address, m.bytes.len() as u64)))?;
         let validator = self.validator.lock().map_err(|_| "the validator's lock is poisoned")?;
         let signed = sign(&validator, container)?;
-        self.dispatch(&signed, memory, &packed, Dispatch { user_data, out_bytes, groups, repeats: 0, draw: None, bound })
+        self.dispatch(&signed, memory, &packed, Dispatch { user_data, out_bytes, groups, repeats: 0, draw: None, bound, split: None })
+            .map(|ran| (ran.dump, ran.ranges))
+            .map_err(|e| format!("dispatch: {e}"))
+    }
+
+    /// [`Warp::run_bound`] for a program in parts (`xsemu_shader::translate::split`): `parts` in order, each a dispatch
+    /// of `groups` on the same list with a UAV barrier between, and the scratch at `u0, space 101` holding every group,
+    /// `group_bytes` each, after its header.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_split(
+        &self,
+        parts: &[&[u8]],
+        group_bytes: u64,
+        user_data: &[u32],
+        memory: &[TitleMemory<'_>],
+        bound: Bound<'_>,
+        out_bytes: usize,
+        groups: [u32; 3],
+    ) -> Result<(Vec<u32>, Vec<Vec<u8>>), String> {
+        let _scope = owner_scope(Owner::GpuStaging);
+        let (first, rest) = parts.split_first().ok_or("no parts")?;
+        let packed = Packed::new(memory.iter().map(|m| (m.address, m.bytes.len() as u64)))?;
+        let validator = self.validator.lock().map_err(|_| "the validator's lock is poisoned")?;
+        let signed = sign(&validator, first)?;
+        let rest = rest.iter().map(|p| sign(&validator, p)).collect::<Result<Vec<_>, _>>()?;
+        drop(validator);
+        let split = Some(SplitRun { parts: &rest, group_bytes });
+        self.dispatch(&signed, memory, &packed, Dispatch { user_data, out_bytes, groups, repeats: 0, draw: None, bound, split })
             .map(|ran| (ran.dump, ran.ranges))
             .map_err(|e| format!("dispatch: {e}"))
     }
@@ -291,7 +318,7 @@ impl Warp {
         let geometry = geometry.map(|g| sign(&validator, g)).transpose()?;
         drop(validator);
         let draw = Some(Draw { vertex: &vertex, geometry: geometry.as_deref(), size, targets });
-        self.dispatch(&pixel, memory, &packed, Dispatch { user_data, out_bytes, groups: [0; 3], repeats: 0, draw, bound })
+        self.dispatch(&pixel, memory, &packed, Dispatch { user_data, out_bytes, groups: [0; 3], repeats: 0, draw, bound, split: None })
             .map(|ran| Drawn { dump: ran.dump, ranges: ran.ranges, targets: ran.targets })
             .map_err(|e| format!("draw: {e}"))
     }
@@ -334,13 +361,18 @@ impl Warp {
         // SAFETY: a valid queue.
         let frequency = unsafe { self.queue.GetTimestampFrequency() }.map_err(|e| format!("timestamp frequency: {e}"))?;
         let ran = self
-            .dispatch(&signed, memory, &packed, Dispatch { user_data, out_bytes, groups, repeats, draw: None, bound: Bound::default() })
+            .dispatch(
+                &signed,
+                memory,
+                &packed,
+                Dispatch { user_data, out_bytes, groups, repeats, draw: None, bound: Bound::default(), split: None },
+            )
             .map_err(|e| format!("dispatch: {e}"))?;
         Ok(ran.ticks.chunks(2).map(|t| t[1].saturating_sub(t[0]) as f64 * 1e6 / frequency as f64).collect())
     }
 
     fn dispatch(&self, shader: &[u8], memory: &[TitleMemory<'_>], packed: &Packed, d: Dispatch<'_>) -> windows::core::Result<Ran> {
-        let Dispatch { user_data, out_bytes, groups, repeats, draw, bound } = d;
+        let Dispatch { user_data, out_bytes, groups, repeats, draw, bound, split } = d;
         let device = &self.device;
         let root_descriptor = |kind, register, space| D3D12_ROOT_PARAMETER1 {
             ParameterType: kind,
@@ -353,11 +385,14 @@ impl Warp {
             },
             ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
         };
-        let params = [
+        let mut params = vec![
             root_descriptor(D3D12_ROOT_PARAMETER_TYPE_CBV, 0, 0),
             root_descriptor(D3D12_ROOT_PARAMETER_TYPE_CBV, 1, 0),
             root_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 0, 100),
         ];
+        if split.is_some() {
+            params.push(root_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 0, xsemu_shader::translate::split::SPLIT_SPACE));
+        }
         let root = root_signature(
             device,
             &params,
@@ -409,6 +444,21 @@ impl Warp {
                 }
             }
         };
+        let parts: Vec<ID3D12PipelineState> = split
+            .as_ref()
+            .map_or(&[][..], |s| s.parts)
+            .iter()
+            .map(|code| {
+                // SAFETY: as for `pso`.
+                unsafe {
+                    device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                        pRootSignature: std::mem::transmute_copy(&root),
+                        CS: bytecode(code),
+                        ..Default::default()
+                    })
+                }
+            })
+            .collect::<windows::core::Result<_>>()?;
 
         let mut vertex_buffers = [[0; 4]; xsemu_shader::binding::VERTEX_BUFFER_SLOTS as usize];
         for (v, given) in vertex_buffers.iter_mut().zip(bound.vertex_buffers) {
@@ -475,6 +525,15 @@ impl Warp {
         let remap = upload(device, as_bytes(&[0u32]), 4)?;
         let resources = upload(device, as_bytes(&resource_remap), 8 * resource_remap.len() as u64)?;
         let out = uav_buffer(device, out_len, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)?;
+        let held = u64::from(groups[0]) * u64::from(groups[1]) * u64::from(groups[2]);
+        let scratch = match &split {
+            Some(s) => {
+                let header = [groups[0], groups[1], held as u32, 0];
+                let bytes = u64::from(xsemu_shader::translate::split::HEADER_BYTES) + held * s.group_bytes;
+                Some((uav_buffer(device, bytes, D3D12_RESOURCE_STATE_COPY_DEST)?, upload(device, as_bytes(&header), 16)?))
+            }
+            None => None,
+        };
         let readback = d3d::buffer(device, D3D12_HEAP_TYPE_READBACK, out_len, D3D12_RESOURCE_STATE_COPY_DEST)?;
         let title_buffers = if title.is_empty() {
             None
@@ -593,7 +652,22 @@ impl Warp {
                     list.SetComputeRootConstantBufferView(0, constants.GetGPUVirtualAddress());
                     list.SetComputeRootConstantBufferView(1, bindings.GetGPUVirtualAddress());
                     list.SetComputeRootUnorderedAccessView(2, out.GetGPUVirtualAddress());
+                    if let Some((scratch, header)) = &scratch {
+                        list.CopyBufferRegion(scratch, 0, header, 0, 16);
+                        list.ResourceBarrier(&[d3d::transition(
+                            scratch,
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        )]);
+                        list.SetComputeRootUnorderedAccessView(3, scratch.GetGPUVirtualAddress());
+                    }
                     list.Dispatch(groups[0], groups[1], groups[2]);
+                    let all = D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() };
+                    for part in &parts {
+                        list.ResourceBarrier(std::slice::from_ref(&all));
+                        list.SetPipelineState(part);
+                        list.Dispatch(groups[0], groups[1], groups[2]);
+                    }
                 }
                 Some(Draw { size: [w, h], .. }) => {
                     list.SetGraphicsRootSignature(&root);
@@ -664,7 +738,7 @@ impl Warp {
                     out,
                     readback,
                 ));
-                std::mem::forget((title_buffers, fence, queries, rendered, textures));
+                std::mem::forget((title_buffers, fence, queries, rendered, textures, parts, scratch));
                 return Err(e);
             }
             device.GetDeviceRemovedReason().map_err(context("the device after the dispatch"))?;
@@ -713,6 +787,13 @@ struct Dispatch<'a> {
     repeats: u32,
     draw: Option<Draw<'a>>,
     bound: Bound<'a>,
+    split: Option<SplitRun<'a>>,
+}
+
+/// A program in parts: the signed parts after the first, and the scratch bytes each group takes.
+struct SplitRun<'a> {
+    parts: &'a [Vec<u8>],
+    group_bytes: u64,
 }
 
 /// What a dispatch's `b1` resolves its descriptor tables to: `tables` as [`Bindings::tables`] has them, indexing
