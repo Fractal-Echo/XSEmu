@@ -1531,10 +1531,8 @@ fn images_that_arent_heap_indexed_or_taken_are_refused_by_name() {
         "translated",
         "a level written under another EXEC"
     );
-    let deeper = |name: &str| {
-        format!("{name} with a gather at a level other than 0 of a cube, with texel offsets or from an image a store may reach")
-    };
-    assert_eq!(refusal(&|a| gather(a, "image_gather4_l_o", 8, 0x1, 1)), deeper("image_gather4_l_o"));
+    let deeper = |name: &str| format!("{name} with a gather at a level other than 0 of a cube or from an image a store may reach");
+    assert_eq!(refusal(&|a| gather(a, "image_gather4_l_o", 8, 0x1, 1)), "translated", "with texel offsets");
     assert_eq!(
         refusal(&|a| {
             a.image("image_store", 4, 0, 8, 0, 0x1, 1);
