@@ -17,7 +17,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -1358,6 +1358,12 @@ impl Resource {
         let host = host.into();
         let subresources = host.made.get().map_or(1, |h| subresource_count(&device, h));
         let states = States::new(subresources, state);
+        let kind = backing_kind(&backing, is_buffer(&desc), desc.Width);
+        BACKING_DIAG[kind].fetch_add(1, Ordering::Relaxed);
+        DIAG_MADE.fetch_add(1, Ordering::Relaxed);
+        if host.lazy.is_some() {
+            DIAG_LAZY.fetch_add(1, Ordering::Relaxed);
+        }
         Resource {
             host,
             desc,
@@ -1416,6 +1422,7 @@ impl Resource {
         self.host.made.get_or_init(|| {
             let _scope = owner_scope(Owner::GpuObjects);
             let lazy = self.host.lazy.as_ref().expect("a host resource not made with its resource has a place to go");
+            DIAG_OWN.fetch_add(1, Ordering::Relaxed);
             placed(&self.device.inner.gpu.device, &lazy.heap, lazy.at, &lazy.desc, state).unwrap_or_else(|e| {
                 super::failures::failed(e.code().0, "ID3D12Device::CreatePlacedResource (a buffer's own host buffer)", || {
                     format!("{:#x} bytes at {:#x}, which go on as its chunk's buffer: {e}", self.desc.Width, self.address)
@@ -1732,8 +1739,58 @@ pub fn register(r: &ComPtr<Resource>) -> bool {
     made
 }
 
+/// Diagnostics only: live resources by backing (and buffers ≤64 KiB apart), and host objects they made.
+pub static BACKING_DIAG: [AtomicI64; 12] = [const { AtomicI64::new(0) }; 12];
+pub const BACKING_NAMES: [&str; 12] = [
+    "mapped",
+    "title buf<=64K",
+    "title buf>64K",
+    "address",
+    "block",
+    "titlerange",
+    "small",
+    "runs",
+    "unplaced",
+    "reserved",
+    "title tex",
+    "?",
+];
+
+/// Diagnostics only: live resources by their reference count (1, 2, 3, 4+), and creations.
+pub static DIAG_MADE: AtomicI64 = AtomicI64::new(0);
+pub static DIAG_OWN: AtomicI64 = AtomicI64::new(0);
+pub static DIAG_LAZY: AtomicI64 = AtomicI64::new(0);
+pub fn diag_refs() -> [u64; 4] {
+    let mut out = [0u64; 4];
+    if let Some(live) = LIVE.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        for &p in live.values() {
+            // SAFETY: a live object's header (diagnostics); its drop removes it from LIVE under this lock first.
+            let refs = unsafe { (*((p + 12) as *const AtomicU32)).load(Ordering::Relaxed) };
+            out[(refs.max(1) as usize - 1).min(3)] += 1;
+        }
+    }
+    out
+}
+
+fn backing_kind(b: &Backing, buffer: bool, width: u64) -> usize {
+    match b {
+        Backing::Mapped { .. } => 0,
+        Backing::Title { .. } if !buffer => 10,
+        Backing::Title { .. } if width <= 0x10000 => 1,
+        Backing::Title { .. } => 2,
+        Backing::Address { .. } => 3,
+        Backing::Block { .. } => 4,
+        Backing::TitleRange => 5,
+        Backing::Small { .. } => 6,
+        Backing::Runs => 7,
+        Backing::Unplaced(_) => 8,
+        Backing::Reserved(_) => 9,
+    }
+}
+
 impl Drop for Resource {
     fn drop(&mut self) {
+        BACKING_DIAG[backing_kind(&self.backing, is_buffer(&self.desc), self.desc.Width)].fetch_sub(1, Ordering::Relaxed);
         if let Some(live) = LIVE.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             live.remove(&self.serial);
         }

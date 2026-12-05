@@ -145,19 +145,55 @@ impl Transition {
 /// One submitted fill, held until the GPU is past it.
 struct Flight {
     value: u64,
-    _allocator: ID3D12CommandAllocator,
-    _list: ID3D12GraphicsCommandList,
-    _upload: ID3D12Resource,
+    allocator: ID3D12CommandAllocator,
+    list: ID3D12GraphicsCommandList,
+    upload: Upload,
     /// The textures it writes, alive until it's done even if the title releases them.
     _textures: Vec<ID3D12Resource>,
+}
+
+/// An upload buffer, its size and its charge.
+struct Upload {
+    buffer: ID3D12Resource,
+    bytes: u64,
     _charge: Charge,
 }
+
+/// What retired fills leave for the next ones, by size, smallest first, at most [`SPARE_BYTES`] in all.
+struct Spare<T>(Vec<(u64, T)>);
+
+impl<T> Spare<T> {
+    /// The smallest kept one of at least `bytes`.
+    fn take(&mut self, bytes: u64) -> Option<T> {
+        let i = self.0.iter().position(|(b, _)| *b >= bytes)?;
+        Some(self.0.remove(i).1)
+    }
+
+    /// Keeps `t`, of `bytes`, unless that would pass [`SPARE_BYTES`].
+    fn give(&mut self, bytes: u64, t: T) {
+        if self.0.iter().map(|(b, _)| b).sum::<u64>() + bytes <= SPARE_BYTES {
+            let at = self.0.partition_point(|(b, _)| *b < bytes);
+            self.0.insert(at, (bytes, t));
+        }
+    }
+}
+
+/// The most bytes of upload buffers the fills the GPU is past keep for the next fills, which would otherwise make new
+/// ones and touch each of their pages for the first time again: about 20 MB a fill in a title run, at up to 2.6 GB
+/// each 10 s.
+const SPARE_BYTES: u64 = 256 << 20;
 
 struct Host {
     queue: ID3D12CommandQueue,
     fence: ID3D12Fence,
     value: u64,
     flights: Vec<Flight>,
+    /// Upload buffers of retired fills.
+    spare: Spare<Upload>,
+    /// Command allocators and lists of retired fills.
+    lists: Vec<(ID3D12CommandAllocator, ID3D12GraphicsCommandList)>,
+    /// Where each texture's bytes are copied before they are untiled, kept from fill to fill.
+    scratch: Vec<u8>,
     tiles: Arc<Tiles>,
 }
 
@@ -381,6 +417,9 @@ impl Host {
                 fence: device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?,
                 value: 0,
                 flights: Vec::new(),
+                spare: Spare(Vec::new()),
+                lists: Vec::new(),
+                scratch: Vec::new(),
                 tiles: tiles.clone(),
             })
         }
@@ -389,7 +428,25 @@ impl Host {
     fn retire(&mut self) {
         // SAFETY: a valid fence.
         let done = unsafe { self.fence.GetCompletedValue() };
-        self.flights.retain(|f| f.value > done);
+        let (retired, flying) = std::mem::take(&mut self.flights).into_iter().partition(|f| f.value <= done);
+        self.flights = flying;
+        for f in retired {
+            self.spare.give(f.upload.bytes, f.upload);
+            if self.lists.len() < 16 {
+                self.lists.push((f.allocator, f.list));
+            }
+        }
+    }
+
+    /// An upload buffer of at least `bytes`: the smallest spare one that holds them, else a new one of the next power
+    /// of two, so it fits more of the fills after.
+    fn upload(&mut self, device: &ID3D12Device, bytes: u64) -> windows::core::Result<Upload> {
+        if let Some(upload) = self.spare.take(bytes) {
+            return Ok(upload);
+        }
+        let bytes = bytes.next_power_of_two().max(1 << 20);
+        let buffer = d3d::buffer(device, D3D12_HEAP_TYPE_UPLOAD, bytes, D3D12_RESOURCE_STATE_GENERIC_READ)?;
+        Ok(Upload { buffer, bytes, _charge: charge(Owner::GpuStaging, Domain::Ram, bytes) })
     }
 
     /// Untiles `textures` into one upload buffer and copies them into their host textures, the subresources each
@@ -424,11 +481,10 @@ impl Host {
             }
             return Ok(());
         }
-        let upload = d3d::buffer(device, D3D12_HEAP_TYPE_UPLOAD, total, D3D12_RESOURCE_STATE_GENERIC_READ)?;
-        let ram = charge(Owner::GpuStaging, Domain::Ram, total);
+        let upload = self.upload(device, total)?;
         let mut at: *mut c_void = std::ptr::null_mut();
-        // SAFETY: a new upload buffer, mapped whole.
-        unsafe { upload.Map(0, None, Some(&mut at))? };
+        // SAFETY: an upload buffer no fill in flight uses, mapped whole.
+        unsafe { upload.buffer.Map(0, None, Some(&mut at))? };
         // SAFETY: the mapping is `total` bytes and nothing else uses it until the copy is recorded.
         let out = unsafe { std::slice::from_raw_parts_mut(at.cast::<u8>(), total as usize) };
         #[cfg(test)]
@@ -441,20 +497,31 @@ impl Host {
                 .iter()
                 .map(|(_, _, rows)| if volume { None } else { span(surface, rows.slice, rows.mip) }.unwrap_or(whole.clone()))
                 .collect();
-            let copy = readable_spans(r.inner.address, surface.size(), spans);
+            read_spans(&mut self.scratch, r.inner.address, surface.size(), spans);
+            let copy = &self.scratch[..];
             for (_, _, rows) in footprints {
-                if !untile::untile(surface, &copy, rows, out) {
+                if !untile::untile(surface, copy, rows, out) {
                     failures::failed(E_INVALIDARG, SITE, || format!("texture at {:#x}, {rows:?}", r.inner.address));
                 }
             }
         }
         super::activity::add(super::activity::Count::FillUntileUs, untiling.elapsed().as_micros() as u64);
         // SAFETY: as above.
-        unsafe { upload.Unmap(0, None) };
+        unsafe { upload.buffer.Unmap(0, None) };
         // SAFETY: a valid device; the list records only resources alive until its flight retires.
         let (allocator, list) = unsafe {
-            let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
-            let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
+            let (allocator, list) = match self.lists.pop() {
+                Some((allocator, list)) => {
+                    allocator.Reset()?;
+                    list.Reset(&allocator, None)?;
+                    (allocator, list)
+                }
+                None => {
+                    let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+                    let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
+                    (allocator, list)
+                }
+            };
             for (r, states, _, footprints) in &plans {
                 let host = r.inner.host();
                 let subresources: Vec<u32> = footprints.iter().map(|(i, ..)| *i).collect();
@@ -466,7 +533,7 @@ impl Host {
                     let dst =
                         location(host, D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: *i }, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX);
                     let src = location(
-                        &upload,
+                        &upload.buffer,
                         D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: *footprint },
                         D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
                     );
@@ -485,14 +552,7 @@ impl Host {
             (allocator, list)
         };
         let textures = plans.iter().map(|(r, ..)| r.inner.host().clone()).collect();
-        self.flights.push(Flight {
-            value: self.value,
-            _allocator: allocator,
-            _list: list,
-            _upload: upload,
-            _textures: textures,
-            _charge: ram,
-        });
+        self.flights.push(Flight { value: self.value, allocator, list, upload, _textures: textures });
         Ok(())
     }
 }
@@ -623,13 +683,14 @@ fn between_plan_and_untile(mut addresses: impl Iterator<Item = u64>) {
     }
 }
 
-/// The `len` bytes at `address`, read only in their `spans` (offsets from `address`; the subresources a fill untiles
-/// read nothing outside their own bytes), with zeros elsewhere and for the pages the Core can't read (not committed, or
+/// The `len` bytes at `address` into `bytes`, read only in their `spans` (offsets from `address`; the subresources a
+/// fill untiles read nothing outside their own bytes), with zeros for the pages the Core can't read (not committed, or
 /// not readable to the host); once they are, write tracking sees them as written and the texture is filled again.
-/// Copied by calls that fail instead of faulting, since the title's other threads can unmap a texture's pages while its
-/// fill is planned and untiled: one call a span, else a call a page.
-fn readable_spans(address: u64, len: u64, mut spans: Vec<Range<u64>>) -> Vec<u8> {
-    let mut bytes = vec![0_u8; len as usize];
+/// Bytes outside the spans keep what they held: `bytes` is kept from fill to fill, so its pages are touched for the
+/// first time once, not each fill. Copied by calls that fail instead of faulting, since the title's other threads can
+/// unmap a texture's pages while its fill is planned and untiled: one call a span, else a call a page.
+fn read_spans(bytes: &mut Vec<u8>, address: u64, len: u64, mut spans: Vec<Range<u64>>) {
+    bytes.resize(len as usize, 0);
     spans.sort_unstable_by_key(|s| s.start);
     let mut merged: Vec<Range<u64>> = Vec::with_capacity(spans.len());
     for s in spans.into_iter().map(|s| s.start.min(len)..s.end.min(len)).filter(|s| !s.is_empty()) {
@@ -641,7 +702,6 @@ fn readable_spans(address: u64, len: u64, mut spans: Vec<Range<u64>>) -> Vec<u8>
     for span in merged {
         read_into(address + span.start, &mut bytes[span.start as usize..span.end as usize]);
     }
-    bytes
 }
 
 /// Copies the bytes at `address` into `into`, leaving zeros where a page can't be read.
@@ -854,7 +914,8 @@ mod tests {
         }
         m.protect(1, PAGE_NOACCESS);
         let len = 4 * PAGE - 0x1000;
-        let copy = readable_spans(m.at(0) + 0x800, len, std::iter::once(0..len).collect());
+        let mut copy = Vec::new();
+        read_spans(&mut copy, m.at(0) + 0x800, len, std::iter::once(0..len).collect());
         assert_eq!(copy.len(), 4 * PAGE as usize - 0x1000);
         let page = |p: u64| &copy[(p * PAGE).saturating_sub(0x800) as usize..((p + 1) * PAGE - 0x800).min(copy.len() as u64) as usize];
         assert!(page(0).iter().all(|&b| b == 1), "the readable bytes as they are");
@@ -864,11 +925,25 @@ mod tests {
     }
 
     #[test]
+    fn a_fill_takes_the_smallest_spare_upload_that_holds_it_and_spares_stay_under_their_cap() {
+        let mut spare = Spare(Vec::new());
+        spare.give(8 << 20, 'b');
+        spare.give(2 << 20, 'a');
+        spare.give(SPARE_BYTES, 'x');
+        assert_eq!(spare.take(3 << 20), Some('b'), "the 8 MiB one: the 2 MiB one is too small");
+        assert_eq!(spare.take(3 << 20), None);
+        assert_eq!(spare.take(1 << 20), Some('a'));
+        spare.give(SPARE_BYTES, 'x');
+        assert_eq!(spare.take(1), Some('x'), "one as large as the cap fits once nothing else is kept");
+    }
+
+    #[test]
     fn a_copy_of_some_spans_of_title_memory_reads_only_those() {
         let m = Pages::new(3, 3);
         // SAFETY: committed read-write pages of ours.
         unsafe { std::ptr::write_bytes(m.at(0) as *mut u8, 7, 3 * PAGE as usize) };
-        let copy = readable_spans(m.at(0), 3 * PAGE, vec![0x180..0x300, 0x100..0x200, 2 * PAGE..2 * PAGE + 16, 3 * PAGE..4 * PAGE]);
+        let mut copy = Vec::new();
+        read_spans(&mut copy, m.at(0), 3 * PAGE, vec![0x180..0x300, 0x100..0x200, 2 * PAGE..2 * PAGE + 16, 3 * PAGE..4 * PAGE]);
         assert_eq!(copy.len(), 3 * PAGE as usize);
         let read: Vec<usize> = (0..copy.len()).filter(|&i| copy[i] == 7).collect();
         let want: Vec<usize> = (0x100..0x300).chain(2 * PAGE as usize..2 * PAGE as usize + 16).collect();

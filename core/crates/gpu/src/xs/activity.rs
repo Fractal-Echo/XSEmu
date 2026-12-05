@@ -236,6 +236,21 @@ pub fn start() {
                 xsemu_telemetry::gpu::queue_loads(Instant::now(), Duration::from_secs(1)).into_iter().map(|q| (q.name, q.load)).collect();
             eprintln!("xsemu-core: gpu activity: {}", line(started.elapsed(), &before, &now, &loads));
             before = now;
+            let live = super::resource::BACKING_DIAG
+                .iter()
+                .zip(super::resource::BACKING_NAMES)
+                .map(|(n, k)| format!("{k} {}", n.load(Ordering::Relaxed)))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let refs = super::resource::diag_refs();
+            eprintln!(
+                "xsemu-core: gpu activity: live resources: {live}; lazy {} (own made {}); made {}, releases {} ({} by the Core's own references), refs 1/2/3/4+ {refs:?}",
+                super::resource::DIAG_LAZY.load(Ordering::Relaxed),
+                super::resource::DIAG_OWN.load(Ordering::Relaxed),
+                super::resource::DIAG_MADE.load(Ordering::Relaxed),
+                super::com::DIAG_RELEASES[0].load(Ordering::Relaxed),
+                super::com::DIAG_RELEASES[1].load(Ordering::Relaxed)
+            );
             let w = &xsemu_memory::watch::STATS;
             let faults = w.faults.load(Ordering::Relaxed);
             let fault_ns = w.fault_ns.load(Ordering::Relaxed);

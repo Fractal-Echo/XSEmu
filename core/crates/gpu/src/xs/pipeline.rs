@@ -422,7 +422,16 @@ impl PipelineState {
                     Recipe::Compute { .. } => "a compute pipeline, built at its first bind",
                     Recipe::Graphics(_) => "a graphics pipeline, built at its first bind",
                 };
-                failed_each(*hr, site, why, || format!("{why}; each draw and dispatch that binds the pipeline is dropped"));
+                let built_for = match shape.as_slice() {
+                    [] => "any buffer, read as it runs".to_string(),
+                    shape => format!(
+                        "{} V# words bound{}",
+                        shape.iter().map(|k| k.buffer_word3.len()).sum::<usize>(),
+                        if shape.iter().any(|k| k.images_apart) { ", its images apart" } else { "" }
+                    ),
+                };
+                let why = format!("{why}, built for {built_for}");
+                failed_each(*hr, site, &why, || format!("{why}; each draw and dispatch that binds the pipeline is dropped"));
             }
             built
         });

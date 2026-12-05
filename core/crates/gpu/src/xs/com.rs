@@ -15,7 +15,7 @@
 
 use std::ffi::c_void;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use xsemu_telemetry::Owner;
@@ -193,8 +193,14 @@ impl<T: Class> Clone for ComPtr<T> {
     }
 }
 
+/// Diagnostics only: release calls on resources through any path, and those from the Core's own references.
+pub static DIAG_RELEASES: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
 impl<T: Class> Drop for ComPtr<T> {
     fn drop(&mut self) {
+        if std::any::TypeId::of::<T>() == std::any::TypeId::of::<super::resource::Resource>() {
+            DIAG_RELEASES[1].fetch_add(1, Ordering::Relaxed);
+        }
         // SAFETY: we hold a reference.
         unsafe { release::<T>(self.0.as_ptr().cast()) };
     }
@@ -477,6 +483,9 @@ unsafe extern "system" fn add_ref(this: *mut c_void) -> u32 {
 }
 
 unsafe extern "system" fn release<T: Class>(this: *mut c_void) -> u32 {
+    if std::any::TypeId::of::<T>() == std::any::TypeId::of::<super::resource::Resource>() {
+        DIAG_RELEASES[0].fetch_add(1, Ordering::Relaxed);
+    }
     // SAFETY: `this` is ours, of class `T`.
     let left = unsafe { header(this) }.refs.fetch_sub(1, Ordering::AcqRel) - 1;
     if left == 0 {

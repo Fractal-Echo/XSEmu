@@ -339,9 +339,12 @@ fn private_image(protect: u32) -> bool {
 fn read_host() -> (u64, u64) {
     let spans = crate::ranges::held();
     let mut outside = 0;
-    let mut close = |(base, end, private): (u64, u64, u64)| {
+    let mut diag: Vec<(u64, u64, u32)> = Vec::new();
+    let mut prot: u32 = 0;
+    let mut close = |(base, end, private): (u64, u64, u64), prot: u32| {
         if private > 0 && !spans.meet(base, end) {
             outside += private;
+            diag.push((end - base, private, prot));
         }
     };
     let (mut at, mut allocation) = (0u64, (0u64, 0u64, 0u64));
@@ -359,17 +362,19 @@ fn read_host() -> (u64, u64) {
         let end = m.BaseAddress as u64 + m.RegionSize as u64;
         if m.State != MEM_FREE {
             if m.AllocationBase as u64 != allocation.0 {
-                close(allocation);
+                close(allocation, prot);
                 allocation = (m.AllocationBase as u64, end, 0);
+                prot = 0;
             }
             allocation.1 = end;
             if m.State == MEM_COMMIT && (m.Type == MEM_PRIVATE || (m.Type == MEM_IMAGE && private_image(m.Protect.0))) {
                 allocation.2 += m.RegionSize as u64;
+                prot = m.Protect.0 | if m.Type == MEM_IMAGE { 0x8000_0000 } else { 0 };
             }
         }
         at = end;
     }
-    close(allocation);
+    close(allocation, prot);
     let mut handles = vec![HANDLE::default(); 64];
     let count = loop {
         // SAFETY: fills at most `handles.len()` handles and returns how many heaps there are.
@@ -389,7 +394,60 @@ fn read_host() -> (u64, u64) {
             if unsafe { HeapSummary(h, 0, &mut s) }.as_bool() { s.cbCommitted as u64 } else { 0 }
         })
         .sum();
+    report_host(&diag, &handles[..count]);
     (outside, heaps)
+}
+
+/// Diagnostics only: every 30 s, what the private allocations outside the Core's ranges are.
+fn report_host(diag: &[(u64, u64, u32)], heaps: &[HANDLE]) {
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if last.is_some_and(|t| t.elapsed() < Duration::from_secs(30)) {
+        return;
+    }
+    *last = Some(Instant::now());
+    const MB: f64 = (1u64 << 20) as f64;
+    let mut by_prot: BTreeMap<u32, (u64, u64)> = BTreeMap::new();
+    let mut by_bucket: BTreeMap<u32, (u64, u64)> = BTreeMap::new();
+    let mut by_size: HashMap<(u64, u64), (u64, u64)> = HashMap::new();
+    for &(reserved, private, prot) in diag {
+        let e = by_prot.entry(prot).or_default();
+        e.0 += 1;
+        e.1 += private;
+        let e = by_bucket.entry(64 - reserved.max(1).leading_zeros()).or_default();
+        e.0 += 1;
+        e.1 += private;
+        let e = by_size.entry((reserved, private)).or_default();
+        e.0 += 1;
+        e.1 += private;
+    }
+    let prot = by_prot.iter().map(|(p, (n, b))| format!("{p:#x} x{n} {:.1} MB", *b as f64 / MB)).collect::<Vec<_>>().join(", ");
+    let bucket = by_bucket.iter().map(|(k, (n, b))| format!("<=2^{k} x{n} {:.1} MB", *b as f64 / MB)).collect::<Vec<_>>().join(", ");
+    let mut sizes: Vec<_> = by_size.into_iter().collect();
+    sizes.sort_by_key(|(_, (_, b))| std::cmp::Reverse(*b));
+    let sizes = sizes
+        .iter()
+        .take(12)
+        .map(|((r, p), (n, b))| format!("{:#x}/{:#x} x{n} {:.1} MB", r, p, *b as f64 / MB))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut hs: Vec<(u64, u64, u32)> = heaps
+        .iter()
+        .map(|&h| {
+            let mut s = HEAP_SUMMARY { cb: size_of::<HEAP_SUMMARY>() as u32, ..Default::default() };
+            // SAFETY: a heap of this process, summarised into `s`.
+            let ok = unsafe { HeapSummary(h, 0, &mut s) }.as_bool();
+            (if ok { s.cbCommitted as u64 } else { 0 }, if ok { s.cbAllocated as u64 } else { 0 }, 0)
+        })
+        .collect();
+    hs.sort_by_key(|h| std::cmp::Reverse(h.0));
+    let hs = hs.iter().take(6).map(|(c, a, _)| format!("{:.1}/{:.1} MB", *c as f64 / MB, *a as f64 / MB)).collect::<Vec<_>>().join(", ");
+    eprintln!(
+        "xsemu-core: host diag: {} allocations outside; by protection: {prot}; by reserved size: {bucket}; top sizes (reserved/private): {sizes}; heaps committed/allocated: {hs}",
+        diag.len()
+    );
 }
 
 fn read_system() -> SystemMemory {
