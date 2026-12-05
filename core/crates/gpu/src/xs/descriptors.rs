@@ -565,6 +565,12 @@ impl HeapMemory {
                 let fresh = !seen.mark((start + offset) / self.stride);
                 if fresh || slot != &seen.bytes[start + offset..start + offset + self.stride] {
                     super::activity::add(super::activity::Count::SlotsWritten, 1);
+                    if !self.sampler && super::activity::on() {
+                        let w = words(slot);
+                        if super::translate::holds_image(&w) {
+                            super::activity::image_slot_written(&w);
+                        }
+                    }
                     self.mirror(bindless, page + offset as u64, slot);
                 }
             }
