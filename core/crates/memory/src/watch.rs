@@ -1947,14 +1947,15 @@ mod windows_tests {
 
     #[test]
     fn writes_to_a_section_view_from_any_thread_are_seen_once_each() {
-        let view = View::new(8 * PAGE);
+        let view = View::new(2 * UNIT as usize);
         let base = view.1;
-        arm(base, 8 * P);
+        let unit = |at: u64| (at..at + UNIT).step_by(PAGE).collect::<Vec<u64>>();
+        arm(base, 2 * UNIT);
         assert_eq!(Host.protection(base).map(|p| p & 0xff), Some(0x02), "armed pages are read-only");
         let faults = STATS.faults.load(Ordering::Relaxed);
         view.write(10, 1);
-        view.write(20, 2);
-        let at = base + 5 * P + 7;
+        view.write(P + 20, 2);
+        let at = base + UNIT + 5 * P + 7;
         xsemu_telemetry::thread::spawn("memory.watch-test", xsemu_telemetry::thread::Role::Other, move || {
             // SAFETY: inside the view, which outlives this thread (joined below).
             unsafe { (at as *mut u8).write_volatile(3) };
@@ -1962,14 +1963,14 @@ mod windows_tests {
         .unwrap()
         .join()
         .unwrap();
-        assert!(STATS.faults.load(Ordering::Relaxed) >= faults + 2, "one fault per page");
-        assert_eq!(take_written(base, 8 * P), [base, base + 5 * P]);
-        assert_eq!(Host.protection(base + 5 * P).map(|p| p & 0xff), Some(0x02), "armed again");
+        assert!(STATS.faults.load(Ordering::Relaxed) >= faults + 2, "one fault per 64 KiB unit");
+        assert_eq!(take_written(base, 2 * UNIT), [unit(base), unit(base + UNIT)].concat(), "each unit written whole");
+        assert_eq!(Host.protection(base + UNIT + 5 * P).map(|p| p & 0xff), Some(0x02), "armed again");
         // SAFETY: inside the view.
-        assert_eq!(unsafe { ((base + 5 * P + 7) as *const u8).read_volatile() }, 3, "the write went through");
-        view.write(P + 1, 4);
-        assert_eq!(take_written(base, 8 * P), [base + P]);
-        disarm(base, 8 * P);
+        assert_eq!(unsafe { (at as *const u8).read_volatile() }, 3, "the write went through");
+        view.write(UNIT + P + 1, 4);
+        assert_eq!(take_written(base, 2 * UNIT), unit(base + UNIT));
+        disarm(base, 2 * UNIT);
         assert_eq!(Host.protection(base).map(|p| p & 0xff), Some(0x04));
     }
 
