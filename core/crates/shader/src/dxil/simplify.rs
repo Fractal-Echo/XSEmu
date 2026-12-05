@@ -362,6 +362,18 @@ fn float_const(m: &mut Module, ty: TypeId, x: f64) -> Option<Value> {
     Some(Value::Const(m.constant(Const::Float(ty, bits))))
 }
 
+/// The value of the half in `h`'s bits.
+fn half(h: u16) -> f64 {
+    let (e, m) = (i32::from(h >> 10 & 31), f64::from(h & 0x3FF));
+    let magnitude = match e {
+        0 => m * 2f64.powi(-24),
+        31 if m == 0.0 => f64::INFINITY,
+        31 => f64::NAN,
+        _ => (1024.0 + m) * 2f64.powi(e - 25),
+    };
+    if h & 0x8000 != 0 { -magnitude } else { magnitude }
+}
+
 fn width(m: &Module, ty: TypeId) -> Option<u32> {
     match m.types[ty.0 as usize] {
         Type::Int(bits) => Some(bits),
@@ -382,8 +394,8 @@ fn signed(v: u64, bits: u32) -> i64 {
 }
 
 /// What `op` (of type `ty`, its operands through `r`) is where that is known without running it: an integer
-/// operation, comparison or cast of constants, a select on a constant or between one value, and the identities of 0,
-/// 1 and all ones. Nothing that could be poison is folded: flagged arithmetic, divisions and shifts past the width.
+/// operation, comparison or cast of constants, a constant half widened (`legacyF16ToF32`, but for a NaN), a select on a
+/// constant or between one value, and the identities of 0, 1 and all ones. Nothing that could be poison is folded: flagged arithmetic, divisions and shifts past the width.
 fn fold(m: &mut Module, op: &Op, ty: TypeId, r: impl Fn(Value) -> Value) -> Option<Value> {
     let constant = |m: &mut Module, v: u64, bits: u32| m.int_const(bits, signed(v & mask(bits), bits));
     match op {
@@ -494,6 +506,10 @@ fn fold(m: &mut Module, op: &Op, ty: TypeId, r: impl Fn(Value) -> Value) -> Opti
                 _ => return None,
             };
             Some(m.i1(truth))
+        }
+        Op::Call(f, args) if m.functions[f.0 as usize].name == "dx.op.legacyF16ToF32" => {
+            let (h, _) = int(m, r(*args.get(1)?))?;
+            float_const(m, ty, half(h as u16))
         }
         Op::Cast(CastOp::BitCast, a) => {
             let Value::Const(c) = r(*a) else { return None };
@@ -797,6 +813,41 @@ mod tests {
             Op::Call(_, args) => args,
             _ => unreachable!(),
         })
+    }
+
+    /// A constant half widened is its exact float, a denormal and an infinity among them; a NaN's call stays.
+    #[test]
+    fn constant_halves_widen_to_their_floats() {
+        let Fixture { mut m, thread_id: _, store } = fixture();
+        let (i32_ty, f32_ty, void) = (m.int(32), m.float(), m.void());
+        let widen = m.declare("dx.op.legacyF16ToF32", f32_ty, &[i32_ty, i32_ty], &[Attr::NoUnwind, Attr::ReadNone]);
+        let mut b = m.define("main", void, &[], &[]);
+        let mut bits = Vec::new();
+        for h in [0x3C00, 0x8001, 0xFC00, 0x7E01] {
+            let args = vec![b.module.i32(131), b.module.i32(h)];
+            let f = b.call(widen, args);
+            bits.push(b.cast(super::super::module::CastOp::BitCast, f, i32_ty));
+        }
+        b.call(store, bits);
+        b.ret(None);
+        let main = b.finish();
+        let ops = ops(&m, main);
+        let args = stored(&m, &ops);
+        let want = [1.0f32.to_bits(), (-(2f32.powi(-24))).to_bits(), f32::NEG_INFINITY.to_bits()];
+        for (arg, want) in args.iter().zip(want) {
+            assert_eq!(*arg, m.i32(want as i32 as i64));
+        }
+        assert!(!matches!(args[3], Value::Const(_)), "a NaN isn't folded");
+        for h in (0..=u16::MAX).filter(|h| h & 0x7FFF <= 0x7C00) {
+            let (sign, e, m) = (u32::from(h >> 15) << 31, u32::from(h >> 10 & 31), u32::from(h & 0x3FF));
+            let magnitude = match e {
+                0 if m == 0 => 0,
+                0 => (103 + 31 - m.leading_zeros()) << 23 | (m << (m.leading_zeros() - 8)) & 0x7F_FFFF,
+                31 => 0x7F80_0000,
+                _ => (e + 112) << 23 | m << 13,
+            };
+            assert_eq!((super::half(h) as f32).to_bits(), sign | magnitude, "{h:#06x}");
+        }
     }
 
     #[test]
