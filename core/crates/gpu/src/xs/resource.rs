@@ -17,7 +17,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -1229,6 +1229,8 @@ impl Resource {
         state: u32,
     ) -> Resource {
         let states = States::new(subresource_count(&device, &host), state);
+        let kind = backing_kind(&backing, is_buffer(&desc), desc.Width);
+        BACKING_DIAG[kind].fetch_add(1, Ordering::Relaxed);
         Resource {
             host,
             desc,
@@ -1564,8 +1566,42 @@ pub fn register(r: &ComPtr<Resource>) -> bool {
     made
 }
 
+/// Diagnostics only: live resources by backing (and buffers ≤64 KiB apart), and host objects they made.
+pub static BACKING_DIAG: [AtomicI64; 12] = [const { AtomicI64::new(0) }; 12];
+pub const BACKING_NAMES: [&str; 12] = [
+    "mapped",
+    "title buf<=64K",
+    "title buf>64K",
+    "address",
+    "block",
+    "titlerange",
+    "small",
+    "runs",
+    "unplaced",
+    "reserved",
+    "title tex",
+    "?",
+];
+
+fn backing_kind(b: &Backing, buffer: bool, width: u64) -> usize {
+    match b {
+        Backing::Mapped { .. } => 0,
+        Backing::Title { .. } if !buffer => 10,
+        Backing::Title { .. } if width <= 0x10000 => 1,
+        Backing::Title { .. } => 2,
+        Backing::Address { .. } => 3,
+        Backing::Block { .. } => 4,
+        Backing::TitleRange => 5,
+        Backing::Small { .. } => 6,
+        Backing::Runs => 7,
+        Backing::Unplaced(_) => 8,
+        Backing::Reserved(_) => 9,
+    }
+}
+
 impl Drop for Resource {
     fn drop(&mut self) {
+        BACKING_DIAG[backing_kind(&self.backing, is_buffer(&self.desc), self.desc.Width)].fetch_sub(1, Ordering::Relaxed);
         if let Some(live) = LIVE.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             live.remove(&self.serial);
         }
