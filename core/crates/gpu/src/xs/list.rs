@@ -568,7 +568,8 @@ impl Recorder {
         let Programs::Compute { program, threads } = programs else {
             return Err((E_INVALIDARG, "the pipeline set is a graphics pipeline".into()));
         };
-        let chunks = parts.map(|p| p.runs(launch(*threads))).transpose().map_err(|why| (E_NOTIMPL, why))?;
+        let launched = launch(*threads);
+        let chunks = parts.map(|p| p.runs(launched)).transpose().map_err(|why| (E_NOTIMPL, why))?;
         let (user, mut bindings) = self
             .bind(true, &program.layout, HwStage::Cs, &program.heap_slots, &program.constant_tables, pso.table_spans())
             .map_err(|why| (E_NOTIMPL, why))?;
@@ -625,6 +626,11 @@ impl Recorder {
                         l.SetPipelineState(part);
                         l.SetComputeRootUnorderedAccessView(super::split::SCRATCH_PARAM, *scratch);
                         l.SetComputeRootConstantBufferView(super::split::HEADER_PARAM, *header);
+                        let arguments = match launched {
+                            super::split::Launch::Indirect { args, .. } => args,
+                            super::split::Launch::Groups(_) => *header,
+                        };
+                        l.SetComputeRootShaderResourceView(super::split::ARGUMENTS_PARAM, arguments);
                     }
                     shape = issue(l, *threads);
                 }

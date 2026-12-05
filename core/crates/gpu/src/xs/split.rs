@@ -6,7 +6,7 @@
 //! given the header its translation reads at `b2`: the groups, how many the scratch holds and the first it holds. A
 //! direct dispatch whose groups don't all fit in [`SCRATCH_BYTES`] runs the parts again for each run of groups that
 //! does; an indirect one, whose groups are on the GPU, holds the groups that fit there and its parts read the groups
-//! from its arguments, one command a call.
+//! from the arguments the host's `ExecuteIndirect` reads, bound as `t0, space 101`, one command a call.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
@@ -74,12 +74,12 @@ const PIECES: [usize; 3] = [2, 3, 4];
 pub struct Parts {
     pub root: ID3D12RootSignature,
     pub pipelines: Vec<ID3D12PipelineState>,
-    /// Scratch bytes a group takes, and whether the parts can read an indirect dispatch's groups.
+    /// Scratch bytes a group takes.
     pub group_bytes: u64,
-    pub indirect: bool,
 }
 
-/// Where a dispatch's groups come from: counted on the CPU, or an indirect dispatch's arguments at a title address.
+/// Where a dispatch's groups come from: counted on the CPU, or an indirect dispatch's arguments at the GPU address the
+/// host reads them from.
 #[derive(Clone, Copy, Debug)]
 pub enum Launch {
     Groups([u32; 3]),
@@ -90,7 +90,7 @@ pub enum Launch {
 impl Parts {
     /// The header each run of a dispatch's parts reads ([`runs`]).
     pub fn runs(&self, launch: Launch) -> Result<Vec<[u32; 8]>, String> {
-        runs(self.group_bytes, self.indirect, launch)
+        runs(self.group_bytes, launch)
     }
 
     /// The scratch bytes one run takes.
@@ -99,11 +99,10 @@ impl Parts {
     }
 }
 
-/// The header each run of a dispatch's parts reads, for parts of `group_bytes` a group that can (`indirect`) or can't
-/// read an indirect dispatch's groups: the groups each run holds (`cap` from `first`), no more than a direct dispatch
+/// The header each run of a dispatch's parts reads, for parts of `group_bytes` a group: the groups each run holds (`cap` from `first`), no more than a direct dispatch
 /// has, so its scratch fits in [`SCRATCH_BYTES`]. `Err` for an indirect dispatch the parts can't run.
 #[cfg(any(windows, test))]
-fn runs(group_bytes: u64, indirect: bool, launch: Launch) -> Result<Vec<[u32; 8]>, String> {
+fn runs(group_bytes: u64, launch: Launch) -> Result<Vec<[u32; 8]>, String> {
     let cap = (SCRATCH_BYTES / group_bytes.max(1)).clamp(1, u64::from(u32::MAX)) as u32;
     match launch {
         Launch::Groups([x, y, z]) => {
@@ -111,9 +110,8 @@ fn runs(group_bytes: u64, indirect: bool, launch: Launch) -> Result<Vec<[u32; 8]
             let cap = u64::from(cap).min(groups);
             Ok((0..groups.div_ceil(cap.max(1))).map(|k| [x, y, cap as u32, (k * cap) as u32, 0, 0, 0, 0]).collect())
         }
-        Launch::Indirect { .. } if !indirect => Err("an indirect dispatch of a program in parts that reads no title memory".into()),
         Launch::Indirect { max, .. } if max != 1 => Err(format!("an indirect dispatch of {max} commands of a program in parts")),
-        Launch::Indirect { args, .. } => Ok(vec![[0, 0, cap, 0, args as u32, (args >> 32) as u32, 0, 0]]),
+        Launch::Indirect { .. } => Ok(vec![[0, 0, cap, 0, 1, 0, 0, 0]]),
     }
 }
 
@@ -150,14 +148,15 @@ pub fn build(
                     s.group_bytes()
                 );
             }
-            return Ok(Parts { root, pipelines, group_bytes: s.group_bytes(), indirect: s.indirect });
+            return Ok(Parts { root, pipelines, group_bytes: s.group_bytes() });
         }
     }
     Err(why)
 }
 
-/// The binding contract's compute root signature (`b0`, `b1`) with a part's scratch (`u0, space 101`) and header
-/// (`b2`): parameters 0 to 3 in that order ([`SCRATCH_PARAM`], [`HEADER_PARAM`]).
+/// The binding contract's compute root signature (`b0`, `b1`) with a part's scratch (`u0, space 101`), header (`b2`)
+/// and an indirect dispatch's arguments (`t0, space 101`): parameters 0 to 4 in that order ([`SCRATCH_PARAM`],
+/// [`HEADER_PARAM`], [`ARGUMENTS_PARAM`]).
 #[cfg(windows)]
 pub fn split_root(device: &ID3D12Device) -> windows::core::Result<ID3D12RootSignature> {
     let param = |kind, register, space| D3D12_ROOT_PARAMETER1 {
@@ -172,6 +171,7 @@ pub fn split_root(device: &ID3D12Device) -> windows::core::Result<ID3D12RootSign
         param(D3D12_ROOT_PARAMETER_TYPE_CBV, BINDINGS, SPACE),
         param(D3D12_ROOT_PARAMETER_TYPE_UAV, 0, SPLIT_SPACE),
         param(D3D12_ROOT_PARAMETER_TYPE_CBV, HEADER_REGISTER, 0),
+        param(D3D12_ROOT_PARAMETER_TYPE_SRV, 0, SPLIT_SPACE),
     ];
     let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
         Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
@@ -196,6 +196,7 @@ pub fn split_root(device: &ID3D12Device) -> windows::core::Result<ID3D12RootSign
 /// The parameters of [`split_root`].
 pub const SCRATCH_PARAM: u32 = 2;
 pub const HEADER_PARAM: u32 = 3;
+pub const ARGUMENTS_PARAM: u32 = 4;
 
 #[cfg(test)]
 mod tests {
@@ -204,12 +205,11 @@ mod tests {
     #[test]
     fn a_dispatch_past_the_scratch_runs_again_for_each_run_of_groups() {
         let bytes = SCRATCH_BYTES / 10;
-        let r = runs(bytes, true, Launch::Groups([7, 3, 1])).unwrap();
+        let r = runs(bytes, Launch::Groups([7, 3, 1])).unwrap();
         assert_eq!(r.iter().map(|h| h[3]).collect::<Vec<_>>(), vec![0, 10, 20]);
         assert!(r.iter().all(|h| h[..3] == [7, 3, 10]));
-        assert_eq!(runs(bytes, true, Launch::Groups([4, 1, 1])).unwrap(), vec![[4, 1, 4, 0, 0, 0, 0, 0]]);
-        assert_eq!(runs(bytes, true, Launch::Indirect { args: 0x1_2345_6780, max: 1 }).unwrap(), vec![[0, 0, 10, 0, 0x2345_6780, 1, 0, 0]]);
-        assert!(runs(bytes, true, Launch::Indirect { args: 0, max: 2 }).is_err());
-        assert!(runs(64, false, Launch::Indirect { args: 0, max: 1 }).is_err());
+        assert_eq!(runs(bytes, Launch::Groups([4, 1, 1])).unwrap(), vec![[4, 1, 4, 0, 0, 0, 0, 0]]);
+        assert_eq!(runs(bytes, Launch::Indirect { args: 0x1_2345_6780, max: 1 }).unwrap(), vec![[0, 0, 10, 0, 1, 0, 0, 0]]);
+        assert!(runs(bytes, Launch::Indirect { args: 0, max: 2 }).is_err());
     }
 }
