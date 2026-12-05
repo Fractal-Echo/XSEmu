@@ -221,7 +221,7 @@ impl StageRecipe {
     fn places(&self) -> &Pending<Found> {
         self.places.get_or_init(|| {
             let native = self.native.clone();
-            Pending::make(Need::Bound, move || {
+            Pending::make(Need::Bound, compile::small_code(native.code.len() * 4), move || {
                 let _scope = owner_scope(Owner::GpuObjects);
                 Found {
                     places: translate::buffer_places(&native).unwrap_or_default(),
@@ -429,7 +429,8 @@ impl PipelineState {
     fn build_later(&self, shape: Shape) -> Pending<Result<Built, Refusal>> {
         let device = self.device.clone();
         let recipe = self.recipe.clone().expect("only the tests' pipelines have no recipe, and they are built");
-        let pending = Pending::make(Need::Bound, move || {
+        let small = compile::small_code(recipe.programs().iter().map(|p| p.native.code.len() * 4).sum());
+        let pending = Pending::make(Need::Bound, small, move || {
             let _scope = owner_scope(Owner::GpuObjects);
             let built = build(&device, &recipe, false, &shape);
             if let Err((compile::RAYS_OFF, _)) = &built {
@@ -1107,7 +1108,7 @@ fn compiled(
         let _admitted = compile::admit(dxil);
         return pipeline_stats::time(&STATS.compiles, || compile(&host)).map(|h| Pending::ready(Ok(h)));
     }
-    Ok(Pending::make(Need::Ahead, move || {
+    Ok(Pending::make(Need::Ahead, compile::small_dxil(dxil), move || {
         let _scope = owner_scope(Owner::GpuObjects);
         let _admitted = compile::admit(dxil);
         let made = pipeline_stats::time(&STATS.compiles, || compile(&host));

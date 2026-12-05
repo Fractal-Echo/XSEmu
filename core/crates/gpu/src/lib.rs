@@ -142,7 +142,7 @@ pub const SETTINGS: &[Def] = &[
         id: "gpu.compile_threads",
         group: "GPU",
         label: "Pipeline compile threads",
-        help: "How many threads translate and compile pipelines in the background, taking the pipeline a draw waits on first. 0 is the PC's hardware threads less 4 kept for the title and the Core's other threads. Compile threads run below normal priority and start no compile while another runs and less than 3 GiB of memory is free.",
+        help: "How many threads translate and compile pipelines in the background, taking the pipeline a draw waits on first. 0 is the PC's hardware threads less 4 kept for the title and the Core's other threads. Compile threads run below normal priority and start no compile while another runs and less than 3 GiB of memory is free. Two more threads take only small pipelines, which never wait for memory.",
         kind: Kind::Int { min: 0, max: 64, default: 0, unit: "threads" },
         apply: Apply::Live,
     },

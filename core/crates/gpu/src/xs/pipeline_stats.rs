@@ -71,6 +71,10 @@ pub struct Stats {
     /// dispatches that bound one and were skipped.
     pub rays_off: AtomicU64,
     pub rays_skipped: AtomicU64,
+    /// Each job on the compile pool from queued to made: those judged small, which the small lane also takes, and the
+    /// rest.
+    pub small_made: Timed,
+    pub other_made: Timed,
 }
 
 pub static STATS: Stats = Stats {
@@ -87,6 +91,8 @@ pub static STATS: Stats = Stats {
     past_shapes: AtomicU64::new(0),
     rays_off: AtomicU64::new(0),
     rays_skipped: AtomicU64::new(0),
+    small_made: Timed::new(),
+    other_made: Timed::new(),
 };
 
 /// One creation call, timed from `start` until it is dropped; counted as made once `made` is called, else refused.
