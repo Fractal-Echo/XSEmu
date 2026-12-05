@@ -146,15 +146,47 @@ fn driver_probe(device: &ID3D12Device, queue: &ID3D12CommandQueue, adapter: &IDX
         // SAFETY: node 0 of a valid adapter.
         unsafe { adapter.QueryVideoMemoryInfo(0, group, &mut m) }.map(|_| m.CurrentUsage).unwrap_or_default() as i64
     };
-    let now = || (xsemu_telemetry::driver_bytes() as i64, read(DXGI_MEMORY_SEGMENT_GROUP_LOCAL), read(DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL));
+    let process = || {
+        use windows::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX};
+        use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+        use windows::Win32::System::Threading::GetCurrentProcess;
+        let mut c = PROCESS_MEMORY_COUNTERS_EX::default();
+        let mut g = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+        // SAFETY: this process's counters and the system's memory status into owned structs.
+        unsafe {
+            let _ = K32GetProcessMemoryInfo(
+                GetCurrentProcess(),
+                (&mut c as *mut PROCESS_MEMORY_COUNTERS_EX).cast(),
+                size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32,
+            );
+            let _ = GlobalMemoryStatusEx(&mut g);
+        }
+        (c.PrivateUsage as i64, c.WorkingSetSize as i64, g.ullAvailPhys as i64, (g.ullTotalPageFile - g.ullAvailPageFile) as i64)
+    };
+    let now = || {
+        let p = process();
+        (
+            xsemu_telemetry::driver_bytes() as i64,
+            read(DXGI_MEMORY_SEGMENT_GROUP_LOCAL),
+            read(DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL),
+            p.0,
+            p.1,
+            p.2,
+            p.3,
+        )
+    };
     let mut last = now();
     let mut step = |what: &str| {
         let n = now();
         eprintln!(
-            "xsemu-core: driver probe: {what}: driver {:+} MB, local {:+} MB, nonlocal {:+} MB",
+            "xsemu-core: driver probe: {what}: driver {:+} MB, local {:+} MB, nonlocal {:+} MB; private usage {:+} MB, working set {:+} MB, RAM available {:+} MB, system commit {:+} MB",
             (n.0 - last.0) >> 20,
             (n.1 - last.1) >> 20,
-            (n.2 - last.2) >> 20
+            (n.2 - last.2) >> 20,
+            (n.3 - last.3) >> 20,
+            (n.4 - last.4) >> 20,
+            (n.5 - last.5) >> 20,
+            (n.6 - last.6) >> 20
         );
         last = n;
     };
