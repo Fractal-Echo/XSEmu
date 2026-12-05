@@ -301,7 +301,6 @@ impl Recorder {
         for t in &r.transitions {
             t.apply();
         }
-        self.device.inner.bindless.publish();
         self.device.inner.bindless.recheck(&mut r.known);
         if r.current.is_none() {
             return Ok(Batch::Closed(r.closed.clone()));
