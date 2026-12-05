@@ -139,6 +139,14 @@ pub const SETTINGS: &[Def] = &[
         apply: Apply::Restart,
     },
     Def {
+        id: "gpu.typed_views",
+        group: "GPU",
+        label: "Read typed buffers through typed views",
+        help: "With buffers specialized, a typed buffer a program reads or writes by index alone through a V# whose range is one run of title memory goes through a typed view of that run, made per bind, so the host converts its format: one load or store instead of the directory and the format's decode. Off decodes each typed buffer in the shader.",
+        kind: Kind::Bool { default: false },
+        apply: Apply::Restart,
+    },
+    Def {
         id: "gpu.skip_compiling",
         group: "GPU",
         label: "Skip draws while pipelines compile",

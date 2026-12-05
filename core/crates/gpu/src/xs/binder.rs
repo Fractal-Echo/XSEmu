@@ -5,7 +5,9 @@
 //! (or in the sampler remap). Plain Rust: the lists record into [`Roots`], and the gpu crate's
 //! Windows side uploads what [`user_data`] and [`bindings`] give.
 
-use xsemu_shader::binding::{Bindings, ConstantTable, KnownRun, MAX_TABLES, MAX_USER_SGPRS, RESOURCE_STRIDE, TABLES, UNRESOLVED};
+use xsemu_shader::binding::{
+    Bindings, ConstantTable, KnownRun, MAX_TABLES, MAX_USER_SGPRS, RESOURCE_STRIDE, TABLES, TypedView, UNRESOLVED,
+};
 use xsemu_shader::container::native::{HwStage, RootParam, RootType};
 use xsemu_shader::translate::{BufferPlace, ImagePair, Known};
 
@@ -182,7 +184,9 @@ pub fn user_data(layout: &[RootParam], stage: HwStage, args: &RootArgs, roots: &
 /// submit to check ([`WordCheck`]). A place in the directly indexed heap, whose table isn't set or whose word can't be
 /// read is left out, and the translation reads it as it runs. A V# whose range ([`KnownRun::range`]) `run` gives a
 /// known run's entry for (the binder's next free one, holding the directory run that covers it) is known to be in that
-/// run.
+/// run, and a V# a typed view can stand for ([`TypedView::range`]) that `view` gives a typed view's entry for is read
+/// through it.
+#[allow(clippy::too_many_arguments)]
 pub fn known(
     layout: &[RootParam],
     args: &RootArgs,
@@ -190,6 +194,7 @@ pub fn known(
     places: &[BufferPlace],
     read: impl Fn(u64) -> Option<u32>,
     mut run: impl FnMut(u64, u64) -> Option<u8>,
+    mut view: impl FnMut([u32; 4]) -> Option<u8>,
     mut volatile: Option<&mut Vec<WordCheck>>,
 ) -> Known {
     let mut known = Known::default();
@@ -212,8 +217,12 @@ pub fn known(
         if let Some(k) = in_run {
             known.buffer_runs.push((place, k));
         }
+        let in_view = words.filter(|&w| TypedView::range(w).is_some()).and_then(&mut view);
+        if let Some(k) = in_view {
+            known.buffer_views.push((place, k));
+        }
         if let (false, Some(checks)) = (stays, volatile.as_deref_mut()) {
-            let whole = in_run.and(words);
+            let whole = in_run.or(in_view).and(words);
             checks.push(WordCheck { at, words: whole.unwrap_or([0, 0, 0, word3]), whole: whole.is_some() });
         }
     }
@@ -395,7 +404,12 @@ mod tests {
         args.set_signature(1);
         args.set_table(0, 0x2000_0000);
         let layout = [param(RootType::Table, 1, 0, 0)];
-        let vsharps: [[u32; 4]; 3] = [[0x10_0000, 1, 256, 3 << 28], [0x20_0000, 1 | 16 << 16, 8, 1 << 28], [0x30_0000, 1, 512, 3 << 28]];
+        let vsharps: [[u32; 4]; 4] = [
+            [0x10_0000, 1, 256, 3 << 28],
+            [0x20_0000, 1 | 16 << 16, 8, 1 << 28],
+            [0x30_0000, 1, 512, 3 << 28],
+            [0x40_0000, 1 | 4 << 16, 64, 22 << 12],
+        ];
         let read = |at: u64| {
             let i = usize::try_from(at.checked_sub(0x2000_0000)? / 4).ok()?;
             vsharps.as_flattened().get(i).copied()
@@ -405,11 +419,22 @@ mod tests {
             ranges.push((base, bytes));
             (base != 0x1_0030_0000).then_some(ranges.len() as u8 - 1)
         };
-        let places = [0, 16, 32].map(|offset| BufferPlace { param: 0, offset });
-        let known = known(&layout, &args, &[true], &places, read, run, None);
-        assert_eq!(known.buffer_word3.len(), 3);
-        assert_eq!(known.buffer_runs, [(places[0], 0)], "the raw V# in one run; the unchecked one asks for none");
-        assert_eq!(ranges, [(0x1_0010_0000, 256), (0x1_0030_0000, 512)]);
+        let places = [0, 16, 32, 48].map(|offset| BufferPlace { param: 0, offset });
+        let mut views = Vec::new();
+        let view = |words: [u32; 4]| {
+            views.push(words[0]);
+            Some(views.len() as u8 - 1)
+        };
+        let known = known(&layout, &args, &[true], &places, read, run, view, None);
+        assert_eq!(known.buffer_word3.len(), 4);
+        assert_eq!(
+            known.buffer_runs,
+            [(places[0], 0), (places[3], 2)],
+            "the raw and the structured V# in one run; the unchecked one asks for none"
+        );
+        assert_eq!(ranges, [(0x1_0010_0000, 256), (0x1_0030_0000, 512), (0x1_0040_0000, 256)]);
+        assert_eq!(known.buffer_views, [(places[3], 0)], "only the 32 FLOAT one by index has a format and stride a view takes");
+        assert_eq!(views, [0x40_0000]);
     }
 
     #[test]
@@ -445,7 +470,7 @@ mod tests {
         let place = |param, offset| BufferPlace { param, offset };
         let places = [place(0, 0x40), place(1, 0x20), place(2, 0), place(3, 0), place(0, 0x80), place(7, 0)];
         let read = |at: u64| (at != 0x2000_008C).then_some(at as u32 ^ 0xFF);
-        let known = known(&layout, &args, &static_tables, &places, read, |_, _| None, None);
+        let known = known(&layout, &args, &static_tables, &places, read, |_, _| None, |_| None, None);
         assert_eq!(
             known.buffer_word3,
             [(place(0, 0x40), 0x2000_00B3)],
@@ -453,7 +478,7 @@ mod tests {
         );
         assert!(known.buffer_runs.is_empty());
         let mut checks = Vec::new();
-        let known = super::known(&layout, &args, &static_tables, &places, read, |_, _| None, Some(&mut checks));
+        let known = super::known(&layout, &args, &static_tables, &places, read, |_, _| None, |_| None, Some(&mut checks));
         assert_eq!(known.buffer_word3, [(place(0, 0x40), 0x2000_00B3), (place(3, 0), 0x2100_00F3)], "a volatile table is read too");
         assert_eq!(checks, [WordCheck { at: 0x2100_0000, words: [0, 0, 0, 0x2100_00F3], whole: false }], "for its submit to check");
         assert!(checks[0].holds(read));

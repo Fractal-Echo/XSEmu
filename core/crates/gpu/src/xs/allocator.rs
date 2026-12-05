@@ -408,7 +408,13 @@ pub struct Allocator {
     /// The descriptors of the UAV clears its lists recorded ([`super::heaps::ClearViews::pair`]) and the host resources
     /// they view, which may be retired before the lists run: given back and let go when the title resets it.
     clears: Mutex<Vec<(u32, ID3D12Resource)>>,
+    /// The typed views its lists' binds read V#s through ([`super::heaps::Bindless::typed_view`]), each made once per
+    /// buffer, first element, count and format: its descriptor and the buffer it views, given back at the reset.
+    views: Mutex<HashMap<ViewKey, (u32, ID3D12Resource)>>,
 }
+
+/// A typed view by what it is: its buffer (by address), first element, elements and DXGI format.
+type ViewKey = (usize, u64, u32, i32);
 
 impl Drop for Allocator {
     fn drop(&mut self) {
@@ -473,9 +479,31 @@ impl Allocator {
 
     fn free_clears(&self) {
         let clears = std::mem::take(&mut *self.clears.lock().unwrap_or_else(|e| e.into_inner()));
-        if !clears.is_empty() {
-            self.device.inner.bindless.free_clears(clears.into_iter().map(|(pair, _)| pair).collect());
+        let views = std::mem::take(&mut *self.views.lock().unwrap_or_else(|e| e.into_inner()));
+        let pairs: Vec<u32> = clears.into_iter().map(|(pair, _)| pair).chain(views.into_values().map(|(pair, _)| pair)).collect();
+        if !pairs.is_empty() {
+            self.device.inner.bindless.free_clears(pairs);
         }
+    }
+
+    /// The `ResourceDescriptorHeap` index of the typed UAV `view` describes, made the first time one of its lists binds
+    /// it since the reset and held until then. `None` when the descriptor pool is full.
+    pub fn typed_view(&self, view: &super::heaps::TypedViewDesc) -> Option<u32> {
+        let _scope = owner_scope(Owner::GpuDescriptors);
+        // SAFETY: a buffer view's description.
+        let b = unsafe { view.desc.Anonymous.Buffer };
+        let key = (windows::core::Interface::as_raw(&view.resource) as usize, b.FirstElement, b.NumElements, view.desc.Format.0);
+        let bindless = &self.device.inner.bindless;
+        let mut views = self.views.lock().unwrap_or_else(|e| e.into_inner());
+        let pair = match views.get(&key) {
+            Some(&(pair, _)) => pair,
+            None => {
+                let pair = bindless.make_typed_view(view)?;
+                views.insert(key, (pair, view.resource.clone()));
+                pair
+            }
+        };
+        Some(pair + bindless.uav_offset)
     }
 
     fn free_loose(&self) {
@@ -501,6 +529,7 @@ impl Allocator {
             blocks: Mutex::default(),
             loose: Mutex::default(),
             clears: Mutex::default(),
+            views: Mutex::default(),
         })
     }
 

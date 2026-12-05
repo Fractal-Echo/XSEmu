@@ -21,6 +21,7 @@ static ASYNC: AtomicBool = AtomicBool::new(false);
 static SKIP: AtomicBool = AtomicBool::new(true);
 static LAZY: AtomicBool = AtomicBool::new(false);
 static SPECIALIZE: AtomicBool = AtomicBool::new(true);
+static TYPED_VIEWS: AtomicBool = AtomicBool::new(false);
 
 /// Builds each pipeline when a draw or dispatch first binds it from now on (`gpu.lazy_pipelines`), or in its creation
 /// call.
@@ -51,6 +52,15 @@ pub fn set_specialize_volatile(on: bool) {
 
 pub fn specializes_volatile() -> bool {
     VOLATILE.load(Ordering::Relaxed)
+}
+
+/// Gives the V#s binds read a typed view where one can stand for them (`gpu.typed_views`).
+pub fn set_typed_views(on: bool) {
+    TYPED_VIEWS.store(on, Ordering::Relaxed);
+}
+
+pub fn typed_views() -> bool {
+    TYPED_VIEWS.load(Ordering::Relaxed)
 }
 
 /// What a pipeline whose programs trace rays is built as while `gpu.raytracing` is off, and what each draw or dispatch

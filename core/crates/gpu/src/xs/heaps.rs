@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
-use xsemu_shader::binding::{Bindings, KnownRun, PLAIN_SAMPLERS, RESOURCE_STRIDE, SAMPLER_STRIDE, TABLES, UavFormats};
+use xsemu_shader::binding::{Bindings, KnownRun, PLAIN_SAMPLERS, RESOURCE_STRIDE, SAMPLER_STRIDE, TABLES, TypedView, UavFormats};
 use xsemu_telemetry::alloc::owner_scope;
 use xsemu_telemetry::ranges::{Span, span};
 use xsemu_telemetry::{Charge, Domain, Owner, charge};
@@ -131,6 +131,9 @@ struct State {
     samplers: Tables,
     directory: Directory,
     dependents: Dependents,
+    /// The host buffer each raw view pair in the directory views (by its read view) and the byte it starts at there:
+    /// what a typed view over a run of it is made on ([`Bindless::typed_view`]).
+    raw: HashMap<u32, (ID3D12Resource, u64)>,
 }
 
 impl State {
@@ -141,12 +144,21 @@ impl State {
     }
 }
 
-/// A known run a recorded draw's or dispatch's `b1` holds ([`KnownRun`]): where its entry sits in upload memory, the
-/// range it covers and what the entry holds now.
+/// A known run a recorded draw's or dispatch's `b1` holds ([`KnownRun`]), or with `view` a typed view made over the
+/// run `run` names ([`TypedView`]): where its entry sits in upload memory, the range it covers and the run it holds now.
 pub struct KnownCheck {
     pub at: usize,
     pub base: u64,
     pub bytes: u64,
+    pub run: KnownRun,
+    pub view: bool,
+}
+
+/// A typed view a bind can read a V# through ([`Bindless::typed_view`]): the UAV's description over `resource`, and the
+/// directory run it was found in.
+pub struct TypedViewDesc {
+    pub resource: ID3D12Resource,
+    pub desc: D3D12_UNORDERED_ACCESS_VIEW_DESC,
     pub run: KnownRun,
 }
 
@@ -329,6 +341,7 @@ impl Bindless {
                 samplers: Tables::default(),
                 directory: Directory::new(BLOCKS),
                 dependents: Dependents::default(),
+                raw: HashMap::new(),
             }),
             _charges: [
                 charge(Owner::GpuDescriptors, Domain::Ram, top_bytes + block_bytes + remap_bytes + resource_remap_bytes),
@@ -509,6 +522,7 @@ impl Bindless {
             let Some(srv) = s.ranges.alloc(2) else {
                 super::activity::raw_views(-(views.0.len() as i64));
                 for v in views.0 {
+                    s.raw.remove(&v);
                     s.give_back(v, 2);
                 }
                 return None;
@@ -516,6 +530,7 @@ impl Bindless {
             views.0.push(srv);
             super::activity::raw_views(1);
             self.raw_views(host, at, len, srv, true);
+            s.raw.insert(srv, (host.clone(), at));
             at += len;
         }
         Some(views)
@@ -525,6 +540,7 @@ impl Bindless {
         let mut s = self.lock();
         super::activity::raw_views(-(views.0.len() as i64));
         for v in views.0 {
+            s.raw.remove(&v);
             s.give_back(v, 2);
         }
     }
@@ -579,6 +595,7 @@ impl Bindless {
             super::activity::raw_views(1);
             let uav = if writable { srv + 1 } else { NONE };
             self.raw_views(host, at, len, srv, writable);
+            s.raw.insert(srv, (host.clone(), at));
             let whole = s.directory.map(address + at, len, srv, uav, 0);
             self.write_pages(&mut s);
             if !whole {
@@ -605,6 +622,7 @@ impl Bindless {
         self.write_pages(&mut s);
         super::activity::raw_views(-(bound.views.len() as i64));
         for v in bound.views {
+            s.raw.remove(&v);
             s.give_back(v, 2);
         }
     }
@@ -1058,6 +1076,17 @@ impl Bindless {
             if now == c.run {
                 continue;
             }
+            if c.view {
+                super::failures::failed(
+                    super::com::E_NOTIMPL,
+                    "ExecuteCommandLists (a typed view of a recorded draw or dispatch is over a run the directory no longer holds: its V# reads null)",
+                    || format!("{:#x}+{:#x}", c.base, c.bytes),
+                );
+                // SAFETY: as below, the typed view's entry.
+                unsafe { (c.at as *mut [u32; 4]).write_unaligned([null.uav, 0, 0, 0]) };
+                c.run = now;
+                continue;
+            }
             if now == null {
                 super::failures::failed(
                     super::com::E_NOTIMPL,
@@ -1071,6 +1100,48 @@ impl Bindless {
             c.run = now;
             super::activity::add(super::activity::Count::KnownRunsRewritten, 1);
         }
+    }
+
+    /// The typed view the V# `words` can be read through now ([`TypedView::range`]): a typed UAV in the DXGI form of its
+    /// format over the host buffer of the directory run that covers its range, from its first record for its records.
+    /// None where no view can stand for it, its range isn't one run, the run can't be written by shaders (a typed view
+    /// is always a UAV, as the run's pages are read through their write view), the host takes no typed UAV of the format
+    /// or doesn't load it through one, or the base isn't on an element of the buffer. Makes nothing: the buffer is the
+    /// run's own, already committed and mapped.
+    pub fn typed_view(&self, words: [u32; 4]) -> Option<TypedViewDesc> {
+        let (base, bytes) = TypedView::range(words)?;
+        let dxgi = crate::formats::dxgi::typed_buffer_format(words[3] >> 12 & 0x7F)?;
+        let element = u64::from(crate::formats::dxgi::format(dxgi)?.bytes);
+        if !(self.uav_formats.typed_uav(dxgi) && self.uav_formats.typed_load(dxgi)) {
+            return None;
+        }
+        let s = self.lock();
+        let (srv, uav, delta) = s.directory.run_covering(base, bytes)?;
+        let (resource, first) = s.raw.get(&srv).filter(|_| uav != NONE)?;
+        let byte = first + u64::from((base as u32).wrapping_add(delta));
+        let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(dxgi as i32),
+            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_UAV { FirstElement: byte / element, NumElements: (bytes / element) as u32, ..Default::default() },
+            },
+        };
+        byte.is_multiple_of(element).then(|| TypedViewDesc {
+            resource: resource.clone(),
+            desc,
+            run: KnownRun { srv, uav, delta, reserved: 0 },
+        })
+    }
+
+    /// Makes `view` in a descriptor of its own from the pool: its index, whose write twin is the UAV, which the caller
+    /// holds until the GPU is done with the lists that bind it and gives back with [`Bindless::free_clears`]. `None`
+    /// when the pool is full.
+    pub fn make_typed_view(&self, view: &TypedViewDesc) -> Option<u32> {
+        let pair = self.lock().ranges.alloc(1)?;
+        // SAFETY: a typed view inside the live buffer the directory run views, which allows unordered access; the
+        // handle is the view's own, in our heap.
+        unsafe { self.device.CreateUnorderedAccessView(&view.resource, None, Some(&view.desc), self.cpu_handle(pair + self.uav_offset)) };
+        Some(pair)
     }
 
     /// [`Directory::run_covering`] on the directory as it is now.
