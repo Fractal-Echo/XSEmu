@@ -214,7 +214,7 @@ fn main_loop(
             }
             xsemu_gpu::xs::compile::set_async(store.get(store.key::<bool>("gpu.async_pipelines").map_err(invalid)?));
             xsemu_gpu::xs::compile::set_skip(store.get(store.key::<bool>("gpu.skip_compiling").map_err(invalid)?));
-            xsemu_gpu::xs::compile::set_wait_compute(store.get(store.key::<bool>("gpu.wait_for_compute").map_err(invalid)?));
+            xsemu_gpu::xs::compile::set_compute_first(store.get(store.key::<bool>("gpu.compute_first").map_err(invalid)?));
             xsemu_gpu::xs::compile::set_lazy(store.get(store.key::<bool>("gpu.lazy_pipelines").map_err(invalid)?));
             xsemu_gpu::xs::compile::set_specialize(store.get(store.key::<bool>("gpu.specialize_buffers").map_err(invalid)?));
             xsemu_gpu::xs::binder::set_spill(store.get(store.key::<bool>("gpu.spill_user_data").map_err(invalid)?));

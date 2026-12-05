@@ -337,9 +337,10 @@ impl PipelineState {
         self.named.get_or_init(|| named)
     }
 
-    /// Whether a bind waits for its build under [`compile::skips`]: a compute pipeline's under [`compile::waits_compute`].
-    fn waits(&self) -> bool {
-        compile::waits_compute() && matches!(self.recipe, Some(Recipe::Compute { .. }))
+    /// How much a bind needs its build while it is made: first of all a compute pipeline's under
+    /// [`compile::compute_first`].
+    fn need(&self) -> Need {
+        if compile::compute_first() && matches!(self.recipe, Some(Recipe::Compute { .. })) { Need::Blocking } else { Need::Bound }
     }
 
     /// Whether one of its programs traces rays, or comes from the acceleration-structure builder, worked out once each.
@@ -388,9 +389,9 @@ impl PipelineState {
             Some(shape) => self.variant(shape),
             None => self.generic(),
         };
-        let wait = self.waits();
-        let built = ready(built, wait)?.as_ref().map_err(|(hr, why)| (*hr, why.clone()))?;
-        let host = ready(&built.host, wait)?.as_ref().map_err(|(hr, why)| (*hr, format!("the pipeline's compile failed: {why}")))?;
+        let need = self.need();
+        let built = ready(built, need)?.as_ref().map_err(|(hr, why)| (*hr, why.clone()))?;
+        let host = ready(&built.host, need)?.as_ref().map_err(|(hr, why)| (*hr, format!("the pipeline's compile failed: {why}")))?;
         Ok((&built.programs, host))
     }
 
@@ -401,7 +402,7 @@ impl PipelineState {
         let Some(recipe) = self.recipe.as_ref().filter(|_| self.specialize) else { return Ok(None) };
         let mut shape = Vec::new();
         for s in recipe.programs() {
-            let found = ready(s.places(), self.waits())?;
+            let found = ready(s.places(), self.need())?;
             if found.rays && !self.device.inner.raytracing {
                 return Ok(None);
             }
@@ -476,11 +477,11 @@ fn rays_off() {
 
 /// `pending`'s value: now under [`compile::skips`] or `Err` with [`compile::COMPILING`], counted, while it is made;
 /// else, or when the bind `wait`s, once it is made.
-fn ready<T: Send + Sync + 'static>(pending: &Pending<T>, wait: bool) -> Result<&T, Refusal> {
-    if wait || !compile::skips() {
+fn ready<T: Send + Sync + 'static>(pending: &Pending<T>, need: Need) -> Result<&T, Refusal> {
+    if !compile::skips() {
         return Ok(pending.get());
     }
-    pending.try_get().ok_or_else(|| {
+    pending.try_get_as(need).ok_or_else(|| {
         STATS.skipped.fetch_add(1, Ordering::Relaxed);
         super::activity::add(super::activity::Count::SkippedCompiling, 1);
         (compile::COMPILING, "its pipeline is still compiling".to_string())

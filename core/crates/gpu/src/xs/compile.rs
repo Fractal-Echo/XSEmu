@@ -19,7 +19,7 @@ use super::pipeline_stats::STATS;
 
 static ASYNC: AtomicBool = AtomicBool::new(false);
 static SKIP: AtomicBool = AtomicBool::new(true);
-static WAIT_COMPUTE: AtomicBool = AtomicBool::new(false);
+static COMPUTE_FIRST: AtomicBool = AtomicBool::new(false);
 static LAZY: AtomicBool = AtomicBool::new(false);
 static SPECIALIZE: AtomicBool = AtomicBool::new(true);
 
@@ -61,15 +61,15 @@ pub fn skips() -> bool {
     SKIP.load(Ordering::Relaxed)
 }
 
-/// Under [`skips`], dispatches still wait for their pipeline from now on (`gpu.wait_for_compute`), its compile going
-/// first: a skipped dispatch loses what later work in the submit reads (records, counters, indirect arguments), a
+/// Under [`skips`], a dispatch's pipeline still compiling goes ahead of every other compile from now on
+/// (`gpu.compute_first`): a skipped dispatch loses what later work reads (records, counters, indirect arguments), a
 /// skipped draw only pixels.
-pub fn set_wait_compute(on: bool) {
-    WAIT_COMPUTE.store(on, Ordering::Relaxed);
+pub fn set_compute_first(on: bool) {
+    COMPUTE_FIRST.store(on, Ordering::Relaxed);
 }
 
-pub fn waits_compute() -> bool {
-    WAIT_COMPUTE.load(Ordering::Relaxed)
+pub fn compute_first() -> bool {
+    COMPUTE_FIRST.load(Ordering::Relaxed)
 }
 
 /// Compiles on the pool from now on, or in each creation call.
@@ -165,9 +165,13 @@ impl<T: Send + Sync + 'static> Pending<T> {
     /// The value once it's made, without waiting. While it isn't, its job goes ahead of the ones made ahead: a draw
     /// or dispatch bound it.
     pub fn try_get(&self) -> Option<&T> {
+        self.try_get_as(Need::Bound)
+    }
+    /// The value once it's made, without waiting; while it isn't, its job is needed as `need`.
+    pub fn try_get_as(&self, need: Need) -> Option<&T> {
         let value = self.0.value.get();
         if value.is_none() {
-            self.need(Need::Bound);
+            self.need(need);
         }
         value
     }

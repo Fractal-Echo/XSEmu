@@ -131,10 +131,10 @@ pub const SETTINGS: &[Def] = &[
         apply: Apply::Restart,
     },
     Def {
-        id: "gpu.wait_for_compute",
+        id: "gpu.compute_first",
         group: "GPU",
-        label: "Dispatches wait for their pipeline",
-        help: "Under gpu.skip_compiling, a dispatch whose pipeline is still compiling waits for it, its compile going first, while draws are still skipped: a skipped dispatch loses the records, counters and indirect arguments later work reads, a skipped draw only pixels.",
+        label: "Dispatches' pipelines compile first",
+        help: "Under gpu.skip_compiling, a pipeline a dispatch is skipped for goes ahead of every other compile: a skipped dispatch loses the records, counters and indirect arguments later work reads, a skipped draw only pixels.",
         kind: Kind::Bool { default: false },
         apply: Apply::Restart,
     },
