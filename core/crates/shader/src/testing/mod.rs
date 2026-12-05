@@ -112,13 +112,32 @@ pub(crate) fn tally_kinds(m: &crate::dxil::Module, body: &crate::dxil::module::B
         *k.entry(format!("{when}{name}")).or_default() += 1;
     }
     *k.entry(format!("{when}blocks")).or_default() += body.blocks.len() as u64;
+    if when.is_empty() {
+        let ranges = std::mem::take(&mut *RANGES.lock().unwrap_or_else(|e| e.into_inner()));
+        let mut live: Vec<u32> = body.blocks.iter().flatten().map(|id| id.0).collect();
+        live.sort_unstable();
+        let mut post: std::collections::BTreeMap<&'static str, u64> = std::collections::BTreeMap::new();
+        let mut attributed = 0u64;
+        for (a, b, name) in ranges {
+            let n = (live.partition_point(|&x| x < b) - live.partition_point(|&x| x < a)) as u64;
+            *post.entry(name).or_default() += n;
+            attributed += n;
+        }
+        for (name, n) in post {
+            *k.entry(format!("post op {name}")).or_default() += n;
+        }
+        *k.entry("post op (none: phis, prologue, glue)".to_string()).or_default() += live.len() as u64 - attributed;
+    }
 }
 
 pub(crate) static INSTANCES: std::sync::Mutex<Vec<(String, u64)>> = std::sync::Mutex::new(Vec::new());
 
 pub(crate) static NOTE: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
 
+pub(crate) static RANGES: std::sync::Mutex<Vec<(u32, u32, &'static str)>> = std::sync::Mutex::new(Vec::new());
+
 pub fn take_instances() -> Vec<(String, u64)> {
+    RANGES.lock().unwrap_or_else(|e| e.into_inner()).clear();
     std::mem::take(&mut *INSTANCES.lock().unwrap_or_else(|e| e.into_inner()))
 }
 

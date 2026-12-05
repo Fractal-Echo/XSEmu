@@ -529,6 +529,10 @@ impl Builder<'_> {
         self.func
     }
 
+    pub fn next_inst(&self) -> u32 {
+        self.body.insts.len() as u32
+    }
+
     /// Instructions the function holds so far.
     pub fn emitted(&self) -> usize {
         self.body.blocks.iter().map(Vec::len).sum()

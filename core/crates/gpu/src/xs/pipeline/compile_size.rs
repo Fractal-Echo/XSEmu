@@ -3,7 +3,6 @@
 
 use crate::xs::capture::Pipeline;
 use crate::xs::serialized;
-use xsemu_shader::translate::Known;
 
 #[test]
 #[ignore = "a scratch lever"]
@@ -26,13 +25,7 @@ fn compile_size() {
         let _ = xsemu_shader::testing::take_kinds();
         let _ = xsemu_shader::testing::take_instances();
         let place = &mut |_: &[u32; 4]| Some(0u32);
-        let t = xsemu_shader::cache::translate(
-            &native,
-            None,
-            &[],
-            place,
-            &Known { images_apart: std::env::var_os("XSEMU_COMPILE_APART").is_some(), ..Known::default() },
-        );
+        let t = xsemu_shader::cache::translate(&native, None, &[], place, &super::compile_cost::known(&native));
         xsemu_shader::testing::set_op_costs(false);
         let ops = xsemu_shader::testing::take_op_costs();
         let kinds = xsemu_shader::testing::take_kinds();
@@ -65,7 +58,10 @@ fn compile_size() {
             for (op, c, i) in ops.iter().take(15) {
                 println!("  op {op}: {c} x, {i} insts ({:.1}/op)", *i as f64 / (*c).max(1) as f64);
             }
-            for (k, c) in kinds.iter().filter(|k| !k.0.starts_with("pre ")).take(25) {
+            for (k, c) in kinds.iter().filter(|k| k.0.starts_with("post op")).take(25) {
+                println!("  {k}: {c}");
+            }
+            for (k, c) in kinds.iter().filter(|k| !k.0.starts_with("pre ") && !k.0.starts_with("post op")).take(25) {
                 println!("  kind {k}: {c}");
             }
             for (k, c) in kinds.iter().filter(|k| k.0.starts_with("pre ")).take(12) {

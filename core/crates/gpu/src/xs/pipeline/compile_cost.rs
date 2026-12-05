@@ -39,7 +39,7 @@ fn recipe(stage: Stage, native: xsemu_shader::container::NativeProgram, params: 
 }
 
 /// What the lever's binds read for `native`: `XSEMU_COMPILE_WORD3` at each place its V#s are read from, else nothing.
-fn known(native: &xsemu_shader::container::NativeProgram) -> Known {
+pub(super) fn known(native: &xsemu_shader::container::NativeProgram) -> Known {
     let word3 = std::env::var("XSEMU_COMPILE_WORD3").ok().and_then(|w| u32::from_str_radix(w.trim_start_matches("0x"), 16).ok());
     let images_apart = std::env::var_os("XSEMU_COMPILE_APART").is_some();
     let Some(word3) = word3 else { return Known { images_apart, ..Known::default() } };
