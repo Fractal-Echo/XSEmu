@@ -557,33 +557,6 @@ impl Stream {
         }
     }
 
-    /// The command's frames: its Opus packet decoded, from \`first_frame\` on and at most
-    /// \`frame_count\` of them, or the title's float PCM, interleaved.
-    fn frames<'a>(&'a mut self, connection: &Connection, p: &Process, input: &'a [u8]) -> Result<std::borrow::Cow<'a, [f32]>, i32> {
-        let channels = self.channels;
-        if input.is_empty() {
-            return Ok(Vec::new().into());
-        }
-        let Some(decoder) = &mut self.decoder else {
-            let samples: Vec<f32> = input.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
-            let count = samples.len() / channels;
-            return Ok(if connection.options & DEINTERLEAVED_INPUT != 0 && channels == 2 {
-                (0..count).flat_map(|i| [samples[i], samples[count + i]]).collect()
-            } else {
-                samples[..count * channels].to_vec()
-            }
-            .into());
-        };
-        STATS.packets.fetch_add(1, Ordering::Relaxed);
-        let decoded = decoder.decode(input, MAX_FRAMES, &mut self.scratch).map_err(|_| {
-            STATS.bad_packets.fetch_add(1, Ordering::Relaxed);
-            BAD_OPUS_PACKET
-        })?;
-        let first = (p.first_frame as usize).min(decoded);
-        let count = (decoded - first).min(p.frame_count as usize);
-        Ok(self.scratch[first * channels..(first + count) * channels].into())
-    }
-
     fn process(&mut self, connection: &Connection, p: &Process, result: &mut ApuResult) {
         (result.input, result.input_length, result.output) = (p.input, p.input_length, p.output);
         let (Some(input), Some(output)) =
@@ -600,8 +573,9 @@ impl Stream {
         // The input is read whole before the output is made: a title may give overlapping ranges.
         // SAFETY: inside the base data, checked above.
         let input = unsafe { std::slice::from_raw_parts(input, p.input_length as usize) };
-        let frames = match self.frames(connection, p, input) {
-            Ok(f) => f.into_owned(),
+        let deinterleaved_input = connection.options & DEINTERLEAVED_INPUT != 0;
+        let frames = match frames(self.decoder.as_mut(), &mut self.scratch, self.channels, deinterleaved_input, p, input) {
+            Ok(f) => f,
             Err(e) => {
                 result.error = e;
                 return;
@@ -621,7 +595,7 @@ impl Stream {
             return;
         };
         let unconverted_before = converter.input.len() / channels;
-        converter.input.extend_from_slice(&frames);
+        converter.input.extend_from_slice(frames);
         let used = converter.run(p.target_pitch, p.pitch_ramp_rate);
         let used_here = used.min(unconverted_before + frames.len() / channels);
 
@@ -638,8 +612,8 @@ impl Stream {
         // A deinterleaved output has its second channel at \`chunk\`.
         let room = output.len() / 4;
         give = give.min(if deinterleaved { room.saturating_sub(chunk).min(chunk) } else { room / channels });
-        let out: Vec<f32> = converter.output.drain(..give * channels).collect();
-        write(output, &out, give, if deinterleaved { Some(chunk) } else { None });
+        write(output, &converter.output[..give * channels], give, if deinterleaved { Some(chunk) } else { None });
+        converter.output.drain(..give * channels);
         STATS.frames.fetch_add(give as u64, Ordering::Relaxed);
         let left = converter.output.len() / channels;
         result.output_frames = give as u32;
@@ -655,6 +629,41 @@ impl Stream {
         let kept = (converter.input.len() / channels) as u64;
         result.state_data = (left as u64).min(0xffff) | (used_here as u64).min(0xffff) << 16 | kept.min(0xffff) << 48;
     }
+}
+
+/// The command's frames, decoded or read into \`scratch\` (so the input is read whole before the
+/// output is made: a title may give overlapping ranges): its Opus packet decoded, from
+/// \`first_frame\` on and at most \`frame_count\` of them, or the title's float PCM, interleaved.
+fn frames<'a>(
+    decoder: Option<&mut OpusDecoder>,
+    scratch: &'a mut Vec<f32>,
+    channels: usize,
+    deinterleaved_input: bool,
+    p: &Process,
+    input: &[u8],
+) -> Result<&'a [f32], i32> {
+    if input.is_empty() {
+        return Ok(&[]);
+    }
+    let Some(decoder) = decoder else {
+        let samples = input.as_chunks::<4>().0;
+        let count = samples.len() / channels;
+        scratch.clear();
+        if deinterleaved_input && channels == 2 {
+            scratch.extend((0..count).flat_map(|i| [f32::from_le_bytes(samples[i]), f32::from_le_bytes(samples[count + i])]));
+        } else {
+            scratch.extend(samples[..count * channels].iter().map(|b| f32::from_le_bytes(*b)));
+        }
+        return Ok(scratch);
+    };
+    STATS.packets.fetch_add(1, Ordering::Relaxed);
+    let decoded = decoder.decode(input, MAX_FRAMES, scratch).map_err(|_| {
+        STATS.bad_packets.fetch_add(1, Ordering::Relaxed);
+        BAD_OPUS_PACKET
+    })?;
+    let first = (p.first_frame as usize).min(decoded);
+    let count = (decoded - first).min(p.frame_count as usize);
+    Ok(&scratch[first * channels..(first + count) * channels])
 }
 
 /// Writes \`count\` interleaved frames as little-endian floats: interleaved, or with the second
@@ -687,13 +696,13 @@ struct Converter {
     input: Vec<f32>,
     pos: f64,
     /// Converted frames not given out yet (interleaved).
-    output: VecDeque<f32>,
+    output: Vec<f32>,
 }
 
 impl Converter {
     fn new(channels: usize, start_pitch: f32) -> Converter {
         let start_pitch = if start_pitch.is_finite() { start_pitch.clamp(*PITCHES.start(), *PITCHES.end()) } else { 1.0 };
-        Converter { channels, start_pitch, pitch: start_pitch, input: Vec::new(), pos: 0.0, output: VecDeque::new() }
+        Converter { channels, start_pitch, pitch: start_pitch, input: Vec::new(), pos: 0.0, output: Vec::new() }
     }
 
     fn reset(&mut self) {
@@ -711,22 +720,59 @@ impl Converter {
             // No ramp: the target from this command's first frame.
             self.pitch = target;
         }
-        while (self.pos as usize) + 1 < frames {
-            let i = self.pos as usize;
-            let t = (self.pos - i as f64) as f32;
-            for c in 0..channels {
-                let (a, b) = (self.input[i * channels + c], self.input[(i + 1) * channels + c]);
-                self.output.push_back(a + (b - a) * t);
-            }
-            self.pos += f64::from(self.pitch);
-            self.pitch = if ramp == 0.0 {
-                target
-            } else if self.pitch < target {
-                (self.pitch + ramp).min(target)
-            } else {
-                (self.pitch - ramp).max(target)
-            };
+        let input = &self.input;
+        let (mut pos, mut pitch) = (self.pos, self.pitch);
+        if (pos as usize) + 1 < frames {
+            let ahead = ((frames - 1) as f64 - pos) / f64::from(pitch.min(target)).max(f64::from(*PITCHES.start()));
+            self.output.reserve((ahead as usize + 2) * channels);
         }
+        let next = |pitch: f32| {
+            if ramp == 0.0 {
+                target
+            } else if pitch < target {
+                (pitch + ramp).min(target)
+            } else {
+                (pitch - ramp).max(target)
+            }
+        };
+        match channels {
+            1 => loop {
+                let i = pos as usize;
+                if i + 1 >= frames {
+                    break;
+                }
+                let t = (pos - i as f64) as f32;
+                let (a, b) = (input[i], input[i + 1]);
+                self.output.push(a + (b - a) * t);
+                pos += f64::from(pitch);
+                pitch = next(pitch);
+            },
+            2 => loop {
+                let i = pos as usize;
+                if i + 1 >= frames {
+                    break;
+                }
+                let t = (pos - i as f64) as f32;
+                let [a0, a1, b0, b1] = input[2 * i..2 * i + 4] else { unreachable!() };
+                self.output.extend_from_slice(&[a0 + (b0 - a0) * t, a1 + (b1 - a1) * t]);
+                pos += f64::from(pitch);
+                pitch = next(pitch);
+            },
+            _ => loop {
+                let i = pos as usize;
+                if i + 1 >= frames {
+                    break;
+                }
+                let t = (pos - i as f64) as f32;
+                for c in 0..channels {
+                    let (a, b) = (input[i * channels + c], input[(i + 1) * channels + c]);
+                    self.output.push(a + (b - a) * t);
+                }
+                pos += f64::from(pitch);
+                pitch = next(pitch);
+            },
+        }
+        (self.pos, self.pitch) = (pos, pitch);
         let used = (self.pos as usize).min(frames);
         self.input.drain(..used * channels);
         self.pos -= used as f64;
@@ -841,6 +887,93 @@ mod tests {
         bytes.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect()
     }
 
+    /// Packets of a busy signal (chords and noise), as an encoder at its defaults makes them.
+    fn busy_packets(channels: usize, count: usize) -> Vec<Vec<u8>> {
+        let mut encoder = OpusEncoder::new(48_000, channels, Application::Audio).unwrap();
+        let mut seed = 0x2545_f491_u32;
+        let mut packet = [0u8; 1500];
+        (0..count)
+            .map(|p| {
+                let pcm: Vec<f32> = (0..960 * channels)
+                    .map(|i| {
+                        seed ^= seed << 13;
+                        seed ^= seed >> 17;
+                        seed ^= seed << 5;
+                        let t = (p * 960 + i / channels) as f32 / 48_000.0;
+                        let c = (i % channels) as f32;
+                        let tones = [220.0, 277.2, 329.6, 659.3, 1318.5]
+                            .iter()
+                            .map(|f| (t * f * (1.0 + c * 0.01) * std::f32::consts::TAU).sin())
+                            .sum::<f32>();
+                        tones * 0.08 + (seed as f32 / u32::MAX as f32 - 0.5) * 0.1
+                    })
+                    .collect();
+                let n = encoder.encode(&pcm, 960, &mut packet).unwrap();
+                packet[..n].to_vec()
+            })
+            .collect()
+    }
+
+    /// Release benchmark of a 20 ms packet: the decoder alone, then the whole command, decoded and
+    /// decoded then converted:
+    /// `cargo test --release -p xsemu-audio opus_throughput -- --ignored --nocapture --test-threads=1`.
+    #[test]
+    #[ignore = "benchmark"]
+    fn opus_throughput() {
+        for channels in [1usize, 2] {
+            let packets = busy_packets(channels, 250);
+            let bytes = packets.iter().map(Vec::len).sum::<usize>() / packets.len();
+            let best = |f: &mut dyn FnMut()| {
+                let mut best = f64::MAX;
+                for _ in 0..20 {
+                    let started = Instant::now();
+                    f();
+                    best = best.min(started.elapsed().as_secs_f64() * 1e6 / packets.len() as f64);
+                }
+                best
+            };
+            let mut decoder = OpusDecoder::new(48_000, channels).unwrap();
+            let mut pcm = vec![0f32; MAX_FRAMES * channels];
+            let alone = best(&mut || {
+                for p in &packets {
+                    std::hint::black_box(decoder.decode(p, MAX_FRAMES, &mut pcm).unwrap());
+                }
+            });
+            let mut whole = Vec::new();
+            for (process_type, chunk, pitch) in [(1, 0, 1.0), (2, 512, 1.0), (2, 512, 0.93)] {
+                let (handle, base) = connect_with(process_type, 1, 4, chunk, 0);
+                let connection = find(handle).unwrap();
+                let kind = if process_type == 1 { Kind::DecodeOpus } else { Kind::DecodeConvertOpus };
+                let mut stream = Stream::new(kind, channels as u32, pitch).unwrap();
+                let input = base;
+                let output = base.wrapping_add(0x1_0000);
+                let mut command = process(0, input, 0, output, 960 * 2 * 8);
+                command.target_pitch = pitch;
+                whole.push(best(&mut || {
+                    for p in &packets {
+                        put(base, 0, p);
+                        command.input_length = p.len() as u32;
+                        let mut result = ApuResult::default();
+                        stream.process(&connection, &command, &mut result);
+                        // Whole outputs taken as a title takes them, with no more input.
+                        let mut drain = command;
+                        drain.input_length = 0;
+                        while result.state & MORE_OUTPUT_AVAILABLE != 0 {
+                            stream.process(&connection, &drain, &mut result);
+                        }
+                        std::hint::black_box(result);
+                    }
+                }));
+                drop(connection);
+                assert_eq!(disconnect(handle), S_OK);
+            }
+            println!(
+                "opus {channels} ch, {bytes} bytes a packet: decoder {alone:.2} us, decode {:.2} us, decode+convert {:.2} us, at pitch 0.93 {:.2} us a packet",
+                whole[0], whole[1], whole[2]
+            );
+        }
+    }
+
     #[test]
     fn layouts_match_the_console() {
         assert_eq!(
@@ -890,7 +1023,7 @@ mod tests {
         let mut c = Converter::new(1, 1.0);
         c.input.extend((0..100).map(|i| i as f32));
         assert_eq!(c.run(1.0, 0.0), 99);
-        assert_eq!(c.output.iter().copied().collect::<Vec<_>>(), (0..99).map(|i| i as f32).collect::<Vec<_>>());
+        assert_eq!(c.output.to_vec(), (0..99).map(|i| i as f32).collect::<Vec<_>>());
         // Pitch 2: every other frame; half as many.
         let mut c = Converter::new(2, 2.0);
         c.input.extend((0..200).flat_map(|i| [i as f32, -(i as f32)]));
@@ -901,7 +1034,7 @@ mod tests {
         let mut c = Converter::new(1, 0.5);
         c.input.extend([0.0, 1.0, 2.0]);
         c.run(0.5, 0.0);
-        assert_eq!(c.output.iter().copied().collect::<Vec<_>>(), [0.0, 0.5, 1.0, 1.5]);
+        assert_eq!(c.output.to_vec(), [0.0, 0.5, 1.0, 1.5]);
         // A ramp moves the pitch by its rate per output frame, up to the target.
         let mut c = Converter::new(1, 1.0);
         c.input.extend(std::iter::repeat_n(0.0, 50));
@@ -915,7 +1048,7 @@ mod tests {
         let mut c = Converter::new(1, 2.0);
         c.input.extend((0..257).map(|i| i as f32));
         c.run(1.0, 0.0);
-        assert_eq!(c.output.iter().copied().collect::<Vec<_>>(), (0..256).map(|i| i as f32).collect::<Vec<_>>());
+        assert_eq!(c.output.to_vec(), (0..256).map(|i| i as f32).collect::<Vec<_>>());
         // Pitches outside 1/8 to 8 are taken to the nearest.
         assert_eq!(Converter::new(1, 20.0).pitch, 8.0);
     }
