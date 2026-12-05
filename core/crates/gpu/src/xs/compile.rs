@@ -9,7 +9,7 @@
 //! ahead, each kind first come first served. Plain Rust.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Instant;
 
@@ -89,14 +89,36 @@ pub struct Pending<T>(Arc<Slot<T>>);
 struct Slot<T> {
     value: OnceLock<T>,
     then: Mutex<Vec<Then<T>>>,
-    /// The most its job has been needed, as a [`Need`]: what it was submitted with, raised by [`Pending::try_get`]
-    /// and [`Pending::get`] while it waits.
+    wanted: Arc<Wanted>,
+}
+
+/// How much a job is wanted, which the pool and the large compiles' memory gate take the most wanted first by.
+struct Wanted {
+    /// The most it has been needed, as a [`Need`]: what it was submitted with, raised by [`Pending::try_get`] and
+    /// [`Pending::get`] while it waits.
     need: AtomicU8,
+    /// The draws and dispatches skipped while it was made ([`Pending::try_get`]).
+    skips: AtomicU64,
+    since: Instant,
+}
+
+/// The time waited that counts as much as one skipped draw or dispatch, so a job nothing skips much still comes up.
+const AGING: std::time::Duration = std::time::Duration::from_millis(100);
+
+impl Wanted {
+    fn new(need: Need) -> Wanted {
+        Wanted { need: AtomicU8::new(need as u8), skips: AtomicU64::new(0), since: Instant::now() }
+    }
+
+    /// How much it is wanted among the jobs needed as much: the draws and dispatches it kept from running, and its age.
+    fn score(&self, now: Instant) -> u64 {
+        self.skips.load(Ordering::Relaxed) + (now.saturating_duration_since(self.since).as_millis() / AGING.as_millis()) as u64
+    }
 }
 
 impl<T> Slot<T> {
     fn new(value: OnceLock<T>, need: Need) -> Self {
-        Slot { value, then: Mutex::new(Vec::new()), need: AtomicU8::new(need as u8) }
+        Slot { value, then: Mutex::new(Vec::new()), wanted: Arc::new(Wanted::new(need)) }
     }
 
     /// The job's name in the pool's queue.
@@ -123,7 +145,7 @@ impl<T: Send + Sync + 'static> Pending<T> {
         let job: Job = {
             let slot = slot.clone();
             Box::new(move || {
-                let _need = Needed::enter(&slot.need);
+                let _need = Needed::enter(&slot.wanted);
                 let _ = slot.value.set(make());
                 let value = slot.value.get().expect("just set");
                 for then in std::mem::take(&mut *slot.then.lock().unwrap_or_else(|e| e.into_inner())) {
@@ -132,7 +154,7 @@ impl<T: Send + Sync + 'static> Pending<T> {
             })
         };
         match pool() {
-            Some(pool) => pool.submit(slot.id(), need, job),
+            Some(pool) => pool.submit(slot.id(), need, slot.wanted.clone(), job),
             None => job(),
         }
         Pending(slot)
@@ -150,19 +172,25 @@ impl<T: Send + Sync + 'static> Pending<T> {
         v
     }
 
-    /// The value once it's made, without waiting. While it isn't, its job goes ahead of the ones made ahead: a draw
-    /// or dispatch bound it.
+    /// The value once it's made, without waiting. While it isn't, its job goes ahead of the ones made ahead and is
+    /// counted as one more draw or dispatch skipped for it: a draw or dispatch bound it.
     pub fn try_get(&self) -> Option<&T> {
         let value = self.0.value.get();
         if value.is_none() {
+            self.0.wanted.skips.fetch_add(1, Ordering::Relaxed);
             self.need(Need::Bound);
         }
         value
     }
 
+    /// The value once it's made, changing nothing about its job.
+    pub fn peek(&self) -> Option<&T> {
+        self.0.value.get()
+    }
+
     /// Moves the job behind the others needed as much, if it is still waiting and was needed less.
     fn need(&self, need: Need) {
-        if self.0.need.fetch_max(need as u8, Ordering::Relaxed) < need as u8
+        if self.0.wanted.need.fetch_max(need as u8, Ordering::Relaxed) < need as u8
             && let Some(pool) = pool()
         {
             pool.promote(self.0.id(), need);
@@ -196,19 +224,35 @@ struct Pool {
 
 #[derive(Default)]
 struct Queue {
-    /// The jobs waiting, each with its slot's id, by [`Need`], each first come first served.
-    jobs: [VecDeque<(usize, Job)>; 3],
+    /// The jobs waiting, each with its slot's id and how much it is wanted, by [`Need`].
+    jobs: [VecDeque<(usize, Arc<Wanted>, Job)>; 3],
     /// Threads running the pool, and how many should: one past it stops after its job.
     threads: usize,
     target: usize,
+    /// Threads lent to the pool for those held in [`admit`] waiting for memory, at most `target`.
+    lent: usize,
     /// Threads started so far, the next one's number.
     started: usize,
 }
 
 impl Queue {
-    /// The most needed job.
+    /// The most needed job: of the jobs bound by draws and dispatches, the one they skipped most for its age
+    /// ([`Wanted::score`]); of the others, the first come.
     fn next(&mut self) -> Option<Job> {
-        self.jobs.iter_mut().rev().find_map(|jobs| jobs.pop_front()).map(|(_, job)| job)
+        let level = self.jobs.iter().rposition(|jobs| !jobs.is_empty())?;
+        let jobs = &mut self.jobs[level];
+        let at = if level == Need::Bound as usize {
+            let now = Instant::now();
+            (0..jobs.len()).max_by_key(|&i| (jobs[i].1.score(now), std::cmp::Reverse(i)))?
+        } else {
+            0
+        };
+        jobs.remove(at).map(|(_, _, job)| job)
+    }
+
+    /// Threads the pool runs now: its size and the threads lent to it.
+    fn wanted_threads(&self) -> usize {
+        self.target + self.lent
     }
 }
 
@@ -221,8 +265,8 @@ impl Pool {
         self.queue.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn submit(&self, id: usize, need: Need, job: Job) {
-        self.lock().jobs[need as usize].push_back((id, job));
+    fn submit(&self, id: usize, need: Need, wanted: Arc<Wanted>, job: Job) {
+        self.lock().jobs[need as usize].push_back((id, wanted, job));
         self.ready.notify_one();
     }
 
@@ -232,7 +276,7 @@ impl Pool {
         let mut q = self.lock();
         let (lower, higher) = q.jobs.split_at_mut(need as usize);
         for jobs in lower {
-            if let Some(i) = jobs.iter().position(|(j, _)| *j == id)
+            if let Some(i) = jobs.iter().position(|(j, ..)| *j == id)
                 && let Some(job) = jobs.remove(i)
             {
                 higher[0].push_back(job);
@@ -248,7 +292,7 @@ impl Pool {
             let job = {
                 let mut q = self.lock();
                 loop {
-                    if q.threads > q.target {
+                    if q.threads > q.wanted_threads() {
                         q.threads -= 1;
                         return;
                     }
@@ -272,7 +316,32 @@ impl Pool {
         let mut q = self.lock();
         q.target = target;
         self.target.store(target, Ordering::Relaxed);
-        while q.threads < q.target {
+        let threads = self.start(q);
+        self.ready.notify_all();
+        threads
+    }
+
+    /// Lends the pool a thread while one of its threads is held waiting for memory, so the jobs behind it still run, or
+    /// takes one back once that thread goes on; at most as many as the pool's size are lent.
+    fn lend(&'static self, more: bool) -> bool {
+        let mut q = self.lock();
+        if more {
+            if q.lent >= q.target {
+                return false;
+            }
+            q.lent += 1;
+            self.start(q);
+        } else {
+            q.lent -= 1;
+            drop(q);
+            self.ready.notify_all();
+        }
+        true
+    }
+
+    /// Starts threads until [`Queue::wanted_threads`] run; how many of the pool's size run.
+    fn start(&'static self, mut q: std::sync::MutexGuard<'_, Queue>) -> usize {
+        while q.threads < q.wanted_threads() {
             let k = q.started;
             q.started += 1;
             match spawn(&format!("gpu.compile-{k}"), Role::ShaderCompile, || self.run()) {
@@ -283,10 +352,7 @@ impl Pool {
                 }
             }
         }
-        let threads = q.threads.min(q.target);
-        drop(q);
-        self.ready.notify_all();
-        threads
+        q.threads.min(q.target)
     }
 }
 
@@ -314,23 +380,24 @@ static HELD: AtomicUsize = AtomicUsize::new(0);
 
 struct Large {
     running: usize,
-    /// Each waiting compile's [`Needed`]: the address of its job's need, 0 for one compiled where it's asked for.
+    /// Each waiting compile's [`Needed`]: the address of how much its job is wanted, 0 for one compiled where it's
+    /// asked for.
     waiting: Vec<usize>,
 }
 
 thread_local! {
-    /// The need of the job this thread runs ([`Needed`]), by address; 0 outside a job.
+    /// How much the job this thread runs is wanted ([`Needed`]), by address; 0 outside a job.
     static NEED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// The job a thread runs, for [`admit`]: its need, as [`Pending::try_get`] and [`Pending::get`] raise it while it
-/// waits.
+/// The job a thread runs, for [`admit`]: how much it is wanted, as [`Pending::try_get`] and [`Pending::get`] raise it
+/// while it waits.
 struct Needed(usize);
 
 impl Needed {
-    /// The thread runs the job whose need is `need` until this is dropped.
-    fn enter(need: &AtomicU8) -> Needed {
-        Needed(NEED.replace(need as *const AtomicU8 as usize))
+    /// The thread runs the job `wanted` this much until this is dropped.
+    fn enter(wanted: &Wanted) -> Needed {
+        Needed(NEED.replace(wanted as *const Wanted as usize))
     }
 }
 
@@ -340,17 +407,19 @@ impl Drop for Needed {
     }
 }
 
-/// The need at `at`, a [`Needed`] address: as much as a blocked draw's where a compile isn't a job's.
-fn need_at(at: usize) -> u8 {
+/// How much the job at `at`, a [`Needed`] address, is wanted: its need and its score; as much as a blocked draw's,
+/// and before any, where a compile isn't a job's.
+fn wanted_at(at: usize, now: Instant) -> (u8, u64) {
     if at == 0 {
-        return Need::Blocking as u8;
+        return (Need::Blocking as u8, u64::MAX);
     }
-    // SAFETY: the need of a job still running: a waiter's job runs until it leaves `Large::waiting`.
-    unsafe { &*(at as *const AtomicU8) }.load(Ordering::Relaxed)
+    // SAFETY: how much a job still running is wanted: a waiter's job runs until it leaves `Large::waiting`.
+    let w = unsafe { &*(at as *const Wanted) };
+    (w.need.load(Ordering::Relaxed), w.score(now))
 }
 
-/// Whether a compile needed as much as `mine` goes before the `waiting` ones: none of them is needed more.
-fn first(mine: u8, mut waiting: impl Iterator<Item = u8>) -> bool {
+/// Whether a compile wanted as much as `mine` goes before the `waiting` ones: none of them is wanted more.
+fn first(mine: (u8, u64), mut waiting: impl Iterator<Item = (u8, u64)>) -> bool {
     waiting.all(|w| w <= mine)
 }
 
@@ -368,7 +437,9 @@ impl Drop for Admitted {
 
 /// Waits until a driver compile of `dxil` bytes may start: a small one at once, a large one ([`LARGE_DXIL`]) while the
 /// PC's available memory, as the sampler last saw it, holds its peak beside the running ones' ([`room`]) and no large
-/// one waiting is needed more ([`first`]), so a draw that comes to wait on a compile held back gets it next.
+/// one waiting is wanted more ([`first`]): a draw that comes to wait on a compile held back gets it next, and the one
+/// skipped most for its age goes before the rest. While a pool thread is held here, the pool is lent another, so
+/// the small compiles behind it still run.
 pub fn admit(dxil: usize) -> Admitted {
     if dxil < LARGE_DXIL {
         return Admitted(false);
@@ -376,13 +447,22 @@ pub fn admit(dxil: usize) -> Admitted {
     let me = NEED.get();
     let mut large = LARGE.lock().unwrap_or_else(|e| e.into_inner());
     large.waiting.push(me);
+    let (mut asked, mut lent) = (false, false);
     loop {
-        let go = first(need_at(me), large.waiting.iter().map(|&w| need_at(w)))
+        let now = Instant::now();
+        let go = first(wanted_at(me, now), large.waiting.iter().map(|&w| wanted_at(w, now)))
             && xsemu_telemetry::sampler::try_latest().is_none_or(|s| s.system.available == 0 || room(s.system.available, large.running));
         if go {
             break;
         }
         HELD.fetch_add(1, Ordering::Relaxed);
+        if !asked && me != 0 {
+            asked = true;
+            drop(large);
+            lent = pool().is_some_and(|p| p.lend(true));
+            large = LARGE.lock().unwrap_or_else(|e| e.into_inner());
+            continue;
+        }
         large = LARGE_ENDED.wait_timeout(large, std::time::Duration::from_millis(100)).unwrap_or_else(|e| e.into_inner()).0;
     }
     let at = large.waiting.iter().position(|&w| w == me).expect("waiting");
@@ -390,6 +470,9 @@ pub fn admit(dxil: usize) -> Admitted {
     large.running += 1;
     drop(large);
     LARGE_ENDED.notify_all();
+    if lent && let Some(p) = pool() {
+        p.lend(false);
+    }
     Admitted(true)
 }
 
@@ -534,26 +617,59 @@ mod tests {
     }
 
     #[test]
-    fn a_large_compile_waits_for_the_waiting_ones_needed_more() {
+    fn a_large_compile_waits_for_the_waiting_ones_wanted_more() {
         let (ahead, bound, blocking) = (Need::Ahead as u8, Need::Bound as u8, Need::Blocking as u8);
-        assert!(first(ahead, [ahead, ahead].into_iter()), "as needed as the rest: any of them");
-        assert!(!first(ahead, [ahead, bound].into_iter()), "one a skipped draw bound goes first");
-        assert!(first(blocking, [ahead, bound, blocking].into_iter()));
+        assert!(first((ahead, 0), [(ahead, 0), (ahead, 0)].into_iter()), "as wanted as the rest: any of them");
+        assert!(!first((ahead, 9), [(ahead, 0), (bound, 0)].into_iter()), "one a skipped draw bound goes first");
+        assert!(!first((bound, 3), [(bound, 5)].into_iter()), "then the one skipped more for its age");
+        assert!(first((blocking, 0), [(ahead, 0), (bound, 99), (blocking, 0)].into_iter()));
     }
 
     #[test]
-    fn a_job_says_its_need_as_it_is_raised_and_a_compile_outside_one_counts_as_blocking() {
-        assert_eq!(need_at(NEED.get()), Need::Blocking as u8);
+    fn a_job_says_how_much_it_is_wanted_as_that_rises_and_a_compile_outside_one_comes_first() {
+        let now = Instant::now();
+        assert_eq!(wanted_at(NEED.get(), now), (Need::Blocking as u8, u64::MAX));
         let (tell, told) = mpsc::channel();
-        let _pending = Pending::make_with(true, Need::Ahead, move || tell.send(need_at(NEED.get())).unwrap());
+        let _pending = Pending::make_with(true, Need::Ahead, move || tell.send(wanted_at(NEED.get(), Instant::now()).0).unwrap());
         assert_eq!(told.recv().unwrap(), Need::Ahead as u8, "nothing waits on it, so it's still needed ahead");
-        let need = AtomicU8::new(Need::Ahead as u8);
-        let entered = Needed::enter(&need);
-        assert_eq!(need_at(NEED.get()), Need::Ahead as u8);
-        need.fetch_max(Need::Bound as u8, Ordering::Relaxed);
-        assert_eq!(need_at(NEED.get()), Need::Bound as u8, "raised while it waits");
+        let wanted = Wanted::new(Need::Ahead);
+        let entered = Needed::enter(&wanted);
+        assert_eq!(wanted_at(NEED.get(), wanted.since).0, Need::Ahead as u8);
+        wanted.need.fetch_max(Need::Bound as u8, Ordering::Relaxed);
+        wanted.skips.fetch_add(7, Ordering::Relaxed);
+        assert_eq!(wanted_at(NEED.get(), wanted.since), (Need::Bound as u8, 7), "raised while it waits");
         drop(entered);
         assert_eq!(NEED.get(), 0, "and none once the job is done");
+    }
+
+    #[test]
+    fn a_job_scores_one_for_each_skip_and_each_tenth_of_a_second_waited() {
+        let wanted = Wanted::new(Need::Bound);
+        wanted.skips.fetch_add(5, Ordering::Relaxed);
+        assert_eq!(wanted.score(wanted.since), 5);
+        assert_eq!(wanted.score(wanted.since + AGING * 30), 35);
+    }
+
+    #[test]
+    fn of_the_bound_jobs_the_one_skipped_most_for_its_age_runs_first() {
+        let mut q = Queue::default();
+        let order = Arc::new(Mutex::new(Vec::new()));
+        for (name, skips) in [("cold", 0u64), ("hot", 50), ("warm", 10)] {
+            let wanted = Arc::new(Wanted::new(Need::Bound));
+            wanted.skips.store(skips, Ordering::Relaxed);
+            let order = order.clone();
+            q.jobs[Need::Bound as usize].push_back((0, wanted, Box::new(move || order.lock().unwrap().push(name))));
+        }
+        let ahead = order.clone();
+        q.jobs[Need::Ahead as usize].push_back((
+            0,
+            Arc::new(Wanted::new(Need::Ahead)),
+            Box::new(move || ahead.lock().unwrap().push("ahead")),
+        ));
+        while let Some(job) = q.next() {
+            job();
+        }
+        assert_eq!(*order.lock().unwrap(), ["hot", "warm", "cold", "ahead"]);
     }
 
     #[test]
@@ -562,7 +678,7 @@ mod tests {
         let ran = Arc::new(Mutex::new(Vec::new()));
         for id in 1..=3 {
             let ran = ran.clone();
-            pool.submit(id, Need::Ahead, Box::new(move || ran.lock().unwrap().push(id)));
+            pool.submit(id, Need::Ahead, Arc::new(Wanted::new(Need::Ahead)), Box::new(move || ran.lock().unwrap().push(id)));
         }
         pool.promote(3, Need::Bound);
         pool.promote(9, Need::Bound);
@@ -577,13 +693,27 @@ mod tests {
         let needs = [(1, Need::Ahead), (2, Need::Bound), (3, Need::Ahead), (4, Need::Bound), (5, Need::Ahead), (6, Need::Blocking)];
         for (id, need) in needs {
             let ran = ran.clone();
-            pool.submit(id, need, Box::new(move || ran.lock().unwrap().push(id)));
+            pool.submit(id, need, Arc::new(Wanted::new(need)), Box::new(move || ran.lock().unwrap().push(id)));
         }
         pool.promote(5, Need::Bound);
         pool.promote(4, Need::Blocking);
         pool.promote(6, Need::Bound);
         drain(&pool);
         assert_eq!(*ran.lock().unwrap(), [6, 4, 2, 5, 1, 3], "a job is never moved down, and each moves behind its peers");
+    }
+
+    #[test]
+    fn a_thread_held_for_memory_is_lent_a_stand_in_that_goes_once_it_is_back() {
+        let pool: &'static Pool = Box::leak(Box::new(Pool::new()));
+        assert_eq!(pool.resize(1), 1);
+        assert!(pool.lend(true));
+        assert_eq!(pool.lock().threads, 2);
+        assert!(!pool.lend(true), "never more lent than the pool's size");
+        assert!(pool.lend(false));
+        while pool.lock().threads > 1 {
+            std::thread::yield_now();
+        }
+        assert_eq!(pool.resize(0), 0);
     }
 
     #[test]
@@ -598,6 +728,7 @@ mod tests {
             pool.submit(
                 id,
                 Need::Ahead,
+                Arc::new(Wanted::new(Need::Ahead)),
                 Box::new(move || {
                     gate.lock().unwrap().recv().unwrap();
                     done.send(()).unwrap();
@@ -634,7 +765,7 @@ mod tests {
             5
         });
         assert_eq!(made.try_get(), None, "still being made");
-        assert_eq!(made.0.need.load(Ordering::Relaxed), Need::Bound as u8, "moved ahead of what was made ahead");
+        assert_eq!(made.0.wanted.need.load(Ordering::Relaxed), Need::Bound as u8, "moved ahead of what was made ahead");
         go.send(()).unwrap();
         while made.try_get().is_none() {
             std::thread::yield_now();

@@ -72,6 +72,9 @@ pub struct PipelineState {
     /// Its builds for the V# words its draws and dispatches bound, one per shape, under `gpu.specialize_buffers`; a bind
     /// of a shape past the last takes `built`.
     variants: [OnceLock<(Shape, Building)>; VARIANTS],
+    /// The binds of each shape with no variant yet, while the generic build is made: a shape gets its variant once
+    /// it is bound [`HOT_BINDS`] times.
+    hits: Mutex<Vec<(Shape, u32)>>,
     /// Whether its binds take the variant for the V# words they bind (`gpu.specialize_buffers` with lazy pipelines).
     specialize: bool,
     /// What it is built from, and what the pipelines derived from it are; `None` only for the tests' pipelines.
@@ -97,6 +100,14 @@ type Building = Pending<Result<Built, Refusal>>;
 
 /// The most shapes one pipeline is built for; a bind of another takes the build that reads each V# as it runs.
 const VARIANTS: usize = 4;
+
+/// The binds of one shape, once the generic build is made, after which the shape gets its own: until then, and while
+/// it is made, its binds take the generic build. A title binds a few thousand pipelines while it loads, each with
+/// shapes of its own; building only the generic one first keeps the compiles a draw is skipped for to one a pipeline.
+const HOT_BINDS: u32 = 64;
+
+/// The most shapes counted for one pipeline before they have a variant.
+const COUNTED_SHAPES: usize = 16;
 
 /// A built pipeline: what its draws and dispatches bind, and its host pipeline.
 pub struct Built {
@@ -302,6 +313,7 @@ impl PipelineState {
             packet: [0; 8],
             built: OnceLock::from(Pending::ready(Ok(built))),
             variants: Default::default(),
+            hits: Mutex::default(),
             specialize: false,
             recipe: None,
             expanded: Expanded::None,
@@ -361,57 +373,80 @@ impl PipelineState {
                 named_when_built(built, &self.name);
             }
         }
-        let built = match self.shape(read)? {
-            Some(shape) => self.variant(shape),
-            None => self.generic(),
-        };
+        let generic = self.generic();
+        let built = self.hot_variant(read, generic).unwrap_or(generic);
         let built = ready(built)?.as_ref().map_err(|(hr, why)| (*hr, why.clone()))?;
         let host = ready(&built.host)?.as_ref().map_err(|(hr, why)| (*hr, format!("the pipeline's compile failed: {why}")))?;
         Ok((&built.programs, host))
     }
 
-    /// What a bind reads for each of the pipeline's programs, under `gpu.specialize_buffers`; `None` where it reads no
-    /// V# word and finds no images apart, or traces rays while `gpu.raytracing` is off. `Err` with [`compile::COMPILING`] while the places are found,
-    /// as [`ready`] says.
-    fn shape(&self, read: &Reads) -> Result<Option<Shape>, Refusal> {
-        let Some(recipe) = self.recipe.as_ref().filter(|_| self.specialize) else { return Ok(None) };
+    /// The variant a bind takes under `gpu.specialize_buffers`: none, so the bind takes the `generic` build, until that
+    /// is made, while the places its programs read V#s from are found, for a bind that reads no V# word and finds no
+    /// images apart, and while the shape's own build is made. A shape gets its build, made after the builds draws are
+    /// skipped for ([`Need::Ahead`]), once it is bound [`HOT_BINDS`] times with the generic build made; at once where the
+    /// generic build was refused, its binds then skipped until it is made.
+    fn hot_variant(&self, read: &Reads, generic: &Building) -> Option<&Building> {
+        let recipe = self.recipe.as_ref().filter(|_| self.specialize)?;
+        let refused = generic.peek()?.is_err();
         let mut shape = Vec::new();
         for s in recipe.programs() {
-            let found = ready(s.places())?;
+            let found = s.places().peek()?;
             if found.rays && !self.device.inner.raytracing {
-                return Ok(None);
+                return None;
             }
             shape.push(read(&s.native.layout, &found.places, &found.pairs));
         }
-        Ok(shape.iter().any(|k| !k.buffer_word3.is_empty() || k.images_apart).then_some(shape))
-    }
-
-    /// The build for `shape`, made the first time a bind reads it; past [`VARIANTS`] shapes, the generic build.
-    fn variant(&self, shape: Shape) -> &Pending<Result<Built, Refusal>> {
+        if !shape.iter().any(|k| !k.buffer_word3.is_empty() || k.images_apart) {
+            return None;
+        }
+        if let Some((_, built)) = self.variants.iter().filter_map(OnceLock::get).find(|(kept, _)| *kept == shape) {
+            return (refused || built.peek().is_some()).then_some(built);
+        }
+        if !refused && !self.hot(&shape) {
+            return None;
+        }
         for slot in &self.variants {
             let (kept, built) = slot.get_or_init(|| {
                 STATS.shapes.fetch_add(1, Ordering::Relaxed);
-                (shape.clone(), self.build_later(shape.clone()))
+                let need = if refused { Need::Bound } else { Need::Ahead };
+                (shape.clone(), self.build_later(shape.clone(), need))
             });
             if *kept == shape {
-                return built;
+                return (refused || built.peek().is_some()).then_some(built);
             }
         }
         STATS.past_shapes.fetch_add(1, Ordering::Relaxed);
-        self.generic()
+        None
+    }
+
+    /// Counts a bind of `shape`, which has no variant yet: whether it has been bound [`HOT_BINDS`] times.
+    fn hot(&self, shape: &Shape) -> bool {
+        let mut hits = self.hits.lock().unwrap_or_else(|e| e.into_inner());
+        match hits.iter_mut().find(|(s, _)| s == shape) {
+            Some((_, n)) => {
+                *n += 1;
+                *n >= HOT_BINDS
+            }
+            None => {
+                if hits.len() < COUNTED_SHAPES {
+                    hits.push((shape.clone(), 1));
+                }
+                false
+            }
+        }
     }
 
     /// The build that reads each V# as it runs: made at creation, or the first time a bind takes it.
     fn generic(&self) -> &Pending<Result<Built, Refusal>> {
-        self.built.get_or_init(|| self.build_later(Vec::new()))
+        self.built.get_or_init(|| self.build_later(Vec::new(), Need::Bound))
     }
 
-    /// The pipeline's build for `shape` as a job on the compile pool, named as the title named the pipeline; a refusal is
-    /// counted and logged once.
-    fn build_later(&self, shape: Shape) -> Pending<Result<Built, Refusal>> {
+    /// The pipeline's build for `shape` as a job on the compile pool, as `need`ed, named as the title named the
+    /// pipeline; a refusal is counted and logged once.
+    fn build_later(&self, shape: Shape, need: Need) -> Pending<Result<Built, Refusal>> {
         let device = self.device.clone();
         let recipe = self.recipe.clone().expect("only the tests' pipelines have no recipe, and they are built");
-        let pending = Pending::make(Need::Bound, move || {
+        let pending = Pending::make(need, move || {
             let _scope = owner_scope(Owner::GpuObjects);
             let built = build(&device, &recipe, false, &shape);
             if let Err((compile::RAYS_OFF, _)) = &built {
@@ -701,6 +736,7 @@ unsafe fn make(
         packet: [0; 8],
         built,
         variants: Default::default(),
+        hits: Mutex::default(),
         specialize: compile::is_lazy() && compile::specializes(),
         recipe: (compile::is_lazy() || matches!(recipe, Recipe::Graphics(_))).then_some(recipe),
         expanded,
