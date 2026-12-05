@@ -41,12 +41,19 @@ pub enum Count {
     /// Draws and dispatches skipped while their pipeline compiles (`gpu.skip_compiling`).
     SkippedCompiling,
     /// Submits that filled placed textures from title memory: the textures filled, the written pages taken, the
-    /// microseconds the submits spent taking those pages, untiling, and in all (logged as milliseconds).
+    /// microseconds the submits spent taking those pages, untiling on the CPU, and in all (logged as milliseconds).
     Filled,
     FillPages,
     FillTakeUs,
     FillUntileUs,
     FillUs,
+    /// Of that time: planning the fills (each texture's subresources, tiles, footprints and GPU source), and making
+    /// the buffers and recording and submitting the fill's list (logged as milliseconds). Then the subresources
+    /// untiled on the GPU (one dispatch each, `gpu.untile_on_gpu`) and on the CPU.
+    FillPlanUs,
+    FillRecordUs,
+    FillGpuUntiles,
+    FillCpuUntiles,
     /// Presses and releases a `--input-script` gave the title.
     ScriptedInput,
     /// The microseconds submits spent bringing the mirrors of shader-visible heaps up to date (logged as
@@ -80,7 +87,7 @@ pub enum Count {
 
 const COUNTS: usize = Count::WritesRefused as usize + 1;
 /// The counters kept in microseconds and logged in milliseconds.
-const MICROS: [Count; 4] = [Count::FillTakeUs, Count::FillUntileUs, Count::FillUs, Count::SyncUs];
+const MICROS: [Count; 6] = [Count::FillTakeUs, Count::FillUntileUs, Count::FillUs, Count::FillPlanUs, Count::FillRecordUs, Count::SyncUs];
 /// The counters kept in nanoseconds and logged in milliseconds.
 const NANOS: [Count; 4] = [Count::SyncWaitNs, Count::LookupNs, Count::ViewNs, Count::BindingWaitNs];
 const NAMES: [&str; COUNTS] = [
@@ -105,6 +112,10 @@ const NAMES: [&str; COUNTS] = [
     "ms taking written pages",
     "ms untiling",
     "ms filling",
+    "ms planning fills",
+    "ms recording fills",
+    "subresources untiled on the GPU",
+    "subresources untiled on the CPU",
     "scripted inputs",
     "ms syncing descriptors",
     "slots remirrored for their resource",
@@ -303,6 +314,7 @@ mod tests {
         assert!(line.contains("submits 30 (40)"), "{line}");
         assert!(line.contains("dispatches dropped 0, mesh draws 0, indirect calls dropped 0, skipped while compiling 0"), "{line}");
         assert!(line.contains("ms filling 4 (5)"), "microseconds logged as milliseconds: {line}");
+        assert!(line.contains("ms filling 4 (5), ms planning fills 0, ms recording fills 0, subresources untiled on the GPU 0"), "{line}");
         assert!(line.ends_with("GPU busy over the last second: direct0 25%"), "{line}");
     }
 }

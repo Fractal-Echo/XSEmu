@@ -5,12 +5,16 @@
 //! an upload buffer and copied into the host texture on the Core's own queue, which every queue's
 //! submits wait for until it's done. The copy starts from the state the title's submitted
 //! transitions left each subresource in ([`Tracked`]) and puts it back. A volume's subresources are its mips, each
-//! untiled slice by slice. Render targets, depth and UAV textures are GPU-only: their pages are never read.
+//! untiled slice by slice. Render targets, depth and UAV textures are GPU-only: their pages are never read. Under
+//! `gpu.untile_on_gpu`, a 2D texture whose bytes one host heap over title memory holds is untiled on the GPU instead,
+//! read in place ([`untile_gpu`](super::untile_gpu)); the CPU untile stays for the rest.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::ffi::c_void;
 use std::ops::Range;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::time::Instant;
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::System::Diagnostics::Debug::ReadProcessMemory;
@@ -22,11 +26,13 @@ use xsemu_telemetry::alloc::owner_scope;
 use xsemu_telemetry::{Charge, Domain, Owner, charge};
 
 use super::com::{ComPtr, E_INVALIDARG, E_NOTIMPL};
+use super::device::Device;
 use super::failures;
-use super::resource::{Resource, console_desc};
+use super::resource::{Chunk, Resource, console_desc};
 use super::states;
 use super::tiles::{Cover, Tiles};
 use super::untile::{self, Rows};
+use super::untile_gpu::{self, Program, Tables};
 use crate::d3d;
 use crate::formats::xg_layout::Surface;
 
@@ -46,7 +52,12 @@ pub fn fillable(desc: &D3D12_RESOURCE_DESC) -> bool {
 
 /// A texture's layout as a number: equal for the same description.
 fn layout(d: &D3D12_RESOURCE_DESC) -> u64 {
-    let fields = [
+    fields(d).iter().fold(0xcbf2_9ce4_8422_2325, |h, &f| (h ^ f).wrapping_mul(0x0100_0000_01b3))
+}
+
+/// The fields of a description that make its layout.
+fn fields(d: &D3D12_RESOURCE_DESC) -> [u64; 11] {
+    [
         d.Dimension.0 as u64,
         d.Alignment,
         d.Width,
@@ -58,8 +69,7 @@ fn layout(d: &D3D12_RESOURCE_DESC) -> u64 {
         u64::from(d.SampleDesc.Quality),
         d.Layout.0 as u64,
         d.Flags.0 as u64,
-    ];
-    fields.iter().fold(0xcbf2_9ce4_8422_2325, |h, &f| (h ^ f).wrapping_mul(0x0100_0000_01b3))
+    ]
 }
 
 /// Whether a texture placed with this console description is filled from its title memory.
@@ -84,6 +94,13 @@ pub struct Tracked {
     /// it can't is still tracked, its fill refused by name at the submit.
     pub fillable: bool,
     states: Mutex<Vec<D3D12_RESOURCE_STATES>>,
+    /// The GPU untile's terms for its description, once a fill has asked; none where the program can't untile it.
+    tables: OnceLock<Option<Arc<Tables>>>,
+    /// The host heap over its title memory the GPU untile last read it through, kept open while it lives so its next
+    /// fill finds it open.
+    chunk: Mutex<Option<Arc<Chunk>>>,
+    /// Its memory is no section's and the host couldn't open it as a heap: it stays on the CPU untile.
+    no_heap: AtomicBool,
 }
 
 impl Tracked {
@@ -105,7 +122,14 @@ impl Tracked {
             xsemu_memory::watch::arm(address, bytes);
         }
         let fillable = bytes != 0 && surface.as_ref().is_some_and(super::untile::supported);
-        Some(Tracked { bytes, fillable, states: Mutex::new(vec![state; subresources as usize]) })
+        Some(Tracked {
+            bytes,
+            fillable,
+            states: Mutex::new(vec![state; subresources as usize]),
+            tables: OnceLock::new(),
+            chunk: Mutex::default(),
+            no_heap: AtomicBool::new(false),
+        })
     }
 
     /// A transition submitted: `subresource`, or every one, is now in `after`.
@@ -147,10 +171,28 @@ struct Flight {
     value: u64,
     _allocator: ID3D12CommandAllocator,
     _list: ID3D12GraphicsCommandList,
-    _upload: ID3D12Resource,
+    _upload: Option<(ID3D12Resource, Charge)>,
+    /// The rows the GPU untiled into, given back to the queue for the next fill once this one is done.
+    scratch: Option<Scratch>,
     /// The textures it writes, alive until it's done even if the title releases them.
     _textures: Vec<ID3D12Resource>,
+    /// The heaps the GPU untile reads and the terms it reads them by.
+    _chunks: Vec<Arc<Chunk>>,
+    _tables: Vec<Arc<Tables>>,
+}
+
+/// A buffer in VRAM the GPU untile writes rows into, copied from into the textures.
+struct Scratch {
+    buffer: ID3D12Resource,
+    bytes: u64,
     _charge: Charge,
+}
+
+/// Where the GPU untile reads a texture: the heap over its title memory, where its bytes start in it, and its terms.
+struct Source {
+    chunk: Arc<Chunk>,
+    into: u64,
+    tables: Arc<Tables>,
 }
 
 struct Host {
@@ -159,6 +201,10 @@ struct Host {
     value: u64,
     flights: Vec<Flight>,
     tiles: Arc<Tiles>,
+    /// The untile program, made at the first fill that asks for it; none when the host refused it.
+    program: Option<Option<Program>>,
+    /// The largest scratch buffer no fill in flight uses.
+    spare: Option<Scratch>,
 }
 
 /// Which subresources of a texture a fill writes.
@@ -191,6 +237,13 @@ pub struct Fills {
     pub tiles: Arc<Tiles>,
     /// Pages written since this device's last submit that another device's submit took from the write watch.
     written: Arc<Mutex<BTreeSet<u64>>>,
+    /// The GPU untile's terms by texture description, shared by the textures alive with it.
+    tables: Mutex<HashMap<[u64; 11], Weak<Tables>>>,
+    /// Tests: this device untiles on the GPU whatever `gpu.untile_on_gpu` says, and counts the subresources it did.
+    #[cfg(test)]
+    pub(super) force_gpu: AtomicBool,
+    #[cfg(test)]
+    pub(super) gpu_untiled: std::sync::atomic::AtomicU64,
 }
 
 impl Default for Fills {
@@ -204,6 +257,11 @@ impl Default for Fills {
             host: Mutex::default(),
             tiles: Arc::default(),
             written,
+            tables: Mutex::default(),
+            #[cfg(test)]
+            force_gpu: AtomicBool::new(false),
+            #[cfg(test)]
+            gpu_untiled: std::sync::atomic::AtomicU64::new(0),
         }
     }
 }
@@ -294,8 +352,9 @@ impl Fills {
     /// since, and retires the fills the GPU is past. Every submit, on any queue, waits for the fills still running: the
     /// fence and value to wait for, or none. The textures are taken under the queue's lock, so a
     /// submit on another queue meanwhile waits for this fill too.
-    pub fn run(&self, device: &ID3D12Device) -> Option<(ID3D12Fence, u64)> {
+    pub fn run(&self, d: &Device) -> Option<(ID3D12Fence, u64)> {
         let _scope = owner_scope(Owner::GpuObjects);
+        let device = &d.gpu.device;
         let mut host = self.host.lock().unwrap_or_else(|e| e.into_inner());
         let started = std::time::Instant::now();
         let fresh = std::mem::take(&mut *self.pending.lock().unwrap_or_else(|e| e.into_inner()));
@@ -342,7 +401,7 @@ impl Fills {
         // SAFETY: a valid fence.
         self.tiles.sweep(unsafe { host.fence.GetCompletedValue() });
         if !due.is_empty() {
-            match host.fill(device, &due, &self.watched) {
+            match host.fill(d, &due, self) {
                 Ok(()) => counted.textures = due.len() as u64,
                 Err(e) => eprintln!("xsemu-core: d3d12_xs: filling placed textures: {e}"),
             }
@@ -382,6 +441,8 @@ impl Host {
                 value: 0,
                 flights: Vec::new(),
                 tiles: tiles.clone(),
+                program: None,
+                spare: None,
             })
         }
     }
@@ -389,32 +450,82 @@ impl Host {
     fn retire(&mut self) {
         // SAFETY: a valid fence.
         let done = unsafe { self.fence.GetCompletedValue() };
-        self.flights.retain(|f| f.value > done);
+        let (done, flying): (Vec<Flight>, Vec<Flight>) = std::mem::take(&mut self.flights).into_iter().partition(|f| f.value <= done);
+        self.flights = flying;
+        for s in done.into_iter().filter_map(|f| f.scratch) {
+            if self.spare.as_ref().is_none_or(|k| k.bytes < s.bytes) {
+                self.spare = Some(s);
+            }
+        }
     }
 
-    /// Untiles `textures` into one upload buffer and copies them into their host textures, the subresources each
-    /// one wants; `watched` says which bytes of theirs newer textures are over.
-    fn fill(
-        &mut self,
-        device: &ID3D12Device,
-        textures: &[(ComPtr<Resource>, Want)],
-        watched: &Mutex<Cover<Pending>>,
-    ) -> windows::core::Result<()> {
+    /// The untile program, made the first time; none when the host refused it (logged once).
+    fn program(&mut self, device: &ID3D12Device) -> Option<Program> {
+        self.program
+            .get_or_insert_with(|| Program::new(device).inspect_err(|e| eprintln!("xsemu-core: d3d12_xs: texture fills: {e}")).ok())
+            .clone()
+    }
+
+    /// A scratch buffer of at least `bytes`: the spare one if it is large enough, else a new one.
+    fn scratch(&mut self, device: &ID3D12Device, bytes: u64) -> windows::core::Result<Scratch> {
+        if let Some(s) = self.spare.take_if(|s| s.bytes >= bytes) {
+            return Ok(s);
+        }
+        let bytes = bytes.next_multiple_of(1 << 20);
+        let desc = D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, ..d3d::buffer_desc(bytes) };
+        let mut buffer: Option<ID3D12Resource> = None;
+        // SAFETY: valid descriptions and out pointer.
+        unsafe {
+            device.CreateCommittedResource(
+                &d3d::heap(D3D12_HEAP_TYPE_DEFAULT),
+                D3D12_HEAP_FLAG_NONE,
+                &desc,
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &mut buffer,
+            )?
+        };
+        let buffer = buffer.ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))?;
+        Ok(Scratch { buffer, bytes, _charge: charge(Owner::GpuStaging, Domain::Vram, bytes) })
+    }
+
+    /// Untiles `textures` and copies them into their host textures, the subresources each one wants: on the GPU those
+    /// [`gpu_source`] finds a heap and terms for, while `gpu.untile_on_gpu` is on, the rest on the CPU through one upload
+    /// buffer; `fills` says which bytes of theirs newer textures are over.
+    fn fill(&mut self, d: &Device, textures: &[(ComPtr<Resource>, Want)], fills: &Fills) -> windows::core::Result<()> {
+        use super::activity::{Count, add};
+        let device = &d.gpu.device;
+        let planning = Instant::now();
+        #[cfg(test)]
+        let on = untile_gpu::on() || fills.force_gpu.load(Ordering::Relaxed);
+        #[cfg(not(test))]
+        let on = untile_gpu::on();
+        let program = if on { self.program(device) } else { None };
         let mut plans = Vec::new();
-        let mut total = 0u64;
+        let (mut cpu_total, mut gpu_total) = (0u64, 0u64);
         for (r, want) in textures {
             let Some(tracked) = &r.inner.fill else { continue };
             let res = &r.inner;
             let covered = |bytes: Range<u64>| {
-                watched.lock().unwrap_or_else(|e| e.into_inner()).covered(res.address, tracked.bytes, res.serial, bytes)
+                fills.watched.lock().unwrap_or_else(|e| e.into_inner()).covered(res.address, tracked.bytes, res.serial, bytes)
             };
-            let Some((surface, footprints, end)) = plan(device, &self.queue, res, want, &covered, total) else { continue };
+            let Some((surface, mut footprints, end)) = plan(device, &self.queue, res, want, &covered, 0) else { continue };
             if footprints.is_empty() {
                 continue;
             }
-            total = end;
-            plans.push((r, tracked.states(), surface, footprints));
+            let source = program
+                .as_ref()
+                .filter(|_| gpu_total + end <= u64::from(u32::MAX))
+                .and_then(|_| gpu_source(d, res, tracked, &surface, &fills.tables));
+            let total = if source.is_some() { &mut gpu_total } else { &mut cpu_total };
+            for (_, f, rows) in &mut footprints {
+                f.Offset += *total;
+                rows.offset += *total as usize;
+            }
+            *total += end;
+            plans.push((r, tracked.states(), surface, footprints, source));
         }
+        add(Count::FillPlanUs, planning.elapsed().as_micros() as u64);
         if plans.is_empty() {
             if self.tiles.pending() {
                 self.value += 1;
@@ -424,49 +535,36 @@ impl Host {
             }
             return Ok(());
         }
-        let upload = d3d::buffer(device, D3D12_HEAP_TYPE_UPLOAD, total, D3D12_RESOURCE_STATE_GENERIC_READ)?;
-        let ram = charge(Owner::GpuStaging, Domain::Ram, total);
-        let mut at: *mut c_void = std::ptr::null_mut();
-        // SAFETY: a new upload buffer, mapped whole.
-        unsafe { upload.Map(0, None, Some(&mut at))? };
-        // SAFETY: the mapping is `total` bytes and nothing else uses it until the copy is recorded.
-        let out = unsafe { std::slice::from_raw_parts_mut(at.cast::<u8>(), total as usize) };
-        #[cfg(test)]
-        between_plan_and_untile(plans.iter().map(|(r, ..)| r.inner.address));
-        let untiling = std::time::Instant::now();
-        for (r, _, surface, footprints) in &plans {
-            let whole = 0..surface.size();
-            let volume = r.inner.desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
-            let spans: Vec<Range<u64>> = footprints
-                .iter()
-                .map(|(_, _, rows)| if volume { None } else { span(surface, rows.slice, rows.mip) }.unwrap_or(whole.clone()))
-                .collect();
-            let copy = readable_spans(r.inner.address, surface.size(), spans);
-            for (_, _, rows) in footprints {
-                if !untile::untile(surface, &copy, rows, out) {
-                    failures::failed(E_INVALIDARG, SITE, || format!("texture at {:#x}, {rows:?}", r.inner.address));
-                }
-            }
-        }
-        super::activity::add(super::activity::Count::FillUntileUs, untiling.elapsed().as_micros() as u64);
-        // SAFETY: as above.
-        unsafe { upload.Unmap(0, None) };
+        let upload = if cpu_total == 0 { None } else { Some(self.untile_on_cpu(device, &plans, cpu_total)?) };
+        let recording = Instant::now();
+        let scratch = if gpu_total == 0 { None } else { Some(self.scratch(device, gpu_total)?) };
         // SAFETY: a valid device; the list records only resources alive until its flight retires.
         let (allocator, list) = unsafe {
             let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
             let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
-            for (r, states, _, footprints) in &plans {
+            if let (Some(program), Some(scratch)) = (&program, &scratch) {
+                let dispatches = untile_on_gpu(&list, program, &scratch.buffer, &plans);
+                add(Count::FillGpuUntiles, dispatches);
+                #[cfg(test)]
+                fills.gpu_untiled.fetch_add(dispatches, Ordering::Relaxed);
+            }
+            for (r, states, _, footprints, source) in &plans {
                 let host = r.inner.host();
                 let subresources: Vec<u32> = footprints.iter().map(|(i, ..)| *i).collect();
                 let to = transitions(host, states, &subresources, true);
                 if !to.is_empty() {
                     list.ResourceBarrier(&to);
                 }
+                let from = match (source, &scratch, &upload) {
+                    (Some(_), Some(s), _) => &s.buffer,
+                    (None, _, Some((u, _))) => u,
+                    _ => continue,
+                };
                 for (i, footprint, _) in footprints {
                     let dst =
                         location(host, D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: *i }, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX);
                     let src = location(
-                        &upload,
+                        from,
                         D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: *footprint },
                         D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
                     );
@@ -484,16 +582,151 @@ impl Host {
             self.tiles.signalled(self.value);
             (allocator, list)
         };
+        add(Count::FillRecordUs, recording.elapsed().as_micros() as u64);
         let textures = plans.iter().map(|(r, ..)| r.inner.host().clone()).collect();
+        let sources = plans.iter().filter_map(|(.., s)| s.as_ref());
         self.flights.push(Flight {
             value: self.value,
             _allocator: allocator,
             _list: list,
             _upload: upload,
+            scratch,
             _textures: textures,
-            _charge: ram,
+            _chunks: sources.clone().map(|s| s.chunk.clone()).collect(),
+            _tables: sources.map(|s| s.tables.clone()).collect(),
         });
         Ok(())
+    }
+
+    /// Untiles the planned textures with no GPU source on the CPU into a new upload buffer of `total` bytes.
+    fn untile_on_cpu(&self, device: &ID3D12Device, plans: &[Planned], total: u64) -> windows::core::Result<(ID3D12Resource, Charge)> {
+        let upload = d3d::buffer(device, D3D12_HEAP_TYPE_UPLOAD, total, D3D12_RESOURCE_STATE_GENERIC_READ)?;
+        let ram = charge(Owner::GpuStaging, Domain::Ram, total);
+        let mut at: *mut c_void = std::ptr::null_mut();
+        // SAFETY: a new upload buffer, mapped whole.
+        unsafe { upload.Map(0, None, Some(&mut at))? };
+        // SAFETY: the mapping is `total` bytes and nothing else uses it until the copy is recorded.
+        let out = unsafe { std::slice::from_raw_parts_mut(at.cast::<u8>(), total as usize) };
+        let on_cpu = || plans.iter().filter(|(.., source)| source.is_none());
+        #[cfg(test)]
+        between_plan_and_untile(on_cpu().map(|(r, ..)| r.inner.address));
+        let untiling = Instant::now();
+        let mut subresources = 0;
+        for (r, _, surface, footprints, _) in on_cpu() {
+            let whole = 0..surface.size();
+            let volume = r.inner.desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+            let spans: Vec<Range<u64>> = footprints
+                .iter()
+                .map(|(_, _, rows)| if volume { None } else { span(surface, rows.slice, rows.mip) }.unwrap_or(whole.clone()))
+                .collect();
+            let copy = readable_spans(r.inner.address, surface.size(), spans);
+            for (_, _, rows) in footprints {
+                if !untile::untile(surface, &copy, rows, out) {
+                    failures::failed(E_INVALIDARG, SITE, || format!("texture at {:#x}, {rows:?}", r.inner.address));
+                }
+            }
+            subresources += footprints.len() as u64;
+        }
+        super::activity::add(super::activity::Count::FillUntileUs, untiling.elapsed().as_micros() as u64);
+        super::activity::add(super::activity::Count::FillCpuUntiles, subresources);
+        // SAFETY: as above.
+        unsafe { upload.Unmap(0, None) };
+        Ok((upload, ram))
+    }
+}
+
+/// A texture a fill copies: its subresources' states, its layout, the footprints of the subresources it copies, and
+/// where the GPU untiles it from (none: on the CPU).
+type Planned<'a> =
+    (&'a ComPtr<Resource>, Vec<D3D12_RESOURCE_STATES>, Surface, Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, Rows)>, Option<Source>);
+
+/// Records the GPU untile of every planned texture with a GPU source into `scratch`, at its footprints, leaving
+/// `scratch` in `COPY_SOURCE`; the dispatches recorded.
+///
+/// # Safety
+///
+/// `list` is recording, and every resource named lives until it has run.
+unsafe fn untile_on_gpu(list: &ID3D12GraphicsCommandList, program: &Program, scratch: &ID3D12Resource, plans: &[Planned]) -> u64 {
+    // SAFETY: the caller's.
+    unsafe {
+        list.ResourceBarrier(&[d3d::transition(scratch, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+        program.bind(list);
+        let linear = scratch.GetGPUVirtualAddress();
+        let mut dispatches = 0;
+        for (r, _, surface, footprints, source) in plans {
+            let Some(s) = source else { continue };
+            let Some(raw) = s.chunk.raw() else { continue };
+            let (tiled, terms) = (raw.GetGPUVirtualAddress() + s.into, s.tables.buffer.GetGPUVirtualAddress());
+            let mips = surface.plane().mip_count();
+            for (_, f, rows) in footprints {
+                let i = (rows.mip + rows.slice * mips) as usize;
+                let made = s.tables.mips.get(i).and_then(|m| {
+                    untile_gpu::dispatch(m, surface.size(), f.Offset, u64::from(f.Footprint.RowPitch), rows.row_bytes as u64, rows.rows)
+                });
+                match made {
+                    Some(d) => {
+                        program.dispatch(list, tiled, terms, linear, &d);
+                        dispatches += 1;
+                    }
+                    None => {
+                        failures::failed(E_INVALIDARG, SITE, || format!("texture at {:#x}: the GPU untile of {rows:?}", r.inner.address));
+                    }
+                }
+            }
+        }
+        list.ResourceBarrier(&[d3d::transition(scratch, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+        dispatches
+    }
+}
+
+/// Where the GPU untile reads `r`, a texture laid out as `surface`: the host heap over its title memory, when one run of
+/// one heap with a buffer over it holds all its bytes (a section's in order, or an allocation's), and the terms of its
+/// description, made once and shared. None when it stays on the CPU.
+fn gpu_source(
+    d: &Device,
+    r: &Resource,
+    tracked: &Tracked,
+    surface: &Surface,
+    shared: &Mutex<HashMap<[u64; 11], Weak<Tables>>>,
+) -> Option<Source> {
+    if r.desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+        return None;
+    }
+    let tables = tracked
+        .tables
+        .get_or_init(|| {
+            let key = fields(&r.desc);
+            let mut shared = shared.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(t) = shared.get(&key).and_then(Weak::upgrade) {
+                return Some(t);
+            }
+            let t = Arc::new(Tables::new(&d.gpu.device, surface)?);
+            if shared.len() >= 64 && shared.len().is_power_of_two() {
+                shared.retain(|_, w| w.strong_count() > 0);
+            }
+            shared.insert(key, Arc::downgrade(&t));
+            Some(t)
+        })
+        .clone()?;
+    let bytes = surface.size();
+    let in_sections = !xsemu_memory::sections::within(r.address, bytes).is_empty();
+    if in_sections && xsemu_memory::sections::backing(r.address, bytes).is_none() {
+        return None;
+    }
+    if !in_sections && tracked.no_heap.load(Ordering::Relaxed) {
+        return None;
+    }
+    match d.chunks.open(&d.gpu.device, &d.bindless, r.address, bytes) {
+        Ok((chunk, into)) if chunk.raw().is_some() => {
+            *tracked.chunk.lock().unwrap_or_else(|e| e.into_inner()) = Some(chunk.clone());
+            Some(Source { chunk, into, tables })
+        }
+        _ => {
+            if !in_sections {
+                tracked.no_heap.store(true, Ordering::Relaxed);
+            }
+            None
+        }
     }
 }
 

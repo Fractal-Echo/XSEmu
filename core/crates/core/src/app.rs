@@ -33,6 +33,7 @@ struct Keys {
     frame_cap: Key<i64>,
     sample_hz: Key<i64>,
     compile_threads: Key<i64>,
+    untile_on_gpu: Key<bool>,
 }
 
 /// Runs the title whose image range `reserved` holds, or the harness when there is none. A title
@@ -154,8 +155,10 @@ fn main_loop(
         frame_cap: store.key("present.frame_cap").map_err(invalid)?,
         sample_hz: store.key("telemetry.sample_hz").map_err(invalid)?,
         compile_threads: store.key("gpu.compile_threads").map_err(invalid)?,
+        untile_on_gpu: store.key("gpu.untile_on_gpu").map_err(invalid)?,
     };
     xsemu_gpu::xs::compile::set_threads(store.get(keys.compile_threads) as usize);
+    xsemu_gpu::xs::untile_gpu::set_on(store.get(keys.untile_on_gpu));
 
     sampler::set_busy_cores(store.get(store.key::<bool>("telemetry.busy_cores").map_err(invalid)?));
     let sample_store = store.clone();
@@ -472,6 +475,7 @@ fn main_loop(
         }
 
         xsemu_gpu::xs::compile::set_threads(store.get(keys.compile_threads) as usize);
+        xsemu_gpu::xs::untile_gpu::set_on(store.get(keys.untile_on_gpu));
         let cap = store.get(keys.frame_cap);
         let refresh_ms = presenter.refresh_hz().map(|hz| 1000.0 / hz);
         let cap_ms: Option<f32> = (cap > 0).then(|| 1000.0 / cap as f32);

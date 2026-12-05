@@ -561,7 +561,7 @@ unsafe extern "system" fn execute_lists(p: This, count: u32, lists: *const *mut 
     super::activity::add(super::activity::Count::Submit, 1);
     super::activity::add(super::activity::Count::SubmittedList, u64::from(count));
     q.device.inner.sync_descriptors();
-    if let Some((fence, value)) = q.device.inner.fills.run(&q.device.inner.gpu.device) {
+    if let Some((fence, value)) = q.device.inner.fills.run(&q.device.inner) {
         q.send(Op::Wait(fence, value));
     }
     // SAFETY: the title's array of `count` list pointers.

@@ -77,6 +77,7 @@ pub mod tiles;
 mod timing;
 pub mod translate;
 pub mod untile;
+pub mod untile_gpu;
 pub mod views;
 
 #[cfg(windows)]

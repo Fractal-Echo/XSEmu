@@ -156,6 +156,14 @@ pub const SETTINGS: &[Def] = &[
         apply: Apply::Restart,
     },
     Def {
+        id: "gpu.untile_on_gpu",
+        group: "GPU",
+        label: "Untile textures on the GPU",
+        help: "A texture filled from title memory is untiled by a compute program reading the title's bytes in place, where one host heap holds them all and it is a 2D colour texture, instead of read and untiled on the title's thread. Volumes and the rest stay on the CPU.",
+        kind: Kind::Bool { default: false },
+        apply: Apply::Live,
+    },
+    Def {
         id: "gpu.spill_user_data",
         group: "GPU",
         label: "Spill compute user data past 16 registers",
