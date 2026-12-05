@@ -62,7 +62,7 @@ pub struct Stats {
 }
 
 /// Diagnostics (a diag branch): peek calls, peek ns, takes, shadow ns, logged ns, re-arm ns, re-armed, logged runs, failed peeks, take total ns.
-pub static DIAG: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+pub static DIAG: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
 
 fn d(i: usize, v: u64) {
     DIAG[i].fetch_add(v, Ordering::Relaxed);
@@ -280,6 +280,7 @@ impl Pages {
         if self.writes.is_empty() {
             return false;
         }
+        d(14, 1);
         let twins = self.twins(at);
         self.writes.values().any(|w| w.contains(&at) || twins.iter().any(|t| w.contains(t)))
     }
@@ -442,7 +443,11 @@ impl Pages {
         let _scope = owner_scope(Owner::CoreHeap);
         let t0 = std::time::Instant::now();
         d(2, 1);
+        DIAG[11].fetch_max(self.pending.len() as u64, Ordering::Relaxed);
+        DIAG[12].fetch_max(self.writes.len() as u64, Ordering::Relaxed);
+        DIAG[13].fetch_max(self.written.len() as u64, Ordering::Relaxed);
         self.settle();
+        d(10, t0.elapsed().as_nanos() as u64);
         let shadows: Vec<u64> = self.written.range(range.clone()).copied().filter(|a| self.pages[a].arms == 0 && !self.held(*a)).collect();
         for at in shadows {
             self.guard(os, at);
