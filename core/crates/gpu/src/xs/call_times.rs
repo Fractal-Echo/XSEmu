@@ -9,6 +9,9 @@ use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use xsemu_telemetry::Owner;
+use xsemu_telemetry::alloc::owner_scope;
+
 static ON: AtomicBool = AtomicBool::new(false);
 /// The host's timestamp ticks a second, from the first timed queue.
 static FREQUENCY: AtomicU64 = AtomicU64::new(0);
@@ -60,11 +63,16 @@ pub struct Sum {
     pub longest_ns: u64,
 }
 
-/// Adds timed calls, as `(call, begin tick, end tick)`.
+/// Adds timed calls, as `(call, begin tick, end tick)`; a pair never written (both 0) is a call
+/// whose list never ran, and isn't counted.
 pub fn add(timed: impl IntoIterator<Item = (Call, u64, u64)>) {
+    let _scope = owner_scope(Owner::GpuObjects);
     let freq = FREQUENCY.load(Ordering::Relaxed).max(1);
     let mut local: BTreeMap<Call, Sum> = BTreeMap::new();
     for (call, begin, end) in timed {
+        if begin == 0 && end == 0 {
+            continue;
+        }
         let ns = (u128::from(end.saturating_sub(begin)) * 1_000_000_000 / u128::from(freq)) as u64;
         let s = local.entry(call).or_default();
         s.calls += 1;
@@ -85,6 +93,7 @@ pub fn add(timed: impl IntoIterator<Item = (Call, u64, u64)>) {
 
 /// The log line for the calls timed since the last one, or None when there were none.
 pub fn take_line() -> Option<String> {
+    let _scope = owner_scope(Owner::GpuObjects);
     let sums = std::mem::take(&mut *SUMS.lock().unwrap_or_else(|e| e.into_inner()));
     line(sums)
 }
@@ -195,14 +204,22 @@ mod host {
         }
 
         /// The title reset the allocator, so the GPU has run its lists: their calls' times go into the sums.
+        /// Each pair is cleared once read, so a call whose list was never submitted reads as unwritten
+        /// instead of an earlier call's time. A list submitted more than once counts its last run.
         pub fn harvest(&mut self) {
             let calls = std::mem::take(&mut self.calls);
             let heaps = &self.heaps;
             super::add(calls.into_iter().enumerate().map(|(n, call)| {
                 let (h, k) = (&heaps[n / PER_HEAP as usize], n % PER_HEAP as usize);
-                // SAFETY: the call's two resolved timestamps, written once its list ran.
-                let (b, e) = unsafe { (h.mapped.add(k * 2).read_volatile(), h.mapped.add(k * 2 + 1).read_volatile()) };
-                (call, b, e)
+                // SAFETY: the call's two resolved timestamps in the mapped buffer, which the GPU is done with
+                // at the reset; the CPU may write a readback heap's mapping.
+                unsafe {
+                    let at = h.mapped.add(k * 2).cast_mut();
+                    let (b, e) = (at.read_volatile(), at.add(1).read_volatile());
+                    at.write_volatile(0);
+                    at.add(1).write_volatile(0);
+                    (call, b, e)
+                }
             }));
         }
     }
@@ -224,6 +241,12 @@ mod tests {
             l,
             "42 calls timed, 504.0 ms on the GPU; most: dispatch 0x1000 x2 500.0 ms (longest 300.0 ms); draw 0x2000+0x3000 x40 4.0 ms (longest 0.2 ms)"
         );
+    }
+
+    #[test]
+    fn a_pair_never_written_is_not_counted() {
+        add([(Call::new(Kind::Dispatch, [0x1000]), 0, 0)]);
+        assert_eq!(take_line(), None);
     }
 
     #[test]
