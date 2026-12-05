@@ -67,6 +67,14 @@ pub const SETTINGS: &[Def] = &[
         apply: Apply::Restart,
     },
     Def {
+        id: "gpu.slow_compiles",
+        group: "GPU",
+        label: "Log slow pipeline compiles",
+        help: "Diagnostics: log each driver compile of a pipeline that takes at least this many seconds, with its programs as gpu.time_calls names them, each one's DXIL size and VGPRs, and the buffer words it was built for. 0 is off.",
+        kind: Kind::Int { min: 0, max: 3600, default: 0, unit: "s" },
+        apply: Apply::Restart,
+    },
+    Def {
         id: "gpu.probe",
         group: "GPU",
         label: "Watch one dword of title memory",
@@ -128,6 +136,14 @@ pub const SETTINGS: &[Def] = &[
         label: "Skip draws while pipelines compile",
         help: "A draw or dispatch whose pipeline's background compile is still running is skipped and counted, so a slow driver compile never stops the title's frames. Off, it waits for the compile.",
         kind: Kind::Bool { default: true },
+        apply: Apply::Restart,
+    },
+    Def {
+        id: "gpu.queued_remaps",
+        group: "GPU",
+        label: "Page remaps return once queued",
+        help: "A queue's CopyPageMappingsX, CopyPageMappingsBatchX and ClearPageMappingsX return once their records are checked and queued, and are applied when the queue reaches them, its later signals and presents waiting for them; a refusal is logged then. Off, the call returns once the pages are remapped.",
+        kind: Kind::Bool { default: false },
         apply: Apply::Restart,
     },
     Def {

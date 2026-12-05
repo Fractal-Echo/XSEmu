@@ -621,7 +621,7 @@ QStringList DevLever::states()
         QStringLiteral("details-runs-with-kelvaroq"),
         QStringLiteral("details-runs-with-picker"), QStringLiteral("details-run-profile"), QStringLiteral("details-artwork"), QStringLiteral("details-artwork-match"),
         QStringLiteral("details-runs-with-dexnom"),
-        QStringLiteral("warmup-runner"), QStringLiteral("warmup-custom-runner"), QStringLiteral("warmup-unsupported"), QStringLiteral("details-precache-unsupported"), QStringLiteral("library-runner-own-window"), QStringLiteral("library-runner-floating-bar"),
+        QStringLiteral("warmup-runner"), QStringLiteral("warmup-runner-behind-pin"), QStringLiteral("warmup-custom-runner"), QStringLiteral("warmup-unsupported"), QStringLiteral("details-precache-unsupported"), QStringLiteral("library-runner-own-window"), QStringLiteral("library-runner-floating-bar"),
         QStringLiteral("warmup-runner-picker"), QStringLiteral("details-runs-with-victory"),
         QStringLiteral("details-overrides-runner"), QStringLiteral("details-overrides-core"), QStringLiteral("details-overrides-core-first"),
         QStringLiteral("share-settings"), QStringLiteral("share-defaults"), QStringLiteral("import-preview"), QStringLiteral("import-error"),
@@ -901,8 +901,31 @@ void DevLever::apply(const Options& o, Services& s, MainWindow& w)
     }
     else if (st.startsWith(QLatin1String("warmup"))) {
         w.showPage(Page::Warmup);
+        // the page renders the game its own list is on: select the same one, and move off it first
+        // because selecting the row it is already on emits nothing
+        const auto pickSignal = [&w, &signal] {
+            for (QWidget* child : w.findChildren<QWidget*>()) {
+                if (QByteArray(child->metaObject()->className()) != "WarmupPage")
+                    continue;
+                if (auto* gamePicker = child->findChild<QComboBox*>()) {
+                    const int row = gamePicker->findData(signal.titleId());
+                    if (row >= 0) {
+                        if (gamePicker->currentIndex() == row && gamePicker->count() > 1)
+                            gamePicker->setCurrentIndex(row == 0 ? 1 : 0);
+                        gamePicker->setCurrentIndex(row);
+                    }
+                }
+                break;
+            }
+        };
         if (st == QLatin1String("warmup-runner"))
             s.settings.setGameOverride(signal.titleId(), QStringLiteral("runner"), QStringLiteral("kelvaroq"));
+        if (st == QLatin1String("warmup-runner-behind-pin")) {
+            // a copy installed before the catalog's pin moved on: the page names the copy that runs
+            seedRunner(QStringLiteral("kelvaroq"), QStringLiteral("v0.1.9"), 6 * 24 * 3600);
+            s.settings.setGameOverride(signal.titleId(), QStringLiteral("runner"), QStringLiteral("kelvaroq"));
+            pickSignal();
+        }
         if (st == QLatin1String("warmup-custom-runner")) {
             // a user-added VIctory fork, installed: its pre-cache steps come from the source-build spec
             const QJsonObject source{{QStringLiteral("commit"), QStringLiteral("64bd58f5fb794216894bc0e33e03a3a64d19c347")},
@@ -929,37 +952,11 @@ void DevLever::apply(const Options& o, Services& s, MainWindow& w)
                 s.runners.simulateForScreenshot(spec->id, installed);
                 s.settings.setGameOverride(signal.titleId(), QStringLiteral("runner"), spec->id);
             }
-            for (QWidget* child : w.findChildren<QWidget*>()) {
-                if (QByteArray(child->metaObject()->className()) != "WarmupPage")
-                    continue;
-                if (auto* gamePicker = child->findChild<QComboBox*>()) {
-                    const int row = gamePicker->findData(signal.titleId());
-                    if (row >= 0) {
-                        if (gamePicker->currentIndex() == row && gamePicker->count() > 1)
-                            gamePicker->setCurrentIndex(row == 0 ? 1 : 0);
-                        gamePicker->setCurrentIndex(row);
-                    }
-                }
-                break;
-            }
+            pickSignal();
         }
         if (st == QLatin1String("warmup-unsupported")) {
             s.settings.setGameOverride(signal.titleId(), QStringLiteral("runner"), QStringLiteral("percyscarlett"));
-            // the page renders the game its own list is on: select the same one, and move off it first
-            // because selecting the row it is already on emits nothing
-            for (QWidget* child : w.findChildren<QWidget*>()) {
-                if (QByteArray(child->metaObject()->className()) != "WarmupPage")
-                    continue;
-                if (auto* gamePicker = child->findChild<QComboBox*>()) {
-                    const int row = gamePicker->findData(signal.titleId());
-                    if (row >= 0) {
-                        if (gamePicker->currentIndex() == row && gamePicker->count() > 1)
-                            gamePicker->setCurrentIndex(row == 0 ? 1 : 0);
-                        gamePicker->setCurrentIndex(row);
-                    }
-                }
-                break;
-            }
+            pickSignal();
         }
         if (st == QLatin1String("warmup-running"))
             s.warmup.simulateForScreenshot(WarmupController::State::Running, signal, runningProgress());
@@ -1526,7 +1523,7 @@ void DevLever::apply(const Options& o, Services& s, MainWindow& w)
             QTimer::singleShot(500, bar, [bar, path = o.grab] { grabAndQuit(*bar, path); });
         return;
     }
-    if (st == QLatin1String("warmup-runner")) {
+    if (st == QLatin1String("warmup-runner") || st == QLatin1String("warmup-runner-behind-pin")) {
         // the real pre-cache: fake-xsemu stands in for Kelvaroq's precompile (check, then build)
         QString error;
         if (!s.warmup.start(false, signal, &error))

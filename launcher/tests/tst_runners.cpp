@@ -65,6 +65,7 @@ private slots:
     void curatedList();
     void precacheCapability();
     void percyScarlett();
+    void larpLaunchesAsItsRelease();
     void mandyAndVictoryLite();
     void foxhound();
     void whiplash();
@@ -410,6 +411,38 @@ void TestRunners::percyScarlett()
     QCOMPARE(changed.value(QStringLiteral("VICTORY_TEXTURE_BUDGET_MB")), QStringLiteral("8192"));
     QCOMPARE(p->runArguments(tokens, {{QStringLiteral("levelsOnDemand"), false}}, {{QStringLiteral("textureBudget"), QStringLiteral("8192")}}),
              RunnerSpec::expand(p->launchArgs, tokens));
+}
+
+// larp starts the way its author's release does (its launch.ps1): only its own LARP_* variables, a
+// Series S named, the stream budget before "--" (a switch listed ahead of Skip intro videos, so every
+// launcher puts it there), and the title's own -skipToIIS after it, last.
+void TestRunners::larpLaunchesAsItsRelease()
+{
+    const RunnerSpec* l = Runners::find(QStringLiteral("larp"));
+    QVERIFY(l);
+    QCOMPARE(l->executable, QStringLiteral("bin/larp.exe")); // the release package as its author ships it
+    const QString exe = QDir::toNativeSeparators(QStringLiteral("/g/Game.exe"));
+    const auto lockhart = l->tokens(QStringLiteral("/g"), QStringLiteral("/g/Game.exe"), QStringLiteral("T"), QStringLiteral("lockhart"), 0);
+    const auto anaconda = l->tokens(QStringLiteral("/g"), QStringLiteral("/g/Game.exe"), QStringLiteral("T"), QStringLiteral("anaconda"), 0);
+    const QStringList start{QStringLiteral("run"), exe, QStringLiteral("--execute"), QStringLiteral("--console")};
+    QCOMPARE(l->runArguments(lockhart, {{QStringLiteral("streamBudget"), true}}, {}),
+             (start + QStringList{QStringLiteral("series-s"), QStringLiteral("--stream-budget"), QStringLiteral("2000"), QStringLiteral("--"), QStringLiteral("-skipToIIS")}));
+    QCOMPARE(l->runArguments(anaconda, {{QStringLiteral("skipIntro"), false}}, {}), (start + QStringList{QStringLiteral("series-x")}));
+
+    qputenv("LARP_SHADER_REPLACE", "C:/elsewhere");
+    qputenv("LARP_FRAME_RATE", "30");
+    const QProcessEnvironment defaults = l->processEnvironment(lockhart, {}, false);
+    const QProcessEnvironment thirty = l->processEnvironment(lockhart, {}, false, {{QStringLiteral("frameRate"), QStringLiteral("30")}});
+    qunsetenv("LARP_SHADER_REPLACE");
+    qunsetenv("LARP_FRAME_RATE");
+    QStringList larp;
+    for (const QString& name : defaults.keys())
+        if (name.startsWith(QLatin1String("LARP_")))
+            larp << name;
+    larp.sort();
+    QCOMPARE(larp, (QStringList{QStringLiteral("LARP_CACHE_DIR"), QStringLiteral("LARP_DATA_DIR"), QStringLiteral("LARP_DLSS_PATH"), QStringLiteral("LARP_FRAME_RATE"), QStringLiteral("LARP_FSR_PATH")}));
+    QCOMPARE(defaults.value(QStringLiteral("LARP_FRAME_RATE")), QStringLiteral("60"));
+    QCOMPARE(thirty.value(QStringLiteral("LARP_FRAME_RATE")), QStringLiteral("30"));
 }
 
 // Mandy and VIctory-LITE: neither publishes a release, so both are pinned commits built on this PC,

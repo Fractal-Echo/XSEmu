@@ -84,7 +84,10 @@ struct Remapping {
     device: ComPtr<Device>,
     /// `PENDING` until the submit thread takes it (`RUNNING`) or its caller gives up (`CANCELLED`).
     state: Arc<AtomicU8>,
-    done: Sender<Remapped>,
+    /// Where its caller waits for the outcome; none when it returned once the remap was queued, its failures logged at
+    /// `site` instead.
+    done: Option<Sender<Remapped>>,
+    site: &'static str,
 }
 
 const PENDING: u8 = 0;
@@ -303,26 +306,86 @@ fn run(host: &ID3D12CommandQueue, timer: &mut Option<Timer>, idle: &mut Idle, op
             if r.state.load(Ordering::Acquire) == CANCELLED {
                 return;
             }
+            let Some(done) = &r.done else {
+                let _applied = Applied(&r.device);
+                if r.device.inner.dropped_remap.load(Ordering::Relaxed) != 0 {
+                    return;
+                }
+                let mut said = false;
+                let mut refused_since = None;
+                loop {
+                    match idle.drain(host) {
+                        Drain::Done => break,
+                        _ if crate::removed::check(&idle.device) => return,
+                        Drain::Refused(hr) => {
+                            let since = *refused_since.get_or_insert_with(std::time::Instant::now);
+                            if since.elapsed() < labels::LIMIT {
+                                std::thread::sleep(std::time::Duration::from_millis(1));
+                                continue;
+                            }
+                            r.device.inner.dropped_remap.store(hr, Ordering::Relaxed);
+                            failures::failed(hr, r.site, || {
+                                format!(
+                                    "the host refused the signal after the queue's work before the remap for {:?}; nothing remapped, and every later remap fails",
+                                    labels::LIMIT
+                                )
+                            });
+                            return;
+                        }
+                        Drain::Late => {
+                            if !std::mem::replace(&mut said, true) {
+                                failures::failed(E_FAIL, r.site, || {
+                                    format!(
+                                        "the queue's work before the remap didn't finish in {:?}; the remap waits for it",
+                                        labels::LIMIT
+                                    )
+                                });
+                            }
+                        }
+                    }
+                }
+                match apply(&r) {
+                    Remapped::Refused(RemapError::Unavailable) => {
+                        failures::failed(E_NOTIMPL, r.site, || format!("{}", RemapError::Unavailable))
+                    }
+                    Remapped::Refused(e) => failures::failed(E_FAIL, r.site, || format!("the memory model refused the remap: {e}")),
+                    _ => S_OK,
+                };
+                return;
+            };
             if !idle.wait(host) {
-                let _ = r.done.send(Remapped::Busy);
+                let _ = done.send(Remapped::Busy);
                 return;
             }
             if r.state.compare_exchange(PENDING, RUNNING, Ordering::AcqRel, Ordering::Acquire).is_err() {
                 return;
             }
-            let _remapping = super::resource::remapping();
-            let outcome = match (r.remap)(&r.remaps) {
-                Ok(()) => {
-                    for m in &r.remaps {
-                        super::resource::remapped_under(m.at, m.pages * PAGE);
-                        r.device.inner.bindless.resource_changed(m.at, m.pages * PAGE);
-                    }
-                    Remapped::Done
-                }
-                Err(e) => Remapped::Refused(e),
-            };
-            let _ = r.done.send(outcome);
+            let _ = done.send(apply(&r));
         }
+    }
+}
+
+/// Counts a queued remap as applied, or dropped, when it goes.
+struct Applied<'a>(&'a ComPtr<Device>);
+
+impl Drop for Applied<'_> {
+    fn drop(&mut self) {
+        self.0.inner.unapplied_remaps.done();
+    }
+}
+
+/// Remaps `r`'s pages, and the buffers placed over them follow their mapping.
+fn apply(r: &Remapping) -> Remapped {
+    let _remapping = super::resource::remapping();
+    match (r.remap)(&r.remaps) {
+        Ok(()) => {
+            for m in &r.remaps {
+                super::resource::remapped_under(m.at, m.pages * PAGE);
+                r.device.inner.bindless.resource_changed(m.at, m.pages * PAGE);
+            }
+            Remapped::Done
+        }
+        Err(e) => Remapped::Refused(e),
     }
 }
 
@@ -349,28 +412,42 @@ impl Idle {
     }
 
     /// Blocks until the GPU has finished everything submitted to `host` so far, or for at most
-    /// `labels::LIMIT`; false on the latter. The fence's value decides: a drain that timed out
-    /// leaves its registration behind, which may set the event early for a later one.
+    /// `labels::LIMIT`; false on the latter, or when the host refused the drain's signal.
     fn wait(&mut self, host: &ID3D12CommandQueue) -> bool {
+        matches!(self.drain(host), Drain::Done)
+    }
+
+    /// [`Idle::wait`], saying why it ended. The fence's value decides: a drain that timed out
+    /// leaves its registration behind, which may set the event early for a later one.
+    fn drain(&mut self, host: &ID3D12CommandQueue) -> Drain {
         self.value += 1;
         let end = std::time::Instant::now() + labels::LIMIT;
         // SAFETY: a valid queue, fence and event.
         unsafe {
-            if host.Signal(&self.fence, self.value).and_then(|()| self.fence.SetEventOnCompletion(self.value, self.event)).is_err() {
-                return false;
+            if let Err(e) = host.Signal(&self.fence, self.value).and_then(|()| self.fence.SetEventOnCompletion(self.value, self.event)) {
+                return Drain::Refused(e.code().0);
             }
             loop {
                 if self.fence.GetCompletedValue() >= self.value {
-                    return true;
+                    return Drain::Done;
                 }
                 let left = end.saturating_duration_since(std::time::Instant::now());
                 if left.is_zero() {
-                    return false;
+                    return Drain::Late;
                 }
                 WaitForSingleObject(self.event, left.as_millis().max(1) as u32);
             }
         }
     }
+}
+
+/// How a drain ended.
+enum Drain {
+    Done,
+    /// Not done in `labels::LIMIT`.
+    Late,
+    /// The host refused its signal, with this result.
+    Refused(Hresult),
 }
 
 // SAFETY: a fence is free-threaded and the event is a kernel handle; the submit thread alone uses them.
@@ -565,7 +642,9 @@ unsafe extern "system" fn present_x(p: This, count: u32, planes: *const PlanePar
 }
 
 /// Maps pool pages as `batches` say once the queue's work before it is done, as the console's
-/// remap waits for the work that may still use the old pages, and returns when they are mapped.
+/// remap waits for the work that may still use the old pages, and returns when they are mapped; under
+/// `gpu.queued_remaps`, returns once they are checked and queued, as a queue method does, the queue's
+/// signals and presents after it waiting for it on the submit thread.
 fn remap(q: &Queue, site: &'static str, batches: &[(u64, Vec<Range>)], pool: u64, pool_pages: u64) -> Hresult {
     let _scope = owner_scope(Owner::GpuObjects);
     let fail = |hr: Hresult, why: String| failures::failed(hr, site, || why);
@@ -576,10 +655,19 @@ fn remap(q: &Queue, site: &'static str, batches: &[(u64, Vec<Range>)], pool: u64
     if remaps.is_empty() {
         return S_OK;
     }
+    let dropped = q.device.inner.dropped_remap.load(Ordering::Relaxed);
+    if dropped != 0 {
+        return fail(dropped, "an earlier queued remap was dropped: the host refused the queue's signal before it".into());
+    }
     let remap = *q.device.inner.remap.lock().unwrap_or_else(|e| e.into_inner());
-    let (done, result) = channel();
     let state = Arc::new(AtomicU8::new(PENDING));
-    q.send(Op::Remap(Remapping { remaps, remap, device: q.device.clone(), state: state.clone(), done }));
+    if q.device.inner.queued_remaps.load(Ordering::Relaxed) {
+        q.device.inner.unapplied_remaps.add();
+        q.send(Op::Remap(Remapping { remaps, remap, device: q.device.clone(), state, done: None, site }));
+        return S_OK;
+    }
+    let (done, result) = channel();
+    q.send(Op::Remap(Remapping { remaps, remap, device: q.device.clone(), state: state.clone(), done: Some(done), site }));
     let outcome = match result.recv_timeout(labels::LIMIT * 2) {
         Ok(o) => o,
         // Not taken yet: it never runs. Taken: it is running and answers soon.
