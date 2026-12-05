@@ -363,6 +363,41 @@ fn read_process() -> ProcessMemory {
     ProcessMemory { private_bytes: c.PrivateUsage as u64, working_set: c.WorkingSetSize as u64, ..Default::default() }
 }
 
+/// Diagnostics (a diag branch): the write-combined and uncached private regions outside the Core's ranges, by size,
+/// and the allocations holding them.
+pub fn driver_regions() -> String {
+    let spans = crate::ranges::held();
+    let edges: [u64; 7] = [64 << 10, 256 << 10, 1 << 20, 4 << 20, 16 << 20, 64 << 20, u64::MAX];
+    let mut buckets = [(0u64, 0u64); 7];
+    let mut allocations = std::collections::BTreeMap::<u64, u64>::new();
+    let mut at = 0u64;
+    loop {
+        if let Some(end) = spans.end_of(at) {
+            at = end;
+            continue;
+        }
+        let mut m = MEMORY_BASIC_INFORMATION::default();
+        // SAFETY: queries this process's own address space into `m`.
+        if unsafe { VirtualQuery(Some(at as *const c_void), &mut m, size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 {
+            break;
+        }
+        let size = m.RegionSize as u64;
+        if m.State == MEM_COMMIT && m.Type == MEM_PRIVATE && m.Protect.0 & (PAGE_WRITECOMBINE.0 | PAGE_NOCACHE.0) != 0 {
+            let b = edges.iter().position(|&e| size <= e).unwrap_or(6);
+            buckets[b].0 += 1;
+            buckets[b].1 += size;
+            *allocations.entry(m.AllocationBase as u64).or_default() += size;
+        }
+        at = m.BaseAddress as u64 + size;
+    }
+    let names = ["<=64K", "<=256K", "<=1M", "<=4M", "<=16M", "<=64M", ">64M"];
+    let parts: Vec<String> = names.iter().zip(buckets).map(|(n, (c, b))| format!("{n} {c} ({} MB)", b >> 20)).collect();
+    let mut sizes: Vec<u64> = allocations.values().copied().collect();
+    sizes.sort_unstable_by(|a, b| b.cmp(a));
+    let top: Vec<String> = sizes.iter().take(8).map(|b| format!("{}K", b >> 10)).collect();
+    format!("driver regions: {}; {} allocations, largest {}", parts.join(", "), sizes.len(), top.join(" "))
+}
+
 /// Whether an image page with this protection is charged to the process's commit: a writable or
 /// copy-on-write page of a DLL's data.
 fn private_image(protect: u32) -> bool {

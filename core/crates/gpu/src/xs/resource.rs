@@ -725,7 +725,7 @@ impl From<ID3D12Resource> for Host {
 
 /// Diagnostics (a diag branch): live resources and their title bytes by backing (Mapped, Title, Address, Block,
 /// TitleRange, Small, Runs, Unplaced, Reserved), then live chunks and their heap bytes.
-pub static DIAG_LIVE: [std::sync::atomic::AtomicI64; 20] = [const { std::sync::atomic::AtomicI64::new(0) }; 20];
+pub static DIAG_LIVE: [std::sync::atomic::AtomicI64; 25] = [const { std::sync::atomic::AtomicI64::new(0) }; 25];
 
 fn diag_kind(b: &Backing) -> usize {
     match b {
@@ -745,7 +745,17 @@ pub fn diag_line() -> String {
     let g = |i: usize| DIAG_LIVE[i].load(Ordering::Relaxed);
     let names = ["mapped", "title", "address", "block", "title-range", "small", "runs", "unplaced", "reserved"];
     let kinds: Vec<String> = names.iter().enumerate().map(|(i, n)| format!("{n} {} ({} MB)", g(i), g(9 + i) >> 20)).collect();
-    format!("live resources: {}; chunks {} ({} MB)", kinds.join(", "), g(18), g(19) >> 20)
+    format!(
+        "live resources: {}; chunks {} ({} MB); made {}; title releases leaving 0 {}, 1 {}, 2 {}, 3+ {}",
+        kinds.join(", "),
+        g(18),
+        g(19) >> 20,
+        g(24),
+        g(20),
+        g(21),
+        g(22),
+        g(23)
+    )
 }
 
 /// What a resource's address is backed by; held for its lifetime.
@@ -1391,6 +1401,7 @@ impl Resource {
         let states = States::new(subresources, state);
         let k = diag_kind(&backing);
         DIAG_LIVE[k].fetch_add(1, Ordering::Relaxed);
+        DIAG_LIVE[24].fetch_add(1, Ordering::Relaxed);
         DIAG_LIVE[9 + k].fetch_add(desc.Width as i64, Ordering::Relaxed);
         Resource {
             host,

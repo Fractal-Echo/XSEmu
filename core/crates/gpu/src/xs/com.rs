@@ -479,6 +479,10 @@ unsafe extern "system" fn add_ref(this: *mut c_void) -> u32 {
 unsafe extern "system" fn release<T: Class>(this: *mut c_void) -> u32 {
     // SAFETY: `this` is ours, of class `T`.
     let left = unsafe { header(this) }.refs.fetch_sub(1, Ordering::AcqRel) - 1;
+    #[cfg(windows)]
+    if T::IFACE == super::abi::Iface::Resource {
+        super::resource::DIAG_LIVE[20 + (left as usize).min(3)].fetch_add(1, Ordering::Relaxed);
+    }
     if left == 0 {
         // SAFETY: the last reference is gone; the object was made by `Box` in `ComPtr::new`.
         drop(unsafe { Box::from_raw(this.cast::<Com<T>>()) });

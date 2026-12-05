@@ -260,7 +260,7 @@ pub fn start() {
                 .map(|s| s.owners.iter().filter(|r| r.bytes > 64 << 20).map(|r| format!("{} {} {}", r.owner.label(), r.domain.label(), r.bytes >> 20)).collect())
                 .unwrap_or_default();
             #[cfg(windows)]
-            let census = super::resource::diag_line();
+            let census = format!("{}; {}", super::resource::diag_line(), xsemu_telemetry::driver_regions());
             #[cfg(not(windows))]
             let census = String::new();
             eprintln!("xsemu-core: census diag: {census}; {}; owners MB: {}", super::compile::describe(), owners.join(", "));
