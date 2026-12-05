@@ -1162,6 +1162,7 @@ impl<'m, 'p> Ctx<'m, 'p> {
             let before = crate::testing::OP_COSTS_ON.load(std::sync::atomic::Ordering::Relaxed).then(|| self.b.emitted());
             #[cfg(any(test, feature = "testing"))]
             let first_id = self.b.next_inst();
+            #[cfg(any(test, feature = "testing"))]
             crate::testing::NOTE.lock().unwrap_or_else(|e| e.into_inner()).clear();
             let lowered = self.inst(inst);
             #[cfg(any(test, feature = "testing"))]
