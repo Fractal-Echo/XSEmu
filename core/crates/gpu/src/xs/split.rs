@@ -100,15 +100,16 @@ impl Parts {
 }
 
 /// The header each run of a dispatch's parts reads, for parts of `group_bytes` a group that can (`indirect`) or can't
-/// read an indirect dispatch's groups: the groups each run holds (`cap` from `first`), so its scratch fits in
-/// [`SCRATCH_BYTES`]. `Err` for an indirect dispatch the parts can't run.
+/// read an indirect dispatch's groups: the groups each run holds (`cap` from `first`), no more than a direct dispatch
+/// has, so its scratch fits in [`SCRATCH_BYTES`]. `Err` for an indirect dispatch the parts can't run.
 #[cfg(any(windows, test))]
 fn runs(group_bytes: u64, indirect: bool, launch: Launch) -> Result<Vec<[u32; 8]>, String> {
     let cap = (SCRATCH_BYTES / group_bytes.max(1)).clamp(1, u64::from(u32::MAX)) as u32;
     match launch {
         Launch::Groups([x, y, z]) => {
             let groups = u64::from(x) * u64::from(y) * u64::from(z);
-            Ok((0..groups.div_ceil(u64::from(cap))).map(|k| [x, y, cap, (k * u64::from(cap)) as u32, 0, 0, 0, 0]).collect())
+            let cap = u64::from(cap).min(groups);
+            Ok((0..groups.div_ceil(cap.max(1))).map(|k| [x, y, cap as u32, (k * cap) as u32, 0, 0, 0, 0]).collect())
         }
         Launch::Indirect { .. } if !indirect => Err("an indirect dispatch of a program in parts that reads no title memory".into()),
         Launch::Indirect { max, .. } if max != 1 => Err(format!("an indirect dispatch of {max} commands of a program in parts")),
@@ -206,7 +207,7 @@ mod tests {
         let r = runs(bytes, true, Launch::Groups([7, 3, 1])).unwrap();
         assert_eq!(r.iter().map(|h| h[3]).collect::<Vec<_>>(), vec![0, 10, 20]);
         assert!(r.iter().all(|h| h[..3] == [7, 3, 10]));
-        assert_eq!(runs(bytes, true, Launch::Groups([4, 1, 1])).unwrap().len(), 1);
+        assert_eq!(runs(bytes, true, Launch::Groups([4, 1, 1])).unwrap(), vec![[4, 1, 4, 0, 0, 0, 0, 0]]);
         assert_eq!(runs(bytes, true, Launch::Indirect { args: 0x1_2345_6780, max: 1 }).unwrap(), vec![[0, 0, 10, 0, 0x2345_6780, 1, 0, 0]]);
         assert!(runs(bytes, true, Launch::Indirect { args: 0, max: 2 }).is_err());
         assert!(runs(64, false, Launch::Indirect { args: 0, max: 1 }).is_err());
