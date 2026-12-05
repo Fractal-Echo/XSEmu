@@ -380,15 +380,18 @@ fn read_host() -> (u64, u64) {
         handles.resize(n, HANDLE::default());
     };
     let spans = crate::ranges::held();
-    let heaps = handles[..count]
+    let summaries: Vec<(usize, HANDLE, u64, u64)> = handles[..count]
         .iter()
-        .filter(|h| !spans.meet(h.0 as u64, h.0 as u64 + 1))
-        .map(|&h| {
+        .enumerate()
+        .filter(|(_, h)| !spans.meet(h.0 as u64, h.0 as u64 + 1))
+        .map(|(i, &h)| {
             let mut s = HEAP_SUMMARY { cb: size_of::<HEAP_SUMMARY>() as u32, ..Default::default() };
             // SAFETY: a heap of this process, summarised into `s`.
-            if unsafe { HeapSummary(h, 0, &mut s) }.as_bool() { s.cbCommitted as u64 } else { 0 }
+            if unsafe { HeapSummary(h, 0, &mut s) }.as_bool() { (i, h, s.cbAllocated as u64, s.cbCommitted as u64) } else { (i, h, 0, 0) }
         })
-        .sum();
+        .collect();
+    diag_heaps(&summaries);
+    let heaps = summaries.iter().map(|s| s.3).sum();
     (outside, heaps)
 }
 
@@ -548,4 +551,61 @@ mod tests {
             VirtualFree(at, 0, MEM_RELEASE).unwrap();
         }
     }
+}
+
+static DIAG_HEAPS_AT: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+
+fn diag_heaps(summaries: &[(usize, HANDLE, u64, u64)]) {
+    use windows::Win32::System::Memory::{HeapLock, HeapUnlock, HeapWalk, PROCESS_HEAP_ENTRY};
+    {
+        let mut at = DIAG_HEAPS_AT.lock().unwrap_or_else(|e| e.into_inner());
+        let now = std::time::Instant::now();
+        if at.is_some_and(|t| now.duration_since(t).as_secs() < 60) {
+            return;
+        }
+        *at = Some(now);
+    }
+    const MB: f64 = 1048576.0;
+    let mut line = format!("heaps diag: core live {:.1} MB;", crate::alloc::heap_bytes() as f64 / MB);
+    for &(i, _, allocated, committed) in summaries {
+        if committed > 16 << 20 {
+            line += &format!(" heap {i}: {:.1} MB allocated of {:.1} committed;", allocated as f64 / MB, committed as f64 / MB);
+        }
+    }
+    eprintln!("xsemu-core: {line}");
+    let Some(&(i, h, _, _)) = summaries.iter().max_by_key(|s| s.3) else { return };
+    let mut buckets = [(0u64, 0u64); 32];
+    let mut free = (0u64, 0u64);
+    let started = std::time::Instant::now();
+    // SAFETY: walks a heap of this process while it is locked.
+    unsafe {
+        if HeapLock(h).is_err() {
+            return;
+        }
+        let mut e = PROCESS_HEAP_ENTRY::default();
+        while HeapWalk(h, &mut e).is_ok() {
+            let size = e.cbData as u64;
+            if e.wFlags & 0x0004 != 0 {
+                let b = (64 - size.max(1).leading_zeros() as usize).min(31);
+                buckets[b].0 += 1;
+                buckets[b].1 += size;
+            } else if e.wFlags == 0 {
+                free.0 += 1;
+                free.1 += size;
+            }
+        }
+        let _ = HeapUnlock(h);
+    }
+    let mut line = format!(
+        "heaps diag: heap {i} walked in {:.0} ms: free {} blocks {:.1} MB; busy by size:",
+        started.elapsed().as_secs_f64() * 1e3,
+        free.0,
+        free.1 as f64 / MB
+    );
+    for (b, &(n, bytes)) in buckets.iter().enumerate() {
+        if bytes > 4 << 20 {
+            line += &format!(" <{}: {} {:.1} MB;", 1u64 << b, n, bytes as f64 / MB);
+        }
+    }
+    eprintln!("xsemu-core: {line}");
 }
