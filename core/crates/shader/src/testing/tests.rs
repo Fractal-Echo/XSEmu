@@ -1058,3 +1058,16 @@ fn the_op_cost_tally_counts_each_operation_and_its_instructions() {
     assert!(loads.is_some_and(|c| c.1 >= 5), "the program's five, and any a test beside it lowered: {costs:?}");
     assert!(costs.iter().all(|c| c.1 > 0) && costs.iter().any(|c| c.2 > 0), "{costs:?}");
 }
+
+#[test]
+fn scratch_any_parts() {
+    use crate::translate::split::{Cut, FORCE};
+    let case = suite().into_iter().find(|c| c.name == "any-32-13").unwrap();
+    *FORCE.lock().unwrap() = Some(vec![Cut { block: 7, index: 4 }]);
+    let s = case.translate_split(2).unwrap();
+    *FORCE.lock().unwrap() = None;
+    eprintln!("registers {} host_threads {}", s.registers, s.host_threads);
+    for (i, p) in s.parts.iter().enumerate() {
+        std::fs::write(format!("/tmp/any{i}.dxil"), &p.container).unwrap();
+    }
+}

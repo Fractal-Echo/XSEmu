@@ -239,6 +239,13 @@ fn programs_in_parts_compute_what_the_reference_does() {
                     eprintln!("PROBE memory {m}: {} bytes differ, cells {:?}", diff.len(), diff.iter().map(|k| (k / 16, k % 16)).take(40).collect::<Vec<_>>());
                 }
                 eprintln!("PROBE regs: {}", case.check(&got.dump, &want.memory, &got.targets).err().unwrap_or_default().replace('\n', " | "));
+                let peek = xsemu_gpu::dispatch::PEEK.lock().unwrap().clone();
+                let threads = 2 * 64;
+                eprintln!("PROBE scratch dwords {} registers {}", peek.len(), split.registers);
+                for t in [0usize, 31, 32, 39, 64, 95, 96, 103] {
+                    let row: Vec<String> = (0..split.registers as usize).map(|k| format!("{:x}", peek.get(k * threads + t).copied().unwrap_or(0xdead))).collect();
+                    eprintln!("PROBE t{t}: {}", row.join(" "));
+                }
             }
         }
         *FORCE.lock().unwrap() = None;

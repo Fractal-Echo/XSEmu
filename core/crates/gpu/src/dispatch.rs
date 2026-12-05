@@ -532,6 +532,7 @@ impl Warp {
             Some(s) => {
                 let header = [groups[0], groups[1], held as u32, 0, 0, 0, 0, 0];
                 let bytes = (held * s.group_bytes).max(4);
+                SCRATCH_BYTES_PEEK.store(bytes, std::sync::atomic::Ordering::Relaxed);
                 Some((uav_buffer(device, bytes, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)?, upload(device, as_bytes(&header), 256)?))
             }
             None => None,
@@ -714,6 +715,16 @@ impl Warp {
             textures.copy(&list);
             list.ResourceBarrier(&[d3d::transition(&out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
             list.CopyBufferRegion(&readback, 0, &out, 0, out_len);
+            let peek_back = match &scratch {
+                Some((sc, _)) => {
+                    let n = SCRATCH_BYTES_PEEK.load(std::sync::atomic::Ordering::Relaxed);
+                    let back = d3d::buffer(device, D3D12_HEAP_TYPE_READBACK, n, D3D12_RESOURCE_STATE_COPY_DEST)?;
+                    list.ResourceBarrier(&[d3d::transition(sc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                    list.CopyBufferRegion(&back, 0, sc, 0, n);
+                    Some((back, n))
+                }
+                None => None,
+            };
             if let Some((host, _, back)) = &title_buffers {
                 list.ResourceBarrier(&[d3d::transition(host, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
                 list.CopyBufferRegion(back, 0, host, 0, title_len);
@@ -741,6 +752,10 @@ impl Warp {
             }
             device.GetDeviceRemovedReason().map_err(context("the device after the dispatch"))?;
             let words = read_back(&readback, out_bytes / 4 * 4)?;
+            if let Some((back, n)) = &peek_back {
+                let b = read_back(back, *n as usize)?;
+                *PEEK.lock().unwrap() = b.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
+            }
             let words = words.as_chunks::<4>().0.iter().map(|w| u32::from_le_bytes(*w)).collect();
             let title = match &title_buffers {
                 Some((_, _, back)) => read_back(back, title_len as usize)?,
@@ -1473,3 +1488,7 @@ fn sign(validator: &IDxcValidator, container: &[u8]) -> Result<Vec<u8>, String> 
     }
     Ok(signed)
 }
+
+/// Probe only: the scratch after the last split run.
+pub static PEEK: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+static SCRATCH_BYTES_PEEK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
