@@ -624,90 +624,6 @@ impl Physical {
         }
     }
 
-    /// Maps the title's `pages` (64 KiB page numbers), in order, at a placeholder of the Core's own,
-    /// each page committed: the address, or the host's error. Write tracking learns each page as
-    /// an address of its memory.
-    fn core_view(&mut self, pages: &[u64]) -> Result<u64, u32> {
-        let len = pages.len() as u64 * PAGE;
-        // SAFETY: reserves a placeholder of the Core's own, as long as the pages.
-        let base = unsafe { VirtualAlloc2(None, None, len as usize, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS.0, None) } as u64;
-        if base == 0 {
-            return Err(last_error());
-        }
-        for (i, &page) in pages.iter().enumerate() {
-            let at = base + i as u64 * PAGE;
-            if let Err((code, reached)) = self.core_view_page(at, page, i + 1 < pages.len()) {
-                let total = pages.len() as u64;
-                match reached {
-                    Reached::Nothing => release_core_view(base, i as u64, total),
-                    Reached::Split => {
-                        release_core_view(base, i as u64, i as u64 + 1);
-                        release_core_view(at + PAGE, 0, total - i as u64 - 1);
-                    }
-                    Reached::Mapped => release_core_view(base, i as u64 + 1, total),
-                }
-                return Err(code);
-            }
-        }
-        Ok(base)
-    }
-
-    /// Maps `page` at `at`, the start of the placeholder left of a core view, splitting the rest
-    /// off first when `more` follow, and commits it. On failure, the host's error and how far it got.
-    fn core_view_page(&mut self, at: u64, page: u64, more: bool) -> Result<(), (u32, Reached)> {
-        let (first, n) = self.pool_of(page).ok_or((ERROR_INVALID_PARAMETER, Reached::Nothing))?;
-        if !self.pools[&first].is_used(n) {
-            return Err((ERROR_INVALID_PARAMETER, Reached::Nothing));
-        }
-        if more {
-            // SAFETY: splits the page at `at` off the placeholder the view is being mapped into.
-            unsafe { VirtualFree(at as *mut c_void, PAGE as usize, VIRTUAL_FREE_TYPE(MEM_RELEASE.0 | MEM_PRESERVE_PLACEHOLDER.0)) }
-                .map_err(|_| (last_error(), Reached::Nothing))?;
-        }
-        let split = if more { Reached::Split } else { Reached::Nothing };
-        let pool = &self.pools[&first];
-        // SAFETY: replaces the placeholder at `at`, one page, with a view of the pool's page.
-        let view = unsafe {
-            MapViewOfFile3(
-                HANDLE(pool.section as *mut c_void),
-                Some(GetCurrentProcess()),
-                Some(at as *const c_void),
-                n * PAGE,
-                PAGE as usize,
-                MEM_REPLACE_PLACEHOLDER,
-                PAGE_READWRITE.0,
-                None,
-            )
-        };
-        if view.Value.is_null() {
-            return Err((last_error(), split));
-        }
-        let id = pool.id;
-        let backed = self.back_section(id, n * PAGE, PAGE, at);
-        watch::mapped(at, PAGE, page * PAGE);
-        backed.map_err(|code| (code, Reached::Mapped))
-    }
-
-    /// Commits bytes `[offset, offset + len)` of the section `id`, mapped at `via`, that aren't yet.
-    fn back_section(&mut self, id: u64, offset: u64, len: u64, via: u64) -> Result<(), u32> {
-        let Some((&base, pool)) = self.pools.iter_mut().find(|(_, p)| p.id == id) else { return Ok(()) };
-        let first = offset / PAGE;
-        for n in first..(offset + len).div_ceil(PAGE).min(pool.pages) {
-            if pool.is_backed(n) {
-                continue;
-            }
-            let at = via - (offset - first * PAGE) + (n - first) * PAGE;
-            // SAFETY: commits one page of the section through a view of it at `via`, which the
-            // caller mapped read-write and holds.
-            if unsafe { VirtualAlloc(Some(at as *const c_void), PAGE as usize, MEM_COMMIT, PAGE_READWRITE) }.is_null() {
-                return Err(last_error());
-            }
-            pool.back(n);
-            watch::backed((base + n) * PAGE, PAGE);
-        }
-        Ok(())
-    }
-
     /// Unmaps every view in [base, base + len), or none if one only partly is: a view is one
     /// page, unmapped whole.
     fn unmap_range(&mut self, base: u64, len: u64) -> Result<(), u32> {
@@ -746,7 +662,164 @@ pub fn view_at(address: u64) -> Option<(u64, u32)> {
     (address < at + view.pages * PAGE).then_some((at + view.pages * PAGE, view.protect))
 }
 
-/// How far [`Physical::core_view_page`] got before it failed: nothing to undo but the placeholder
+/// Commits bytes `[offset, offset + len)` of the section `id`, mapped at `via`, that aren't yet. The pages to commit
+/// are found under [`PHYSICAL`] and counted under it again, but committed outside it, one call a run: a heap opening
+/// many pages doesn't hold up the title's and the other threads' memory work while the host commits them.
+fn back_section(id: u64, offset: u64, len: u64, via: u64) -> Result<(), u32> {
+    let first = offset / PAGE;
+    let runs: Vec<std::ops::Range<u64>> = {
+        let p = physical();
+        let Some(pool) = p.pools.values().find(|p| p.id == id) else { return Ok(()) };
+        let mut runs: Vec<std::ops::Range<u64>> = Vec::new();
+        for n in (first..(offset + len).div_ceil(PAGE).min(pool.pages)).filter(|&n| !pool.is_backed(n)) {
+            match runs.last_mut() {
+                Some(r) if r.end == n => r.end = n + 1,
+                _ => runs.push(n..n + 1),
+            }
+        }
+        runs
+    };
+    let mut committed = Vec::with_capacity(runs.len());
+    let mut result = Ok(());
+    for r in runs {
+        let at = via - (offset - first * PAGE) + (r.start - first) * PAGE;
+        // SAFETY: commits pages of the section through a view of it at `via`, which the caller
+        // mapped read-write and holds.
+        if unsafe { VirtualAlloc(Some(at as *const c_void), ((r.end - r.start) * PAGE) as usize, MEM_COMMIT, PAGE_READWRITE) }.is_null() {
+            result = Err(last_error());
+            break;
+        }
+        committed.extend(r);
+    }
+    counted(id, &committed);
+    result
+}
+
+/// Counts the pages `committed` (page numbers in the section `id`) as committed, each once.
+fn counted(id: u64, committed: &[u64]) {
+    if committed.is_empty() {
+        return;
+    }
+    let mut p = physical();
+    let Some((&base, pool)) = p.pools.iter_mut().find(|(_, p)| p.id == id) else { return };
+    for &n in committed {
+        if !pool.is_backed(n) {
+            pool.back(n);
+            watch::backed((base + n) * PAGE, PAGE);
+        }
+    }
+}
+
+/// A page of the title's a core view maps: its page number, where it is in which section, and whether it was committed
+/// when it was looked up.
+struct Found {
+    page: u64,
+    first: u64,
+    n: u64,
+    section: usize,
+    backed: bool,
+}
+
+/// Maps the title's `pages` (64 KiB page numbers), in order, at a placeholder of the Core's own, each page committed:
+/// the address, or the host's error. Write tracking learns each page as an address of its memory. Under [`PHYSICAL`]
+/// the pages are only looked up, their sections held open, and the ones committed here counted after; the host maps and
+/// commits them outside it, so a read of many pages doesn't hold up the title's and the other threads' memory work.
+fn core_view(pages: &[u64]) -> Result<u64, u32> {
+    let found: Vec<Found> = {
+        let mut p = physical();
+        let found = pages
+            .iter()
+            .map(|&page| {
+                let (first, n) = p.pool_of(page)?;
+                let pool = &p.pools[&first];
+                pool.is_used(n).then_some(Found { page, first, n, section: pool.section, backed: pool.is_backed(n) })
+            })
+            .collect::<Option<Vec<_>>>()
+            .ok_or(ERROR_INVALID_PARAMETER)?;
+        found.iter().for_each(|f| p.pools.get_mut(&f.first).expect("found").mapped += 1);
+        found
+    };
+    let mut committed = Vec::new();
+    let mapped = map_core_view(&found, &mut committed);
+    let mut p = physical();
+    for f in committed {
+        let pool = p.pools.get_mut(&f.first).expect("held");
+        if !pool.is_backed(f.n) {
+            pool.back(f.n);
+            watch::backed(f.page * PAGE, PAGE);
+        }
+    }
+    for f in &found {
+        p.pools.get_mut(&f.first).expect("held").mapped -= 1;
+        p.retire(f.first);
+    }
+    mapped
+}
+
+/// Maps `found` at a placeholder of the Core's own, as [`core_view`], adding each page it commits to `committed`.
+fn map_core_view<'a>(found: &'a [Found], committed: &mut Vec<&'a Found>) -> Result<u64, u32> {
+    let len = found.len() as u64 * PAGE;
+    // SAFETY: reserves a placeholder of the Core's own, as long as the pages.
+    let base = unsafe { VirtualAlloc2(None, None, len as usize, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS.0, None) } as u64;
+    if base == 0 {
+        return Err(last_error());
+    }
+    for (i, f) in found.iter().enumerate() {
+        let at = base + i as u64 * PAGE;
+        if let Err((code, reached)) = core_view_page(at, f, i + 1 < found.len(), committed) {
+            let total = found.len() as u64;
+            match reached {
+                Reached::Nothing => release_core_view(base, i as u64, total),
+                Reached::Split => {
+                    release_core_view(base, i as u64, i as u64 + 1);
+                    release_core_view(at + PAGE, 0, total - i as u64 - 1);
+                }
+                Reached::Mapped => release_core_view(base, i as u64 + 1, total),
+            }
+            return Err(code);
+        }
+    }
+    Ok(base)
+}
+
+/// Maps the page `f` at `at`, the start of the placeholder left of a core view, splitting the rest off first when
+/// `more` follow, and commits it if it wasn't, adding it to `committed`. On failure, the host's error and how far it
+/// got.
+fn core_view_page<'a>(at: u64, f: &'a Found, more: bool, committed: &mut Vec<&'a Found>) -> Result<(), (u32, Reached)> {
+    if more {
+        // SAFETY: splits the page at `at` off the placeholder the view is being mapped into.
+        unsafe { VirtualFree(at as *mut c_void, PAGE as usize, VIRTUAL_FREE_TYPE(MEM_RELEASE.0 | MEM_PRESERVE_PLACEHOLDER.0)) }
+            .map_err(|_| (last_error(), Reached::Nothing))?;
+    }
+    let split = if more { Reached::Split } else { Reached::Nothing };
+    // SAFETY: replaces the placeholder at `at`, one page, with a view of the section's page; the
+    // section's handle is held open by the caller.
+    let view = unsafe {
+        MapViewOfFile3(
+            HANDLE(f.section as *mut c_void),
+            Some(GetCurrentProcess()),
+            Some(at as *const c_void),
+            f.n * PAGE,
+            PAGE as usize,
+            MEM_REPLACE_PLACEHOLDER,
+            PAGE_READWRITE.0,
+            None,
+        )
+    };
+    if view.Value.is_null() {
+        return Err((last_error(), split));
+    }
+    // SAFETY: commits the page through the view just mapped at `at`, read-write.
+    let backed = f.backed || !unsafe { VirtualAlloc(Some(at as *const c_void), PAGE as usize, MEM_COMMIT, PAGE_READWRITE) }.is_null();
+    let code = (!backed).then(last_error);
+    if !f.backed && backed {
+        committed.push(f);
+    }
+    watch::mapped(at, PAGE, f.page * PAGE);
+    code.map_or(Ok(()), |code| Err((code, Reached::Mapped)))
+}
+
+/// How far [`core_view_page`] got before it failed: nothing to undo but the placeholder
 /// it was given, that placeholder split into the page and the rest, or the page mapped (and
 /// known to write tracking) in its own.
 #[derive(Clone, Copy)]
@@ -779,7 +852,7 @@ fn install_core_views() {
         xsemu_memory::core_view::set(xsemu_memory::core_view::Hooks {
             map: |frames| {
                 let pages: Option<Vec<u64>> = frames.iter().map(|&f| f.is_multiple_of(FRAMES).then_some(f / FRAMES)).collect();
-                physical().core_view(&pages.ok_or(ERROR_INVALID_PARAMETER)?)
+                core_view(&pages.ok_or(ERROR_INVALID_PARAMETER)?)
             },
             unmap: |base, pages| release_core_view(base, pages, pages),
         });
@@ -796,7 +869,7 @@ mod on_use {
     use windows::Win32::Foundation::EXCEPTION_ACCESS_VIOLATION;
     use windows::Win32::System::Diagnostics::Debug::{AddVectoredExceptionHandler, EXCEPTION_POINTERS};
 
-    use super::{Cell, HOLDING, physical};
+    use super::{Cell, HOLDING, back_section, physical};
 
     const CONTINUE_EXECUTION: i32 = -1;
     const CONTINUE_SEARCH: i32 = 0;
@@ -817,7 +890,7 @@ mod on_use {
         ADDED.call_once(|| unsafe {
             xsemu_memory::commit::set(xsemu_memory::commit::Hooks {
                 range: |address, len| physical().back_range(address, len),
-                section: |id, offset, len, via| physical().back_section(id, offset, len, via),
+                section: back_section,
             });
             AddVectoredExceptionHandler(0, Some(on_fault));
         });
@@ -1042,7 +1115,7 @@ pub(crate) mod tests {
         };
         let n = page - physical().pool_of(page).expect("allocated").0;
         // The GPU's own view is stood in for by the title's mapping of the same bytes.
-        assert_eq!(physical().back_section(id, (n + 3) * PAGE, PAGE, at + 3 * PAGE), Ok(()));
+        assert_eq!(back_section(id, (n + 3) * PAGE, PAGE, at + 3 * PAGE), Ok(()));
         assert_eq!(backed(page), 4, "the bytes a heap opens");
         // SAFETY: as above, committed through the section.
         assert_eq!(unsafe { ((at + 3 * PAGE) as *const u64).read_volatile() }, 0);
@@ -1091,6 +1164,46 @@ pub(crate) mod tests {
 
         assert!(release(at, PAGE));
         assert_eq!(free(&pages), CLUSTER as usize);
+    }
+
+    /// A core view maps the title's pages in order and commits the ones not committed yet, each counted once, and a
+    /// heap's range commits the pages around the ones already committed; neither leaves its section held open.
+    #[test]
+    fn a_core_view_and_a_heaps_range_commit_and_count_each_page_once() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        use windows::Win32::System::Memory::{MEM_RESERVE, MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, VirtualAlloc2};
+
+        let pages = allocate(CLUSTER, false, CLUSTER * PAGE).expect("a section");
+        let (first, n) = physical().pool_of(pages[0]).expect("allocated");
+        let id = physical().pools[&first].id;
+        let backed = || physical().pools[&first].backed_pages;
+        let view = core_view(&[pages[2], pages[0]]).expect("mapped");
+        assert_eq!(backed(), 2);
+        // SAFETY: the view's second page is the title's first, read-write.
+        unsafe { ((view + PAGE) as *mut u64).write_volatile(7) };
+        let again = core_view(&[pages[0]]).expect("mapped again");
+        // SAFETY: a core view of the same page.
+        assert_eq!(unsafe { (again as *const u64).read_volatile() }, 7, "the same memory");
+        assert_eq!(backed(), 2, "nothing more");
+        assert_eq!(core_view(&[pages[0], CLUSTER * 1000]), Err(ERROR_INVALID_PARAMETER), "a page that isn't the title's");
+
+        // SAFETY: a placeholder of four pages, ours.
+        let at =
+            unsafe { VirtualAlloc2(None, None, (4 * PAGE) as usize, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS.0, None) } as u64;
+        assert_ne!(at, 0);
+        for i in 0..4 {
+            map(at + i * PAGE, Some(pages[i as usize]), 1, PAGE_READWRITE.0, 0).expect("mapped");
+        }
+        assert_eq!(back_section(id, n * PAGE, 4 * PAGE, at), Ok(()));
+        assert_eq!(backed(), 4, "the two between and after the committed ones");
+        // SAFETY: the title's view of its first page, committed.
+        assert_eq!(unsafe { (at as *const u64).read_volatile() }, 7);
+
+        release_core_view(view, 2, 2);
+        release_core_view(again, 1, 1);
+        assert!(release(at, 4 * PAGE));
+        assert_eq!(free(&pages), CLUSTER as usize);
+        assert!(physical().pool_of(pages[0]).is_none(), "closed once all are free");
     }
 
     /// A page is mapped at the end of a placeholder, or in its middle, as well as at its start: the
