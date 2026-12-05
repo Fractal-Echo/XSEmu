@@ -5,7 +5,9 @@
 //! (`Bindings::null_view`), which read 0 and drop writes, so no access waits behind a branch: branches in every load
 //! and store made programs the host's compiler took tens of seconds over. A page with a write view is read through
 //! it, never its read view: the dispatch may write it, so it stays in UNORDERED_ACCESS, where a read through an SRV
-//! is invalid. A read loads through both views, the one it doesn't use being the null one, and ORs them.
+//! is invalid. A read loads through both views, the one it doesn't use being the null one, and ORs them. The dwords of
+//! one access span at most two pages: each page's views are loaded four dwords at a time and each dword takes its own
+//! page's, a dword the access doesn't read being 0.
 //!
 //! Scalar loads: `s_load_dword*` from an address in an SGPR pair, `s_buffer_load_dword*` from a V#'s range, each dword
 //! checked against it (bytes `num_records`, times the stride when it has one); a dword out of range, unmapped, or past
@@ -447,7 +449,7 @@ impl Ctx<'_, '_> {
     /// `n` dwords of title memory through `page`'s views from `at` (its place in them) on, four to a load, each read
     /// through the write view where the page has one and else through the read view; 0 where the page is unmapped. A
     /// dword past the views reads 0, as D3D's raw buffers read out of range.
-    fn page_dwords(&mut self, page: &Page, at: Value, n: u32, non_uniform: bool) -> Vec<Value> {
+    fn page_dwords(&mut self, page: &Page, at: Value, n: u32, width: u32, non_uniform: bool) -> Vec<Value> {
         let Memory { null_srv, null_uav, .. } = self.memory.expect("the prologue binds the directory of a program that reads memory");
         let writable = self.writable(page);
         let through_uav = self.b.bin(BinOp::And, page.mapped, writable);
@@ -458,8 +460,8 @@ impl Ctx<'_, '_> {
         for (through, index, null, uav) in [(through_uav, page.uav, null_uav, true), (through_srv, page.srv, null_srv, false)] {
             let index = self.b.select(through, index, null);
             let view = self.heap_view(index, shape::RAW_BUFFER, uav, 0, non_uniform);
-            for first in (0..n).step_by(4) {
-                let count = (n - first).min(4);
+            for first in (0..n).step_by(width as usize) {
+                let count = (n - first).min(width);
                 let k = self.i32(i64::from(4 * first));
                 let place = self.b.bin(BinOp::Add, at, k);
                 let loaded = self.raw_load(view, place, None, (1u8 << count) - 1);
@@ -550,7 +552,7 @@ impl Ctx<'_, '_> {
         let address = self.b.bin(BinOp::And, address, m);
         let first = self.page(address);
         let at = self.in_page(&first, address);
-        let mut values = self.page_dwords(&first, at, n, non_uniform);
+        let mut values = self.page_dwords(&first, at, n, 4, non_uniform);
         if !first.whole && n > 1 {
             let k = self.i64(i64::from(4 * (n - 1)));
             let end = self.b.bin(BinOp::Add, address, k);
@@ -558,7 +560,7 @@ impl Ctx<'_, '_> {
             let at = self.in_page(&last, address);
             let page = self.i32(directory::PAGE_BYTES as i64);
             let at = self.b.bin(BinOp::Sub, at, page);
-            let later = self.page_dwords(&last, at, n, non_uniform);
+            let later = self.page_dwords(&last, at, n, 4, non_uniform);
             let k = self.i32((directory::PAGE_BYTES - 1) as i64);
             let low = self.b.cast(CastOp::Trunc, address, self.t.i32);
             let low = self.b.bin(BinOp::And, low, k);
