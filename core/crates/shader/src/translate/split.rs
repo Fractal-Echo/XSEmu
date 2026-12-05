@@ -83,6 +83,8 @@ pub(super) struct Part {
     /// The LDS bytes that go along with the registers.
     lds_bytes: u32,
     at: Option<At>,
+    /// The one block every thread of the part returns from.
+    exit: Option<crate::dxil::BlockId>,
 }
 
 /// A dword one part hands on to the next: a register, or the SGPR offset of a scalar load (block and index) in an
@@ -122,7 +124,7 @@ impl Part {
                 }
             }
         }
-        Part { start, end, saves, restores: Vec::new(), blocks, lds_bytes, at: None }
+        Part { start, end, saves, restores: Vec::new(), blocks, lds_bytes, at: None, exit: None }
     }
 
     /// The instructions of block `b` this part runs: from the first, up to the end (`None`) or before the second.
@@ -319,6 +321,25 @@ impl Ctx<'_, '_> {
         self.part = Some(p);
     }
 
+    /// Returns from the program, in a part through its one exit block, so its threads all leave at one place.
+    pub(super) fn part_return(&mut self) {
+        let Some(exit) = self.part.as_ref().map(|p| p.exit) else {
+            self.b.ret(None);
+            return;
+        };
+        let exit = exit.unwrap_or_else(|| {
+            let (here, e) = (self.b.current(), self.b.new_block());
+            self.b.at(e);
+            self.b.ret(None);
+            self.b.at(here);
+            e
+        });
+        if let Some(p) = self.part.as_mut() {
+            p.exit = Some(exit);
+        }
+        self.b.br(exit);
+    }
+
     /// Ends the prologue of a part after the first in its first block, and the blocks the part doesn't run.
     pub(super) fn leave_part(&mut self) {
         let Some(p) = self.part.as_ref() else { return };
@@ -373,7 +394,7 @@ impl Ctx<'_, '_> {
         let (end, on) = (self.b.new_block(), self.b.new_block());
         self.b.cond_br(past, end, on);
         self.b.at(end);
-        self.b.ret(None);
+        self.part_return();
         self.b.at(on);
         let flat = self.op_call("dx.op.flattenedThreadIdInGroup.i32", 96, self.t.i32, &[], RN, &[]);
         let k = self.i32(host_threads.into());
@@ -396,7 +417,7 @@ impl Ctx<'_, '_> {
             let (end, on) = (self.b.new_block(), self.b.new_block());
             self.b.cond_br(done, end, on);
             self.b.at(end);
-            self.b.ret(None);
+            self.part_return();
             self.b.at(on);
             if lds_bytes > 0 {
                 self.copy_lds(false);
