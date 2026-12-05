@@ -255,6 +255,13 @@ fn buffers_at(sources: &crate::ir::sources::Sources<'_>, native: &NativeProgram)
     at
 }
 
+/// Whether `native` traces rays (`image_bvh_intersect_ray`, `image_bvh64_intersect_ray`), which the Core runs only with
+/// ray tracing on; a program whose code doesn't decode doesn't.
+pub fn traces_rays(native: &NativeProgram) -> bool {
+    let Ok(program) = Program::build(&native.code, native.stage, native.wave) else { return false };
+    program.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i.op, Op::ImageBvhIntersectRay | Op::ImageBvh64IntersectRay))
+}
+
 pub fn translate(native: &NativeProgram) -> std::result::Result<Translated, Refusals> {
     translate_with(native, &[], false, None, &[], None, &Known::default())
 }
