@@ -28,8 +28,12 @@ Usage:
   xsemu-core shaders <file | folder>...
       The shader census: every shader container in these files (or embedded in them), by form, stage and wave
       size, and the ones that fail to parse by reason. Prints counts only.
-  xsemu-core warm-up [--full] [--progress-json]
-      Nothing to build yet: reports an empty, complete warm-up.
+  xsemu-core warm-up [--full] [--progress-json] [--settings <file>] [--sandbox <dir>] [--threads <n>] [--warp] [<game folder>]
+      Builds the title's pipelines before it runs: each one its pipeline record (written by every run into
+      the sandbox) says a run bound, in the order it first did, translated and compiled into the caches the
+      next run reads. One either cache holds costs a lookup, so running it again goes on where it stopped.
+      --threads compile threads (default 8). With --progress-json, stdout carries the launcher's warm-up
+      lines and stdin takes {\"cmd\":\"cancel\"}. No game folder, or no record yet: an empty, complete warm-up.
   xsemu-core --version | --help
 
 Options:
@@ -68,11 +72,24 @@ pub struct RunOptions {
     pub input_script: Option<PathBuf>,
 }
 
+/// `warm-up`'s options.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct WarmUpOptions {
+    pub full: bool,
+    pub progress_json: bool,
+    pub settings: Option<PathBuf>,
+    pub sandbox: Option<PathBuf>,
+    pub warp: bool,
+    /// Compile threads; 0 for the warm-up's default.
+    pub threads: usize,
+    pub game: Option<PathBuf>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
     Version,
     Help,
-    WarmUp { progress_json: bool },
+    WarmUp(WarmUpOptions),
     Run(RunOptions),
     Inspect { path: PathBuf, map: bool },
     Shaders { paths: Vec<PathBuf> },
@@ -83,7 +100,28 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
     match first.as_str() {
         "--version" | "-V" | "version" => Ok(Command::Version),
         "--help" | "-h" | "help" => Ok(Command::Help),
-        "warm-up" => Ok(Command::WarmUp { progress_json: args.iter().any(|a| a == "--progress-json") }),
+        "warm-up" => {
+            let mut o = WarmUpOptions::default();
+            let mut it = args[1..].iter();
+            while let Some(a) = it.next() {
+                let mut value = |name: &str| it.next().cloned().ok_or_else(|| format!("{name} needs a value"));
+                match a.as_str() {
+                    "--full" => o.full = true,
+                    "--progress-json" => o.progress_json = true,
+                    "--warp" => o.warp = true,
+                    "--settings" => o.settings = Some(PathBuf::from(value("--settings")?)),
+                    "--sandbox" => o.sandbox = Some(PathBuf::from(value("--sandbox")?)),
+                    "--threads" => {
+                        let v = value("--threads")?;
+                        o.threads = v.parse().ok().filter(|&n| n > 0).ok_or_else(|| format!("--threads: {v} isn't a count of threads"))?;
+                    }
+                    s if s.starts_with("--") => return Err(format!("unknown option {s}")),
+                    s if o.game.is_none() => o.game = Some(PathBuf::from(s)),
+                    _ => return Err("warm-up takes one game folder".into()),
+                }
+            }
+            Ok(Command::WarmUp(o))
+        }
         "inspect" => match &args[1..] {
             [path] if !path.starts_with("--") => Ok(Command::Inspect { path: PathBuf::from(path), map: false }),
             [flag, path] if flag == "--map" && !path.starts_with("--") => Ok(Command::Inspect { path: PathBuf::from(path), map: true }),
@@ -189,7 +227,22 @@ mod tests {
     fn the_launcher_recognises_this_build() {
         assert!(version_line().starts_with("XSEmu "));
         assert!(HELP.contains("--control-pipe") && HELP.contains("--progress-json"));
-        assert_eq!(parse(&args(&["warm-up", "--progress-json"])), Ok(Command::WarmUp { progress_json: true }));
+        let warm = |o: WarmUpOptions| Ok(Command::WarmUp(o));
+        assert_eq!(parse(&args(&["warm-up", "--progress-json"])), warm(WarmUpOptions { progress_json: true, ..Default::default() }));
+        assert_eq!(
+            parse(&args(&["warm-up", "--full", "--progress-json", "--settings", "s.toml", "--threads", "6", r"D:\Games\T"])),
+            warm(WarmUpOptions {
+                full: true,
+                progress_json: true,
+                settings: Some("s.toml".into()),
+                threads: 6,
+                game: Some(r"D:\Games\T".into()),
+                ..Default::default()
+            })
+        );
+        assert!(parse(&args(&["warm-up", "--threads", "0", "T"])).is_err());
+        assert!(parse(&args(&["warm-up", "T", "U"])).is_err());
+        assert!(parse(&args(&["warm-up", "--bogus"])).is_err());
         assert_eq!(parse(&[]), Ok(Command::Help));
         assert_eq!(parse(&args(&["inspect", "T.exe"])), Ok(Command::Inspect { path: "T.exe".into(), map: false }));
         assert_eq!(parse(&args(&["inspect", "--map", "T"])), Ok(Command::Inspect { path: "T".into(), map: true }));

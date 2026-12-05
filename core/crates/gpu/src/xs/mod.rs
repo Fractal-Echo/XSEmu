@@ -87,6 +87,8 @@ pub use fence::signal_from_cpu as signal_fence;
 #[cfg(windows)]
 pub use frame::{Plane, ScreenFrame};
 #[cfg(windows)]
+pub use pipeline::warm;
+#[cfg(windows)]
 pub use queue::presents;
 #[cfg(windows)]
 pub use resource::set_window;

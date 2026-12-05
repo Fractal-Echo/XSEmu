@@ -15,6 +15,8 @@ mod panel;
 mod shaders;
 #[cfg(windows)]
 mod title;
+#[cfg(any(windows, test))]
+mod warmup;
 
 use std::process::ExitCode;
 
@@ -122,17 +124,7 @@ fn main() -> ExitCode {
             print!("{}", cli::HELP);
             ExitCode::SUCCESS
         }
-        Ok(Command::WarmUp { progress_json }) => {
-            if progress_json {
-                println!(r#"{{"ev":"warmup_start","total":0,"full":false,"threads":0}}"#);
-                println!(
-                    r#"{{"ev":"warmup_done","built":0,"failed":0,"left":0,"too_big":0,"took_s":0.0,"complete":true,"cancelled":false,"code":0}}"#
-                );
-            } else {
-                eprintln!("Nothing to warm up: this build runs the Phase 1 harness only.");
-            }
-            ExitCode::SUCCESS
-        }
+        Ok(Command::WarmUp(opts)) => warm_up(&opts),
         Ok(Command::Run(opts)) => run(opts),
         Ok(Command::Inspect { path, map }) => match inspect::run(&path, map) {
             Ok(report) => {
@@ -159,6 +151,24 @@ fn main() -> ExitCode {
             ExitCode::from(2)
         }
     }
+}
+
+#[cfg(windows)]
+fn warm_up(opts: &cli::WarmUpOptions) -> ExitCode {
+    warmup::run(opts)
+}
+
+#[cfg(not(windows))]
+fn warm_up(opts: &cli::WarmUpOptions) -> ExitCode {
+    if opts.progress_json {
+        println!(r#"{{"ev":"warmup_start","total":0,"full":{},"threads":0}}"#, opts.full);
+        println!(
+            r#"{{"ev":"warmup_done","built":0,"failed":0,"left":0,"too_big":0,"took_s":0.0,"complete":true,"cancelled":false,"code":0}}"#
+        );
+    } else {
+        eprintln!("xsemu-core: the warm-up builds on Windows only.");
+    }
+    ExitCode::SUCCESS
 }
 
 #[cfg(windows)]

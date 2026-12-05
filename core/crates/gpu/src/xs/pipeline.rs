@@ -277,6 +277,7 @@ pub enum Programs {
 
 #[cfg(test)]
 mod compile_cost;
+pub mod warm;
 
 #[cfg(test)]
 impl PipelineState {

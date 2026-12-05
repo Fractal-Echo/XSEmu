@@ -508,8 +508,13 @@ fn main_loop(
 /// Where the title's files go: `--sandbox`, else run-sandbox beside the executable, made absolute
 /// before the title's start moves the working directory to its package.
 fn sandbox(opts: &RunOptions) -> windows::core::Result<std::path::PathBuf> {
+    sandbox_of(opts.sandbox.as_deref())
+}
+
+/// The sandbox `given`, else run-sandbox beside the executable, made absolute: the run's, and a warm-up's.
+pub fn sandbox_of(given: Option<&std::path::Path>) -> windows::core::Result<std::path::PathBuf> {
     let os = |e: std::io::Error| windows::core::Error::new(windows::Win32::Foundation::E_FAIL, e.to_string());
-    match &opts.sandbox {
+    match given {
         Some(s) => std::path::absolute(s).map_err(os),
         None => Ok(std::env::current_exe().map_err(os)?.with_file_name("run-sandbox")),
     }

@@ -14,7 +14,7 @@ In a tree where the binary is still `xcl` the exe is `xcl.exe`; the options and 
 
 ```
 XSEmu.exe run [--host-hwnd <hex>] [--control-pipe <name>] [--settings <file.toml>] <game folder | file.exe> [-- game arguments]
-XSEmu.exe warm-up [--full] [--progress-json]
+XSEmu.exe warm-up [--full] [--progress-json] [--settings <file.toml>] [<game folder>]
 ```
 
 - Launcher options sit between `run` and the game folder, so `XSEmu.exe run <folder> a b` still passes
@@ -35,7 +35,9 @@ XSEmu.exe warm-up [--full] [--progress-json]
   The outer process forwards the options to it (environment `XSEMU_HOST_HWND` and `XSEMU_CONTROL_PIPE`) and
   exits with the child's exit code, as today.
 - `warm-up --progress-json`: stdout carries only the JSON lines described under Warm-up; human text goes to
-  stderr. Commands arrive on stdin as JSON lines.
+  stderr. Commands arrive on stdin as JSON lines. The XSEmu Core builds the pipelines the game folder's title bound in earlier runs
+  (its pipeline record), with the game's Core settings file as `--settings`; with no game folder it reports an empty,
+  complete warm-up.
 
 ## Framing
 

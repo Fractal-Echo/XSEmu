@@ -460,6 +460,11 @@ fn below_normal() {
 static CONFIGURED: AtomicUsize = AtomicUsize::new(0);
 static POOL: OnceLock<Option<&'static Pool>> = OnceLock::new();
 
+/// How many times a large compile has been held back for memory so far ([`admit`]).
+pub fn held_for_memory() -> usize {
+    HELD.load(Ordering::Relaxed)
+}
+
 /// The PC's hardware threads.
 pub fn hardware_threads() -> usize {
     std::thread::available_parallelism().map_or(1, |n| n.get())

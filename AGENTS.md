@@ -104,7 +104,8 @@ On Windows: `cargo build --release -p xsemu-core` gives `core\target\release\xse
 `xsemu-core harness --overlay` opens it in a window of its own; to see it inside the launcher, start
 the launcher with `XSEMU_EMULATOR` set to that exe and play a game with the "XSEmu Core" runner.
 `run --input-script <file>` presses the Core's own gamepad (and keyboard) as the file says, one step a line (`5s pad A`, `+2s pad dpad_down hold 0.5`, `present 900 pad menu`), beside `--grab-at` so a run can press through menus and grab each screen; the format is in [core/crates/input/AGENTS.md](core/crates/input/AGENTS.md). Never input through the OS. `run` runs the game's own code until it calls a function the Core lacks, which stops it with that
-function's name; a folder with no `MicrosoftGame.config` runs the harness instead. With
+function's name; a folder with no `MicrosoftGame.config` runs the harness instead. Every run records the pipelines it builds in the title's pipeline record in the sandbox, and
+`xsemu-core warm-up [--progress-json] <game folder>` builds them from it into the caches the next run reads, before Play. With
 `harness.title = true` in the settings file, the harness runs its synthetic title instead and the window shows that title's frames at its own frame rate.
 
 ## Build and test
