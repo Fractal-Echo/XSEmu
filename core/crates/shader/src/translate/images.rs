@@ -2,7 +2,7 @@
 //! or heap root parameter, or to the loads that did on different paths, whose place the translation follows as the
 //! program runs ([`super::descriptors`], [`Place`]), and the image is reached as `ResourceDescriptorHeap[r]`, `r` read
 //! from the resource remap once per wave (`WaveReadLaneFirst`: its index comes from SGPRs, so it is the same in every
-//! lane), plus `uav_offset` for the write view. A T# traced anywhere else is refused by name: an image has no
+//! lane), and the write view from the same remap entry's second dword. A T# traced anywhere else is refused by name: an image has no
 //! memory-addressed form, and one the code builds from constants would need a view the host makes from its words at
 //! pipeline creation (a null descriptor, all zeros, one that reads 0 and drops writes).
 //!
@@ -644,7 +644,7 @@ pub(super) fn lower(cx: &mut Ctx<'_, '_>, op: Op, m: &Mimg) -> Result<()> {
     let undef = cx.b.module.undef(cx.t.i32);
     let class = number_class(cx, m.srsrc);
     if let Some(a) = atomic(op) {
-        let write = cx.write_view(read);
+        let write = cx.write_view(position);
         let at: Vec<Value> = (0..3).map(|c| if c < coords { address[c] } else { undef }).collect();
         return image_atomic(cx, m, a, kind, write, class, &at);
     }
@@ -669,7 +669,7 @@ pub(super) fn lower(cx: &mut Ctx<'_, '_>, op: Op, m: &Mimg) -> Result<()> {
         }
         _ => None,
     };
-    let (class, views, write) = views(cx, &bound, position, read, class, m, level, quad);
+    let (class, views, write) = views(cx, &bound, position, class, m, level, quad);
     let word3 = (!store && views.contains(&true)).then(|| cx.get(Slot::from(m.srsrc) + 3));
     let sampler = bound.sampler.as_ref().map(|at| sampler_of_bound(cx, at, compared));
     let lod = match lod {
@@ -1222,14 +1222,13 @@ fn views(
     cx: &mut Ctx<'_, '_>,
     bound: &Bound,
     position: Value,
-    read: Value,
     class: Value,
     m: &Mimg,
     level: Option<Value>,
     quad: bool,
 ) -> (Value, &'static [bool], Option<Value>) {
     let (srsrc, ssamp) = (m.srsrc, m.ssamp);
-    let write = (bound.view != View::Read).then(|| cx.write_view(read));
+    let write = (bound.view != View::Read).then(|| cx.write_view(position));
     match &bound.view {
         View::Read => (class, &[false], write),
         View::Write => (class, &[true], write),
