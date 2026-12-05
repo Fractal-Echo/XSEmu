@@ -12,6 +12,7 @@ use super::signature::RootSignature;
 type This = *mut Com<GraphicsList>;
 
 fn roots(p: This, f: impl FnOnce(&mut Roots)) {
+    let _cpu = crate::cpu_times::time(crate::cpu_times::Call::RootArgs);
     // SAFETY: the table only reaches these functions through our graphics lists.
     unsafe { (*p).inner.rec() }.roots(f);
 }
@@ -22,6 +23,7 @@ fn point(roots: &mut Roots, compute: bool) -> &mut RootArgs {
 
 /// `SetDescriptorHeaps`: the CBV/SRV/UAV heap and the sampler heap a shader reaches dynamically.
 unsafe extern "system" fn set_descriptor_heaps(p: This, count: u32, heaps: *const *mut c_void) {
+    let _cpu = crate::cpu_times::time(crate::cpu_times::Call::RootArgs);
     if heaps.is_null() {
         return;
     }
@@ -41,6 +43,7 @@ unsafe extern "system" fn set_descriptor_heaps(p: This, count: u32, heaps: *cons
 }
 
 fn set_signature(p: This, compute: bool, signature: *mut c_void) {
+    let _cpu = crate::cpu_times::time(crate::cpu_times::Call::RootArgs);
     // SAFETY: the title's root signature pointer, or null.
     let ours = unsafe { downcast::<RootSignature>(signature) }.is_some();
     if !signature.is_null() && !ours {

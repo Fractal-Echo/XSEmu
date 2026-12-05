@@ -7,6 +7,7 @@
 
 #[cfg(windows)]
 pub mod blit;
+pub mod cpu_times;
 #[cfg(windows)]
 pub mod d3d;
 #[cfg(windows)]
@@ -63,6 +64,14 @@ pub const SETTINGS: &[Def] = &[
         group: "GPU",
         label: "Time draws and dispatches",
         help: "Diagnostics: bracket each draw and dispatch with two GPU timestamps and, with gpu.activity on, log every 10 seconds the programs whose calls took the most GPU time. Costs two timestamps a call.",
+        kind: Kind::Bool { default: false },
+        apply: Apply::Restart,
+    },
+    Def {
+        id: "gpu.cpu_times",
+        group: "GPU",
+        label: "Time D3D12.X calls on the CPU",
+        help: "Diagnostics: time each D3D12.X call the title's threads make into the Core (draws, dispatches, ExecuteIndirect, pipeline and root argument sets, barriers, copies, clears, ExecuteCommandLists, page remaps, presents) and, with gpu.activity on, log every 10 seconds each kind's calls, time, time a call and longest call. Costs two clock reads a call.",
         kind: Kind::Bool { default: false },
         apply: Apply::Restart,
     },

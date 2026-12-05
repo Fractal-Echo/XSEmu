@@ -1540,6 +1540,7 @@ type List = *mut Com<GraphicsList>;
 
 /// `SetPipelineState(pipeline)`: the pipeline the list's dispatches run.
 unsafe extern "system" fn set_pipeline_state(p: List, pipeline: *mut c_void) {
+    let _cpu = crate::cpu_times::time(crate::cpu_times::Call::Pipeline);
     // SAFETY: the title's pipeline pointer.
     match unsafe { ComPtr::<PipelineState>::from_title(pipeline) } {
         // SAFETY: the table only reaches these functions through our graphics lists.
@@ -1553,6 +1554,7 @@ unsafe extern "system" fn set_pipeline_state(p: List, pipeline: *mut c_void) {
 }
 
 fn dispatch_with(p: List, site: &'static str, groups: impl FnOnce([u32; 3]) -> [u32; 3]) {
+    let _cpu = crate::cpu_times::time(crate::cpu_times::Call::Dispatch);
     let issue = |l: &ID3D12GraphicsCommandList, threads| {
         let [x, y, z] = groups(threads);
         // SAFETY: a recording host list.
