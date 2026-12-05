@@ -112,6 +112,15 @@ fn private_bytes() -> u64 {
     if ok.is_ok() { c.PrivateUsage as u64 } else { 0 }
 }
 
+fn peak_mib() -> (u64, u64) {
+    use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows::Win32::System::Threading::GetCurrentProcess;
+    let mut c = PROCESS_MEMORY_COUNTERS { cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32, ..Default::default() };
+    // SAFETY: a counters struct of the size it says, for this process.
+    let _ = unsafe { GetProcessMemoryInfo(GetCurrentProcess(), &raw mut c, c.cb) };
+    ((c.PeakPagefileUsage >> 20) as u64, (c.PeakWorkingSetSize >> 20) as u64)
+}
+
 #[test]
 #[ignore = "a lever: times the host's compiles of captured pipelines"]
 fn compile_cost() {
@@ -144,13 +153,14 @@ fn compile_cost() {
         let (ms, stages) = match cost(device, &file) {
             Ok(cold) => cold,
             Err(why) => {
-                println!("#{n} refused: {}", why.chars().take(160).collect::<String>());
+                println!("#{n} refused: {} (peak commit/ws MiB {:?})", why.chars().take(160).collect::<String>(), peak_mib());
                 if std::env::var_os("XSEMU_D3D12_DEBUG").is_some() {
                     crate::xs::entry::tests::print_debug_errors();
                 }
                 continue;
             }
         };
+        println!("  peak commit/ws MiB after #{n}: {:?}", peak_mib());
         total += ms;
         count += 1;
         let stages: Vec<String> = stages.iter().map(|(s, b)| format!("{s} {b}")).collect();
