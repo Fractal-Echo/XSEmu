@@ -447,6 +447,10 @@ fn sample(probe: &mut crate::sys::Probe, waits: &mut Waits, places: &mut Places)
         commit_total: raw.system.commit_total,
         commit_limit: raw.system.commit_limit,
         pipeline_waits,
+        compiles: {
+            let c = crate::gpu::compiles();
+            verdict::Compiles { running: c.running, held: c.held, longest_s: c.oldest.map_or(0.0, |t| t.elapsed().as_secs_f32()) }
+        },
     });
 
     Snapshot {
