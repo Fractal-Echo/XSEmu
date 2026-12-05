@@ -215,6 +215,13 @@ pub struct Body {
     pub blocks: Vec<Vec<InstId>>,
 }
 
+#[cfg(test)]
+impl Body {
+    pub(crate) fn op(&self, id: InstId) -> &Op {
+        &self.insts[id.0 as usize].op
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Function {
     pub name: String,

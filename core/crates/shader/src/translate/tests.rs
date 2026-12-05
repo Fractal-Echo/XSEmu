@@ -93,6 +93,41 @@ fn check(name: &str, t: &Translated) {
     }
 }
 
+thread_local! {
+    /// The module and main function of the last program translated on this thread.
+    pub(super) static LAST: std::cell::RefCell<Option<(Module, crate::dxil::FuncId)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Of the last program translated, how many of main's conditional branches test `WaveReadLaneFirst`'s result, and
+/// how many test anything else.
+fn branches_through_first_lane() -> (usize, usize) {
+    LAST.with(|last| {
+        let last = last.borrow();
+        let (m, main) = last.as_ref().expect("a program was translated");
+        let body = m.function(*main).body.as_ref().expect("main has a body");
+        let op = |v: Value| match v {
+            Value::Inst(id) => Some(body.op(id)),
+            _ => None,
+        };
+        let first_lane = |c: Value| match op(c) {
+            Some(&crate::dxil::Op::Cmp(Pred::INe, w, _)) => {
+                matches!(op(w), Some(&crate::dxil::Op::Call(f, _)) if m.function(f).name == "dx.op.waveReadLaneFirst.i32")
+            }
+            _ => false,
+        };
+        let conds: Vec<Value> = body
+            .insts
+            .iter()
+            .filter_map(|i| match i.op {
+                crate::dxil::Op::CondBr { cond, .. } => Some(cond),
+                _ => None,
+            })
+            .collect();
+        let uniform = conds.iter().filter(|&&c| first_lane(c)).count();
+        (uniform, conds.len() - uniform)
+    })
+}
+
 /// A loop on a user SGPR, a branch on EXEC around a divergent section, conversions and lane reads.
 #[test]
 fn loops_and_divergence_translate_to_valid_dxil() {
@@ -122,6 +157,28 @@ fn loops_and_divergence_translate_to_valid_dxil() {
     let t = translate(&cs(code, 2)).unwrap();
     assert_eq!(t.user_sgprs, 2);
     check("loops", &t);
+    assert_eq!(branches_through_first_lane().0, 2, "the loop's SCC test and the EXEC skip read their condition's first lane");
+}
+
+/// A console branch reads its condition's first lane, so the host sees it's uniform; the per-lane branch the translator
+/// adds round a dump store tests the lane's own condition.
+#[test]
+fn console_branches_read_their_conditions_first_lane() {
+    use Item::*;
+    use Op::*;
+    use Operand::*;
+    let code = assemble(vec![
+        sopc(SCmpLtU32, Sgpr(0), Int(4)),
+        Branch(SCbranchScc1, "skip"),
+        vop(VAddNcU32, ValuEnc::Vop2, 1, &[Int(1), Vgpr(0)]),
+        Label("skip"),
+        Item::I(sopp(SEndpgm, 0)),
+    ]);
+    let t = translate_dumping(&cs(code, 1), &[Vgpr(1)]).unwrap();
+    check("uniform-branches", &t);
+    let (uniform, per_lane) = branches_through_first_lane();
+    assert_eq!(uniform, 1, "the SCC branch");
+    assert!(per_lane > 0, "the dump stores where the thread is in the group");
 }
 
 #[test]

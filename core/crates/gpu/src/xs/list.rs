@@ -443,6 +443,9 @@ impl Recorder {
         let args = if compute { &r.roots.compute } else { &r.roots.graphics };
         let binder::UserData { sgprs: mut user, spilled } = binder::user_data(layout, stage, args, &r.roots)?;
         if !spilled.is_empty() {
+            if !binder::spills() {
+                return Err("the program's root layout reaches past user-data dword 15, which gpu.spill_user_data (off) would spill".into());
+            }
             let allocator = r.allocator.as_ref().ok_or("no allocator to spill the root layout's user data into")?;
             let bytes = spilled.len() as u64 * 4;
             let at = allocator.inner.allocate(bytes, 16).map_err(|e| format!("no allocator memory for the spilled user data: {e}"))?;
