@@ -3597,6 +3597,10 @@ fn image(k: u64, format: u32, dim: u8, size: [u32; 3], written: bool) -> Image {
 /// array through an S# that forces unnormalized coordinates and has no mip filter; through an S# with a LOD bias of
 /// -1; and with the steps a quarter as far in y through a 16x anisotropic S# (a ratio of exactly 4); then three of
 /// those again with A16 coordinates.
+/// Last, loads whose results only integer to float conversions read, so each takes the views its conversions name
+/// (RGBA8 SINT through `_i32` ones, RGBA8 UINT through `_u32` ones, and two channels of the SINT one through a byte's
+/// and an `_i32` one, which leave either), and a store of `v_cvt_f32_u32` results to an RGBA32 float image, which
+/// takes the float view alone.
 fn image_cases() -> Vec<Case> {
     use Operand::*;
     let v = Vgpr;
@@ -4438,6 +4442,24 @@ fn image_cases() -> Vec<Case> {
         let mut case = image_case(format!("image-descriptor-spills-{wave:?}"), wave, a.finish(), images, dump, floats);
         case.groups = 2;
         out.push(case);
+
+        let images = vec![image(0, 61, 1, [8, 8, 1], false), image(1, 60, 1, [8, 8, 1], false), image(2, 77, 1, [8, 8, 1], true)];
+        let mut a = Asm::new();
+        prologue(&mut a, 3);
+        a.image("image_load", 4, 1, 8, 0, 0xF, 1);
+        a.image("image_load", 8, 1, 16, 0, 0xF, 1);
+        a.image("image_load", 12, 1, 8, 0, 0x3, 1);
+        for c in 0..4 {
+            a.v("v_cvt_f32_i32", 20 + c, &[v(4 + c)]);
+            a.v("v_cvt_f32_u32", 24 + c, &[v(8 + c)]);
+            a.v("v_cvt_f32_u32", 30 + c, &[v(c)]);
+        }
+        a.v("v_cvt_f32_ubyte0", 28, &[v(12)]);
+        a.v("v_cvt_f32_i32", 29, &[v(13)]);
+        a.image("image_store", 30, 1, 24, 0, 0xF, 1);
+        let dump: Vec<Operand> = (20..30).map(v).collect();
+        let floats = vec![true; dump.len()];
+        out.push(image_case(format!("image-classes-from-use-{wave:?}"), wave, a.finish(), images, dump, floats));
     }
     out
 }

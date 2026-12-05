@@ -284,6 +284,81 @@ mod tests {
         access
     }
 
+    /// A compute program that reads a T# from the table at `IMAGE_TABLE` and runs `access` (`image_load` or `image_store`
+    /// of four channels) at x = the thread, y = 0: a load's results each read by the next of `ops` into v12 on and
+    /// stored, so the cleanup keeps them, or a store's data each written by the next of `ops` from v0.
+    fn classed(wave: Wave, access: &str, ops: &[&str]) -> NativeProgram {
+        let mut a = Asm::new();
+        a.sop1("s_mov_b32", Sgpr(4), Sgpr(0));
+        a.sop1("s_mov_b32", Sgpr(5), Literal((IMAGE_TABLE >> 32) as u32));
+        a.smem("s_load_dwordx8", 16, 4, 0, None);
+        a.inst(crate::testing::op("s_waitcnt"), Fields::Sopp { simm16: 0 });
+        a.v("v_mov_b32", 20, &[Vgpr(0)]);
+        a.v("v_mov_b32", 21, &[Int(0)]);
+        let store = access == "image_store";
+        for k in 0..4u8 {
+            if store {
+                a.v(ops[usize::from(k) % ops.len()], 8 + k, &[Vgpr(0)]);
+            }
+        }
+        a.image(access, 8, 20, 16, 0, 0xF, 1);
+        if !store {
+            a.v("v_lshlrev_b32", 1, &[Int(4), Vgpr(0)]);
+            for k in 0..4u8 {
+                a.v(ops[usize::from(k) % ops.len()], 12 + k, &[Vgpr(8 + k)]);
+                a.global("global_store_dword", 0, 12 + k, 1, Some(Sgpr(4)), 4 * i16::from(k));
+            }
+        }
+        let case = Case {
+            name: String::new(),
+            code: a.finish(),
+            pixel: None,
+            wave,
+            threads: 64,
+            groups: 1,
+            user_data: vec![IMAGE_TABLE as u32],
+            dump: Vec::new(),
+            floats: Vec::new(),
+            memory: vec![(IMAGE_TABLE, vec![0; 64])],
+            images: Vec::new(),
+        };
+        case.native()
+    }
+
+    fn part_names(a: &Access) -> Vec<&'static str> {
+        a.parts.iter().map(|p| p.0).collect()
+    }
+
+    /// A load whose results only integer to float conversions read takes the view they name, with no number format
+    /// read and no float view; one they leave the sign of keeps both integer views; one read otherwise, or a sample,
+    /// keeps all three. A store of conversion results takes the view of their type alone.
+    #[test]
+    fn a_type_the_code_shows_fixes_the_view() {
+        for wave in [Wave::W32, Wave::W64] {
+            let one = |access: &str, ops: &[&str]| {
+                let a = the_access(&classed(wave, access, ops), &Known::default(), access);
+                eprintln!("{wave:?} {access} by {ops:?}: made {} kept {}; parts {}", a.cost.made, a.cost.kept, parts(&a));
+                a
+            };
+            let switched = one("image_load", &["v_add_nc_u32"]);
+            assert!(["number format", "float view", "integer views"].iter().all(|p| part_names(&switched).contains(p)), "{switched:?}");
+            let moved = one("image_load", &["v_cvt_f32_u32", "v_mov_b32"]);
+            assert_eq!(part_names(&moved), part_names(&switched), "{moved:?}");
+            for ops in [&["v_cvt_f32_u32"][..], &["v_cvt_f32_i32", "v_cvt_f64_i32"]] {
+                let fixed = one("image_load", ops);
+                assert!(!part_names(&fixed).iter().any(|p| ["number format", "float view"].contains(p)), "{fixed:?}");
+                assert!(part_names(&fixed).contains(&"integer views"), "{fixed:?}");
+                assert!(fixed.cost.kept < switched.cost.kept, "{fixed:?} against {switched:?}");
+            }
+            let either = one("image_load", &["v_cvt_f32_u32", "v_cvt_f32_i32", "v_cvt_f32_ubyte1"]);
+            assert!(part_names(&either).contains(&"number format") && !part_names(&either).contains(&"float view"), "{either:?}");
+            let stored = one("image_store", &["v_cvt_f32_u32"]);
+            let moved = one("image_store", &["v_mov_b32"]);
+            assert!(!part_names(&stored).contains(&"number format") && part_names(&moved).contains(&"number format"), "{stored:?}");
+            assert!(stored.cost.kept < moved.cost.kept, "{stored:?} against {moved:?}");
+        }
+    }
+
     fn parts(a: &Access) -> String {
         a.parts
             .iter()

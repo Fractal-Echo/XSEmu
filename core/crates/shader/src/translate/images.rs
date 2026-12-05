@@ -44,8 +44,9 @@
 //! `image_get_lod` reads none either: it works the level out in the shader from the quad's derivatives, the T#'s size
 //! and the S#'s and T#'s clamps ([`lod_query`]). A view's
 //! component type has to match its format's, which is only known when the shader runs, so each access branches on the
-//! T#'s number format (in the SGPRs the load filled): UINT and SINT formats go through an integer view, every other
-//! format through a float one (a float image's atomics as compare-exchanges). A load gives the channels `dmask` picks,
+//! T#'s number format (in the SGPRs the load filled, its class looked up in one table, [`number_class`]): UINT and SINT
+//! formats go through an integer view, every other format through a float one (a float image's atomics as
+//! compare-exchanges), but where the code shows the type the title declared the image with ([`classes`]). A load gives the channels `dmask` picks,
 //! in order, to `v[vdata]` on, and a store writes the ones it picks, the rest 0; with D16 16 bits each, two to a VGPR,
 //! and with A16 the address likewise, all but its leading VGPRs: texel offsets, a reference and derivatives stay
 //! 32-bit (16-bit derivatives are the `_g16` forms, as LLVM lowers them on targets that have those) and a bias is a
@@ -71,8 +72,9 @@ use crate::container::NativeProgram;
 use crate::container::native::RootType;
 use crate::dxil::entry::shape;
 use crate::dxil::{BinOp, CastOp, Const, Pred};
-use crate::ir::effects::address_count;
-use crate::ir::sources::Sources;
+use crate::ir::BlockId;
+use crate::ir::effects::{Reg, address_count, effects};
+use crate::ir::sources::{Source, Sources};
 use crate::isa::{Fields, Mimg, Op, Operand};
 
 /// Why a static sampler is refused where the host can't place it, which may change from one creation to the next.
@@ -87,6 +89,8 @@ pub(super) struct Bound {
     pub sampler: Option<SamplerAt>,
     /// Whether it is a gather.
     pub gather: bool,
+    /// The views by number class it branches to ([`classes`]).
+    pub classes: &'static [u32],
 }
 
 /// Every image instruction's [`Bound`], by block and index.
@@ -148,6 +152,14 @@ pub(super) enum View {
 const F32: u32 = 9;
 const I32: u32 = 4;
 const U32: u32 = 5;
+
+/// Every view a T#'s number class may need, in class order (0 float, 1 UINT, 2 SINT, as [`number_class`] reads it).
+const CLASSES: [u32; 3] = [F32, U32, I32];
+
+/// The number class (as [`number_class`] reads it) whose view has component type `ty`.
+fn class_of(ty: u32) -> i64 {
+    CLASSES.iter().position(|&c| c == ty).expect("a class's component type") as i64
+}
 
 /// The operations this module takes.
 fn taken(op: Op) -> bool {
@@ -320,6 +332,7 @@ fn bind_with(
     traced: &mut Traced,
 ) -> Result<Bounds> {
     let mut found = Vec::new();
+    let readers = Readers::new(sources);
     for (b, block) in sources.program.blocks.iter().enumerate() {
         for (i, inst) in block.insts.iter().enumerate() {
             let Fields::Mimg(m) = &inst.fields else { continue };
@@ -340,7 +353,8 @@ fn bind_with(
                 true => Some(sampler_of(sources, native, (b, i), inst.op, m.ssamp, statics, traced)?),
                 false => None,
             };
-            found.push(((b, i), inst.op, Bound { place, view, sampler, gather: is_gather(inst.op) }));
+            let classes = classes(sources, &readers, (b, i), inst.op, m);
+            found.push(((b, i), inst.op, Bound { place, view, sampler, gather: is_gather(inst.op), classes }));
         }
     }
     let stores: Vec<Bound> = found.iter().filter(|(_, op, _)| writes(*op)).map(|(_, _, b)| b.clone()).collect();
@@ -398,6 +412,104 @@ fn bind_with(
         }
     }
     Ok(found.into_iter().map(|(at, _, b)| (at, b)).collect())
+}
+
+/// The instructions that read each VGPR, by block and index; none where any instruction reads registers by an index,
+/// which hides what it reads.
+struct Readers(Option<HashMap<u8, Vec<(usize, usize)>>>);
+
+impl Readers {
+    fn new(sources: &Sources) -> Readers {
+        let mut readers: HashMap<u8, Vec<(usize, usize)>> = HashMap::new();
+        for (b, block) in sources.program.blocks.iter().enumerate() {
+            for (i, inst) in block.insts.iter().enumerate() {
+                let e = effects(inst, sources.program.wave);
+                if e.indexed {
+                    return Readers(None);
+                }
+                for r in e.reads {
+                    if let Reg::V(v) = r {
+                        readers.entry(v).or_default().push((b, i));
+                    }
+                }
+            }
+        }
+        Readers(Some(readers))
+    }
+}
+
+/// The views by number class (DXIL component types) the access at `at` branches to: one where the title's declared
+/// type shows in the code around it, else all three, picked by the T#'s format as the shader runs. A load whose every
+/// result dword is read, and only by integer to float conversions, was declared integer: unsigned where they are all
+/// `_u32` or `_u16` ones, signed where they are all `_i32` or `_i16` ones, and either (picked as the shader runs) where
+/// they mix or read bytes. A store whose every stored dword is written by a conversion to one type was declared that
+/// type. Anything else (moves, arithmetic and bitwise operations, which `asuint` and `asfloat` leave in either type,
+/// a result no instruction reads, D16 data) branches on all three; so do samples, gathers and atomics.
+fn classes(sources: &Sources, readers: &Readers, at: (usize, usize), op: Op, m: &Mimg) -> &'static [u32] {
+    let found = match op {
+        Op::ImageLoad | Op::ImageLoadMip if !m.d16 => used_as(sources, readers, at, m),
+        Op::ImageStore if !m.d16 => stored_as(sources, at, m),
+        _ => None,
+    };
+    found.unwrap_or(&CLASSES)
+}
+
+fn used_as(sources: &Sources, readers: &Readers, at: (usize, usize), m: &Mimg) -> Option<&'static [u32]> {
+    let readers = readers.0.as_ref()?;
+    let load = Source::At(at.0 as BlockId, at.1);
+    let (mut unsigned, mut signed) = (true, true);
+    for c in 0..m.dmask.count_ones() as u8 {
+        let v = m.vdata.checked_add(c)?;
+        let mut read = false;
+        for &(b, i) in readers.get(&v).into_iter().flatten() {
+            if !sources.definitions(b as BlockId, i, Reg::V(v))?.contains(&load) {
+                continue;
+            }
+            let (u, s) = match sources.program.blocks[b].insts[i].op.name() {
+                "v_cvt_f32_u32" | "v_cvt_f64_u32" | "v_cvt_f16_u16" => (true, false),
+                "v_cvt_f32_i32" | "v_cvt_f64_i32" | "v_cvt_f16_i16" => (false, true),
+                "v_cvt_f32_ubyte0" | "v_cvt_f32_ubyte1" | "v_cvt_f32_ubyte2" | "v_cvt_f32_ubyte3" => (false, false),
+                _ => return None,
+            };
+            (unsigned, signed, read) = (unsigned && u, signed && s, true);
+        }
+        if !read {
+            return None;
+        }
+    }
+    Some(match (unsigned, signed) {
+        (true, false) => &[U32],
+        (false, true) => &[I32],
+        _ => &[U32, I32],
+    })
+}
+
+fn stored_as(sources: &Sources, at: (usize, usize), m: &Mimg) -> Option<&'static [u32]> {
+    let mut class: Option<&'static [u32]> = None;
+    for c in 0..m.dmask.count_ones() as u8 {
+        let v = m.vdata.checked_add(c)?;
+        for source in sources.definitions(at.0 as BlockId, at.1, Reg::V(v))? {
+            let Source::At(b, i) = source else { return None };
+            let inst = &sources.program.blocks[b as usize].insts[i];
+            if let Fields::Valu(valu) = &inst.fields
+                && valu.sdwa.is_some_and(|s| s.dst_sel != 6)
+            {
+                return None;
+            }
+            let this: &'static [u32] = match inst.op.name() {
+                "v_cvt_f32_u32" | "v_cvt_f32_i32" | "v_cvt_f32_f16" | "v_cvt_f32_f64" => &[F32],
+                "v_cvt_f32_ubyte0" | "v_cvt_f32_ubyte1" | "v_cvt_f32_ubyte2" | "v_cvt_f32_ubyte3" => &[F32],
+                "v_cvt_u32_f32" | "v_cvt_u32_f64" => &[U32],
+                "v_cvt_i32_f32" | "v_cvt_i32_f64" | "v_cvt_flr_i32_f32" | "v_cvt_rpi_i32_f32" => &[I32],
+                _ => return None,
+            };
+            if class.is_some_and(|c| c != this) {
+                return None;
+            }
+            class = Some(this);
+        }
+    }
+    class
 }
 
 /// Why a sample with a level clamp (`_cl`) from an image a store may reach is refused: the shader's own filtering of a
@@ -679,7 +791,10 @@ pub(super) fn lower(cx: &mut Ctx<'_, '_>, op: Op, m: &Mimg) -> Result<()> {
     let sample_coords = if cube { 4 } else { coords };
     let undef = cx.b.module.undef(cx.t.i32);
     cx.part("number format");
-    let class = number_class(cx, m.srsrc);
+    let class = match bound.classes {
+        &[one] => cx.i32(class_of(one)),
+        _ => number_class(cx, m.srsrc),
+    };
     if let Some(a) = atomic(op) {
         let write = cx.write_view(position);
         let at: Vec<Value> = (0..3).map(|c| if c < coords { address[c] } else { undef }).collect();
@@ -726,10 +841,19 @@ pub(super) fn lower(cx: &mut Ctx<'_, '_>, op: Op, m: &Mimg) -> Result<()> {
         cx.b.cond_br(active, body, join);
         cx.b.at(body);
     }
-    let kinds: Vec<(bool, u32)> = views.iter().flat_map(|&w| [F32, U32, I32].map(|ty| (w, ty))).collect();
+    let kinds: Vec<(bool, u32)> = views.iter().flat_map(|&w| bound.classes.iter().map(move |&ty| (w, ty))).collect();
     let blocks: Vec<_> = kinds.iter().map(|_| cx.b.new_block()).collect();
-    let cases = (1..blocks.len()).map(|c| (cx.b.module.constant(Const::Int(cx.t.i32, c as i64)), blocks[c])).collect();
-    cx.b.switch(class, blocks[0], cases);
+    if blocks.len() == 1 {
+        cx.b.br(blocks[0]);
+    } else {
+        let cases = (1..blocks.len())
+            .map(|c| {
+                let (written, ty) = kinds[c];
+                (cx.b.module.constant(Const::Int(cx.t.i32, class_of(ty) + 3 * i64::from(written))), blocks[c])
+            })
+            .collect();
+        cx.b.switch(class, blocks[0], cases);
+    }
     let mut results = Vec::new();
     for (&block, &(written, ty)) in blocks.iter().zip(&kinds) {
         cx.b.at(block);
