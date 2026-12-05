@@ -13,7 +13,9 @@
 //! optimisation): constants a bind knows fold in the cleanup, so only the kept count shows them.
 //! `XSEMU_COMPILE_WORD3` (hex) translates each program for that V# word 3 at every place its V#s are read from, as
 //! though each bind read it there (`gpu.specialize_buffers`); unset, for any. With it, `XSEMU_COMPILE_RUNS` also takes
-//! each of the first `KNOWN_RUNS` places as in a known run. `XSEMU_COMPILE_APART` translates each as though its binds
+//! each of the first `KNOWN_RUNS` places as in a known run, and `XSEMU_COMPILE_VIEWS` each of the first `TYPED_VIEWS`
+//! places as read through a typed view (only accesses by index alone with an OOB_SELECT 0 or 1 word 3 such as
+//! `0004DFAC` take one, `memory::view_takes`). `XSEMU_COMPILE_APART` translates each as though its binds
 //! found every image pair apart (`Known::images_apart`). Run it on a PC with the GPU in question:
 //! `XSEMU_TEST_HARDWARE=1 XSEMU_COMPILE_LIST=list.txt cargo test --release -p xsemu-gpu compile_cost -- --ignored --nocapture`.
 //!
@@ -39,7 +41,7 @@ use crate::xs::com::downcast;
 use crate::xs::device::Device;
 use crate::xs::entry::tests::title_device;
 use crate::xs::{graphics, serialized};
-use xsemu_shader::binding::KNOWN_RUNS;
+use xsemu_shader::binding::{KNOWN_RUNS, TYPED_VIEWS};
 use xsemu_shader::container::StageIo;
 use xsemu_shader::testing::accesses::{self, Access, Reach};
 use xsemu_shader::translate::{self, Known};
@@ -60,7 +62,10 @@ fn known(native: &xsemu_shader::container::NativeProgram) -> Known {
     let runs = std::env::var_os("XSEMU_COMPILE_RUNS").is_some();
     let buffer_runs =
         if runs { places.iter().take(KNOWN_RUNS as usize).enumerate().map(|(k, &p)| (p, k as u8)).collect() } else { Vec::new() };
-    Known { buffer_word3: places.into_iter().map(|p| (p, word3)).collect(), buffer_runs, images_apart }
+    let views = std::env::var_os("XSEMU_COMPILE_VIEWS").is_some();
+    let buffer_views =
+        if views { places.iter().take(TYPED_VIEWS as usize).enumerate().map(|(k, &p)| (p, k as u8)).collect() } else { Vec::new() };
+    Known { buffer_word3: places.into_iter().map(|p| (p, word3)).collect(), buffer_runs, buffer_views, images_apart }
 }
 
 /// A compile's milliseconds, and each stage's name and DXIL bytes.

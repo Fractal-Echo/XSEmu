@@ -75,6 +75,11 @@ pub fn bytes(layout: u8) -> u32 {
     LAYOUTS[usize::from(layout)].last().map_or(0, |&(at, width)| u32::from(at + width) / 8)
 }
 
+/// The element bytes of format `value`; `None` for no format.
+pub fn element_bytes(value: u32) -> Option<u32> {
+    format(value).map(|(layout, _)| bytes(layout))
+}
+
 /// The constants the shader looks a format up in: a byte per format (layout, number format above it) eight to a word,
 /// and a word per layout (channel count, element bytes, then each channel's offset and width).
 fn tables() -> (Vec<i64>, Vec<i64>) {

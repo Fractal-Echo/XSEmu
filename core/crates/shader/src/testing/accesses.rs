@@ -273,7 +273,7 @@ mod tests {
     /// What the binder would give a pipeline for `native`: `WORD3` at each V# place, and its images apart.
     fn known(native: &NativeProgram) -> Known {
         let places = buffer_places(native).unwrap();
-        Known { buffer_word3: places.into_iter().map(|p| (p, WORD3)).collect(), buffer_runs: Vec::new(), images_apart: true }
+        Known { buffer_word3: places.into_iter().map(|p| (p, WORD3)).collect(), images_apart: true, ..Known::default() }
     }
 
     fn the_access(native: &NativeProgram, known: &Known, op: &str) -> Access {
@@ -408,6 +408,34 @@ mod tests {
                         assert!(known.cost.kept * 4 < generic.cost.kept, "{known:?} against {generic:?}");
                     }
                 }
+            }
+        }
+    }
+
+    /// A typed buffer access by index alone at a place a typed view stands for lowers to one load or store on the
+    /// view's handle: no directory, no address, no format decode, a handful of instructions kept against the word-3-known
+    /// decode's.
+    #[test]
+    fn a_typed_view_keeps_a_handful_of_instructions_per_typed_access() {
+        const STRUCTURED: u32 = WORD3 & !(3 << 28);
+        for wave in [Wave::W32, Wave::W64] {
+            for access in ["buffer_load_format_x", "buffer_load_format_xyzw", "buffer_store_format_xyzw"] {
+                let native = program(wave, access, false, false);
+                let places = buffer_places(&native).unwrap();
+                let word3 = Known { buffer_word3: places.iter().map(|&p| (p, STRUCTURED)).collect(), ..Known::default() };
+                let viewed = Known { buffer_views: places.iter().map(|&p| (p, 0)).collect(), ..word3.clone() };
+                let (word3, viewed) = (the_access(&native, &word3, access), the_access(&native, &viewed, access));
+                eprintln!(
+                    "{wave:?} {access}: made {} kept {} word 3 known, made {} kept {} through a typed view; view parts {}",
+                    word3.cost.made,
+                    word3.cost.kept,
+                    viewed.cost.made,
+                    viewed.cost.kept,
+                    parts(&viewed)
+                );
+                assert!(viewed.cost.kept <= 16, "{viewed:?}");
+                assert!(viewed.cost.kept * 5 < word3.cost.kept, "{viewed:?} against {word3:?}");
+                assert!(!viewed.parts.iter().any(|(p, _)| matches!(*p, "directory" | "format decode")), "{viewed:?}");
             }
         }
     }
