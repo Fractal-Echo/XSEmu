@@ -1460,7 +1460,7 @@ fn dispatch_with(p: List, site: &'static str, groups: impl FnOnce([u32; 3]) -> [
         let [x, y, z] = groups(threads);
         // SAFETY: a recording host list.
         unsafe { l.Dispatch(x, y, z) };
-        Some([x, y, z])
+        super::call_times::Shape::Groups([x, y, z])
     };
     // SAFETY: the table only reaches these functions through our graphics lists.
     match unsafe { (*p).inner.rec.dispatch(issue) } {

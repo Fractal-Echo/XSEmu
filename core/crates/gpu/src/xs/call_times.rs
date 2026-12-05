@@ -3,7 +3,8 @@
 //! read when the title resets the allocator (when its fence says the GPU is done). The times are
 //! summed by the programs the call ran, each named by an FNV-1a hash of its console code and its
 //! length in dwords, and `gpu.activity`'s thread logs the programs that took the most GPU time every
-//! 10 seconds, with the groups of each one's longest dispatch (or that it was indirect), so a queue's
+//! 10 seconds, with the groups of each one's longest dispatch; for an indirect one, where its
+//! arguments are and the groups (and count) they held when its allocator was reset. So a queue's
 //! busy time can be named down to its programs. Plain Rust but for the host's timestamps.
 
 use std::collections::BTreeMap;
@@ -74,29 +75,41 @@ impl Call {
     }
 }
 
+/// How a call was sized.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Shape {
+    #[default]
+    Draw,
+    /// A dispatch of the groups the CPU gave.
+    Groups([u32; 3]),
+    /// An indirect dispatch: its first command's and its count's title addresses, its most commands, and the first
+    /// command's groups and the count as they were when its allocator was reset (None where they couldn't be read).
+    Indirect { args: u64, max: u32, count: Option<u64>, held: Option<[u32; 3]>, counted: Option<u32> },
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Sum {
     pub calls: u64,
     pub ns: u64,
     pub longest_ns: u64,
-    /// The groups of the longest call, a dispatch's that the CPU gave; None for an indirect one or a draw.
-    pub longest_groups: Option<[u32; 3]>,
+    /// How the longest call was sized.
+    pub longest_shape: Shape,
 }
 
 impl Sum {
-    fn take(&mut self, calls: u64, ns: u64, longest_ns: u64, groups: Option<[u32; 3]>) {
+    fn take(&mut self, calls: u64, ns: u64, longest_ns: u64, shape: Shape) {
         self.calls += calls;
         self.ns += ns;
         if longest_ns >= self.longest_ns {
             self.longest_ns = longest_ns;
-            self.longest_groups = groups;
+            self.longest_shape = shape;
         }
     }
 }
 
-/// Adds timed calls, as `(call, its groups, begin tick, end tick)`; a pair never written (both 0) is a
+/// Adds timed calls, as `(call, its shape, begin tick, end tick)`; a pair never written (both 0) is a
 /// call whose list never ran, and isn't counted.
-pub fn add(timed: impl IntoIterator<Item = (Call, Option<[u32; 3]>, u64, u64)>) {
+pub fn add(timed: impl IntoIterator<Item = (Call, Shape, u64, u64)>) {
     let _scope = owner_scope(Owner::GpuObjects);
     let freq = FREQUENCY.load(Ordering::Relaxed).max(1);
     let mut local: BTreeMap<Call, Sum> = BTreeMap::new();
@@ -112,7 +125,7 @@ pub fn add(timed: impl IntoIterator<Item = (Call, Option<[u32; 3]>, u64, u64)>) 
     }
     let mut sums = SUMS.lock().unwrap_or_else(|e| e.into_inner());
     for (call, s) in local {
-        sums.entry(call).or_default().take(s.calls, s.ns, s.longest_ns, s.longest_groups);
+        sums.entry(call).or_default().take(s.calls, s.ns, s.longest_ns, s.longest_shape);
     }
 }
 
@@ -142,10 +155,18 @@ fn line(sums: BTreeMap<Call, Sum>) -> Option<String> {
             };
             let programs: Vec<String> =
                 c.programs.iter().filter(|p| p.dwords != 0).map(|p| format!("{:016x}/{}", p.id, p.dwords)).collect();
-            let groups = match (c.kind, s.longest_groups) {
-                (Kind::Dispatch, Some([x, y, z])) => format!(", {x}x{y}x{z} groups"),
-                (Kind::Dispatch, None) => ", indirect".to_string(),
-                _ => String::new(),
+            let groups = match s.longest_shape {
+                Shape::Draw => String::new(),
+                Shape::Groups([x, y, z]) => format!(", {x}x{y}x{z} groups"),
+                Shape::Indirect { args, max, count, held, counted } => {
+                    let held = held.map_or_else(|| "unread".to_string(), |[x, y, z]| format!("{x}x{y}x{z} groups"));
+                    let count = match (count, counted) {
+                        (Some(at), Some(n)) => format!(", count {n} at {at:#x}"),
+                        (Some(at), None) => format!(", count unread at {at:#x}"),
+                        (None, _) => String::new(),
+                    };
+                    format!(", indirect at {args:#x} (max {max}): {held}{count}")
+                }
             };
             format!(
                 "{kind} {} x{} {:.1} ms (longest {:.1} ms{groups})",
@@ -164,10 +185,14 @@ pub use host::Timed;
 
 #[cfg(windows)]
 mod host {
+    use std::ffi::c_void;
+
     use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use windows::Win32::System::Threading::GetCurrentProcess;
     use xsemu_telemetry::{Charge, Domain, Owner, charge};
 
-    use super::Call;
+    use super::{Call, Shape};
     use crate::d3d;
 
     /// Calls a heap of [`Timed`] times: two timestamps each.
@@ -184,7 +209,7 @@ mod host {
     #[derive(Default)]
     pub struct Timed {
         heaps: Vec<Heap>,
-        calls: Vec<(Call, Option<[u32; 3]>)>,
+        calls: Vec<(Call, Shape)>,
         /// A heap the host refused: this allocator times no more.
         refused: bool,
     }
@@ -195,13 +220,7 @@ mod host {
     impl Timed {
         /// Records `issue` on `list` between two timestamps when timing is on; `issue` gives the
         /// groups of a dispatch the CPU sized.
-        pub fn around(
-            &mut self,
-            device: &ID3D12Device,
-            list: &ID3D12GraphicsCommandList,
-            call: Call,
-            issue: impl FnOnce() -> Option<[u32; 3]>,
-        ) {
+        pub fn around(&mut self, device: &ID3D12Device, list: &ID3D12GraphicsCommandList, call: Call, issue: impl FnOnce() -> Shape) {
             if !super::on() || self.refused {
                 issue();
                 return;
@@ -254,7 +273,7 @@ mod host {
         pub fn harvest(&mut self) {
             let calls = std::mem::take(&mut self.calls);
             let heaps = &self.heaps;
-            super::add(calls.into_iter().enumerate().map(|(n, (call, groups))| {
+            super::add(calls.into_iter().enumerate().map(|(n, (call, shape))| {
                 let (h, k) = (&heaps[n / PER_HEAP as usize], n % PER_HEAP as usize);
                 // SAFETY: the call's two resolved timestamps in the mapped buffer, which the GPU is done with
                 // at the reset; the CPU may write a readback heap's mapping.
@@ -263,10 +282,29 @@ mod host {
                     let (b, e) = (at.read_volatile(), at.add(1).read_volatile());
                     at.write_volatile(0);
                     at.add(1).write_volatile(0);
-                    (call, groups, b, e)
+                    (call, read(shape), b, e)
                 }
             }));
         }
+    }
+
+    /// `shape` with an indirect dispatch's first command and count as title memory holds them now.
+    fn read(shape: Shape) -> Shape {
+        match shape {
+            Shape::Indirect { args, max, count, .. } => {
+                Shape::Indirect { args, max, count, held: words::<3>(args), counted: count.and_then(words::<1>).map(|[n]| n) }
+            }
+            other => other,
+        }
+    }
+
+    fn words<const N: usize>(address: u64) -> Option<[u32; N]> {
+        let mut out = [0u32; N];
+        // SAFETY: copies N dwords of this process into `out`, which holds them; the call fails instead of faulting
+        // where a page can't be read.
+        unsafe { ReadProcessMemory(GetCurrentProcess(), address as *const c_void, out.as_mut_ptr().cast(), N * 4, None) }
+            .is_ok()
+            .then_some(out)
     }
 }
 
@@ -284,29 +322,30 @@ mod tests {
         let slow = Call::new(Kind::Dispatch, [program(0x1000, 2816)]);
         let fast = Call::new(Kind::Draw, [program(0x2000, 40), program(0x3000, 60)]);
         let indirect = Call::new(Kind::Dispatch, [program(0x4000, 8)]);
-        sums.insert(fast, Sum { calls: 40, ns: 4_000_000, longest_ns: 200_000, longest_groups: None });
-        sums.insert(slow, Sum { calls: 2, ns: 500_000_000, longest_ns: 300_000_000, longest_groups: Some([120, 68, 1]) });
-        sums.insert(indirect, Sum { calls: 1, ns: 1_000_000, longest_ns: 1_000_000, longest_groups: None });
+        sums.insert(fast, Sum { calls: 40, ns: 4_000_000, longest_ns: 200_000, longest_shape: Shape::Draw });
+        sums.insert(slow, Sum { calls: 2, ns: 500_000_000, longest_ns: 300_000_000, longest_shape: Shape::Groups([120, 68, 1]) });
+        let shape = Shape::Indirect { args: 0x5000, max: 1, count: Some(0x6000), held: Some([9000, 1, 1]), counted: Some(1) };
+        sums.insert(indirect, Sum { calls: 1, ns: 1_000_000, longest_ns: 1_000_000, longest_shape: shape });
         let l = line(sums).unwrap();
         assert_eq!(
             l,
             "43 calls timed, 505.0 ms on the GPU; most: dispatch 0000000000001000/2816 x2 500.0 ms (longest 300.0 ms, 120x68x1 groups); \
-             draw 0000000000002000/40+0000000000003000/60 x40 4.0 ms (longest 0.2 ms); dispatch 0000000000004000/8 x1 1.0 ms (longest 1.0 ms, indirect)"
+             draw 0000000000002000/40+0000000000003000/60 x40 4.0 ms (longest 0.2 ms); dispatch 0000000000004000/8 x1 1.0 ms (longest 1.0 ms, indirect at 0x5000 (max 1): 9000x1x1 groups, count 1 at 0x6000)"
         );
     }
 
     #[test]
     fn a_sum_keeps_the_groups_of_its_longest_call() {
         let mut s = Sum::default();
-        s.take(1, 5, 5, Some([1, 1, 1]));
-        s.take(1, 9, 9, Some([4, 2, 1]));
-        s.take(1, 3, 3, None);
-        assert_eq!(s, Sum { calls: 3, ns: 17, longest_ns: 9, longest_groups: Some([4, 2, 1]) });
+        s.take(1, 5, 5, Shape::Groups([1, 1, 1]));
+        s.take(1, 9, 9, Shape::Groups([4, 2, 1]));
+        s.take(1, 3, 3, Shape::Draw);
+        assert_eq!(s, Sum { calls: 3, ns: 17, longest_ns: 9, longest_shape: Shape::Groups([4, 2, 1]) });
     }
 
     #[test]
     fn a_pair_never_written_is_not_counted() {
-        add([(Call::new(Kind::Dispatch, [program(0x1000, 1)]), Some([1, 1, 1]), 0, 0)]);
+        add([(Call::new(Kind::Dispatch, [program(0x1000, 1)]), Shape::Groups([1, 1, 1]), 0, 0)]);
         assert_eq!(take_line(), None);
     }
 
