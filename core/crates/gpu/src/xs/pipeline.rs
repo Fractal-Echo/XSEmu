@@ -315,11 +315,23 @@ impl PipelineState {
 }
 
 impl PipelineState {
-    /// Its programs as `gpu.time_calls` names them, from what it was made of; nothing for one built at creation.
-    pub fn programs_named(&self) -> Vec<super::call_times::Program> {
-        self.recipe
-            .as_ref()
-            .map_or_else(Vec::new, |r| r.programs().iter().map(|s| super::call_times::Program::of(&s.native.code)).collect())
+    /// Its programs as `gpu.time_calls` names them, worked out once: from what it was made of, or for one built at
+    /// creation, from its build once that's made (nothing until then).
+    pub fn programs_named(&self) -> &[super::call_times::Program] {
+        if let Some(named) = self.named.get() {
+            return named;
+        }
+        let named: Vec<super::call_times::Program> = match &self.recipe {
+            Some(r) => r.programs().iter().map(|s| super::call_times::Program::of(&s.native.code)).collect(),
+            None => match self.built.get().and_then(|b| b.try_get()) {
+                Some(Ok(built)) => match &built.programs {
+                    Programs::Compute { program, .. } => vec![program.code.program],
+                    Programs::Graphics(stages) => stages.iter().map(|(_, p)| p.code.program).collect(),
+                },
+                _ => return &[],
+            },
+        };
+        self.named.get_or_init(|| named)
     }
 
     /// What each of its root signature's parameters spans as a descriptor table; nothing without one.

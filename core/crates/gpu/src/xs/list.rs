@@ -512,6 +512,7 @@ impl Recorder {
         if !super::call_times::on() {
             return;
         }
+        let _scope = owner_scope(Owner::GpuObjects);
         let Some(pipeline) = self.lock().pipeline.clone() else { return };
         super::call_times::dropped(super::call_times::Call::new(kind, pipeline.inner.programs_named().iter().copied()), why);
     }
