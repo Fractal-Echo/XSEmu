@@ -182,7 +182,7 @@ pub struct Pages {
 /// between most submits costs a fault and a protection change at each, and a look at its record or bytes costs less.
 const HOT: u32 = 4;
 
-/// Takes of every range that find a hot page unwritten before it is armed again, and how often that is looked at.
+/// Rounds that find a hot page unwritten before it is armed again, and how often that is looked at.
 const COOL: u64 = 64;
 
 /// Runs of consecutive pages.
@@ -527,13 +527,13 @@ impl Pages {
             }
             let state = self.pages[&at].state;
             match state {
+                State::Armed | State::Written if self.heats(at, round) && self.keep_open(os, at) => {}
                 State::Armed => {}
                 State::Logged if !lost.contains(&at) => {}
                 State::Compared(_) => match digests.get(&at).copied().unwrap_or_else(|| os.digest(at)) {
                     Some(now) => self.set(at, State::Compared(now)),
                     None => self.arm_page(os, at),
                 },
-                State::Written if self.heats(at, round) && self.keep_open(os, at) => {}
                 _ => self.arm_page(os, at),
             }
             self.guard(os, at);
@@ -546,8 +546,8 @@ impl Pages {
     }
 
     /// Whether the page at `at`, taken written in `round` (the takes up to and including the `round`th take of every
-    /// range), has been taken written in each of the [`HOT`] rounds up to it. One with another address (an alias)
-    /// stays armed: a write at one address only reaches the other's record through a fault.
+    /// range), at its own address or another of its memory's, has been taken written in each of the [`HOT`] rounds up
+    /// to it.
     fn heats(&mut self, at: u64, round: u64) -> bool {
         let streak = match self.streaks.get(&at) {
             Some(&(last, _)) if last == round => return false,
@@ -559,20 +559,30 @@ impl Pages {
             return false;
         }
         self.streaks.remove(&at);
-        self.twins(at).is_empty()
+        true
     }
 
-    /// Leaves the written page at `at` writable, watched by the OS's record of its writes, cleared now, or else by its
-    /// bytes as they are now; false when it has neither.
+    /// Leaves the page at `at` writable, watched by the OS's record of its writes, cleared now, or else by its bytes
+    /// as they are now; false when it has neither. Memory at other addresses too is writable at all of them and
+    /// watched by its bytes: the OS records a write only at the address it was made at.
     fn keep_open(&mut self, os: &impl Os, at: u64) -> bool {
-        let to = match os.take_log(at, P) {
-            Some(_) => State::Logged,
-            None => match os.digest(at) {
-                Some(now) => State::Compared(now),
-                None => return false,
-            },
-        };
-        self.set(at, to);
+        let twins = self.twins(at);
+        if twins.is_empty() && self.pages[&at].state == State::Written && os.take_log(at, P).is_some() {
+            self.set(at, State::Logged);
+        } else {
+            let Some(now) = os.digest(at) else { return false };
+            for page in std::iter::once(at).chain(twins) {
+                let Some(p) = self.pages.get(&page).copied() else { continue };
+                let open = match p.state {
+                    State::Armed => os.protect(page, p.protection),
+                    State::Written => true,
+                    _ => false,
+                };
+                if open {
+                    self.set(page, State::Compared(now));
+                }
+            }
+        }
         self.hot.insert(at, self.takes);
         true
     }
@@ -590,6 +600,11 @@ impl Pages {
             if !matches!(was, State::Logged | State::Compared(_)) {
                 continue;
             }
+            let twins: Vec<u64> =
+                self.twins(at).into_iter().filter(|t| matches!(self.pages.get(t).map(|p| p.state), Some(State::Compared(_)))).collect();
+            for &twin in &twins {
+                self.arm_page(os, twin);
+            }
             self.arm_page(os, at);
             if self.pages[&at].state != State::Armed {
                 continue;
@@ -600,6 +615,8 @@ impl Pages {
             };
             if written {
                 self.written.insert(at);
+                let armed: Vec<u64> = twins.into_iter().filter(|t| self.pages[t].arms > 0 && self.pages[t].state == State::Armed).collect();
+                self.written.extend(armed);
             }
         }
         self.streaks.retain(|_, &mut (last, _)| last + 1 >= now);
@@ -1256,11 +1273,13 @@ mod tests {
         Fake(RefCell::new(pages.iter().copied().collect()))
     }
 
-    /// Pages whose protection the OS changes, with one word of contents each, and with write watching or not.
+    /// Pages whose protection the OS changes, with one word of contents each, and with write watching or not. A page
+    /// in `same` is another address of the memory at the page it names.
     struct Open {
         protections: RefCell<HashMap<u64, u32>>,
         words: RefCell<HashMap<u64, u64>>,
         log: Option<RefCell<BTreeSet<u64>>>,
+        same: HashMap<u64, u64>,
     }
 
     impl Open {
@@ -1269,7 +1288,12 @@ mod tests {
                 protections: RefCell::new(pages.iter().map(|&p| (p, RW)).collect()),
                 words: RefCell::default(),
                 log: logged.then(RefCell::default),
+                same: HashMap::new(),
             }
+        }
+
+        fn memory(&self, page: u64) -> u64 {
+            self.same.get(&page).copied().unwrap_or(page)
         }
 
         /// The title writes `word` to the page at `at`: through a fault first where it is armed.
@@ -1278,7 +1302,7 @@ mod tests {
                 assert!(p.fault(self, at), "an armed page's first write");
             }
             assert_eq!(self.protection(at), Some(RW), "the write lands");
-            self.words.borrow_mut().insert(at, word);
+            self.words.borrow_mut().insert(self.memory(at), word);
             if let Some(log) = &self.log {
                 log.borrow_mut().insert(at);
             }
@@ -1296,7 +1320,7 @@ mod tests {
 
         fn digest(&self, page: u64) -> Option<u64> {
             self.protection(page)?;
-            Some(digest_of(self.words.borrow().get(&page).copied().into_iter()))
+            Some(digest_of(self.words.borrow().get(&self.memory(page)).copied().into_iter()))
         }
 
         fn take_log(&self, start: u64, len: u64) -> Option<Vec<u64>> {
@@ -1344,6 +1368,37 @@ mod tests {
             os.write(&mut p, 0x1000, 100);
             assert_eq!(p.take_all_written(&os), [0x1000], "and the next one faults, logged {logged}");
         }
+    }
+
+    /// Memory written at its other address between every take is left writable at both after [`HOT`] takes, watched
+    /// by its bytes, which see writes at either address, and armed again at both once cold.
+    #[test]
+    fn memory_written_at_its_other_address_between_every_take_is_left_open_until_it_cools() {
+        let mut os = Open::new(&[A, B], true);
+        os.same.insert(B, A);
+        let mut p = Pages::default();
+        p.mapped(&os, A, UNIT, 0x100_0000);
+        p.mapped(&os, B, UNIT, 0x100_0000);
+        p.arm(&os, A, 0x1000);
+        assert_eq!(os.protection(B), Some(RO), "the shadow is armed");
+        for word in 1..=HOT as u64 {
+            os.write(&mut p, B, word);
+            assert_eq!(p.take_all_written(&os), [A], "take {word}");
+        }
+        assert_eq!((os.protection(A), os.protection(B)), (Some(RW), Some(RW)), "open at both addresses");
+        for word in 10..20 {
+            os.write(&mut p, B, word);
+            assert_eq!(p.take_all_written(&os), [A], "written at the shadow while open");
+            os.write(&mut p, A, word + 100);
+            assert_eq!(p.take_all_written(&os), [A], "and at the watched address");
+            assert_eq!(p.take_all_written(&os), Vec::<u64>::new(), "taken once");
+        }
+        os.write(&mut p, B, 99);
+        p.cool(&os, (p.takes / COOL + 2) * COOL);
+        assert_eq!((os.protection(A), os.protection(B)), (Some(RO), Some(RO)), "armed again once cold");
+        assert_eq!(p.take_all_written(&os), [A], "the write before arming is taken");
+        os.write(&mut p, B, 100);
+        assert_eq!(p.take_all_written(&os), [A], "and the next one faults at the shadow");
     }
 
     /// A page is hot by the rounds between takes of every range it is written in, whichever take finds it: rounds
