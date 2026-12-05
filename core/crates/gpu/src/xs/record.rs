@@ -6,20 +6,22 @@
 //!
 //! One file per title in the run's sandbox, only ever appended to: a frame per program, pipeline and sampler, each
 //! written once a file and checked by a digest of its bytes. A run that is killed part way leaves at most one torn
-//! frame at the end, which the next open cuts off. Nothing leaves the PC. Plain Rust.
+//! frame at the end, which the next open cuts off. On Windows one run writes it at a time: another run of the title
+//! places the samplers it holds and records nothing. Nothing leaves the PC. Plain Rust.
 //!
 //! ```text
 //! file   "XPR1", then frames
 //! frame  u8 kind, u32 payload length, payload, the first 8 bytes of the MD5 of kind, length and payload
 //!        1 program:  the program as `codec.rs` writes it, its parameter links (u8 some, pairs), its attributes, its name,
 //!                    u8 whether it traces rays
-//!        2 pipeline: u8 0 compute (program digest, threads) or 1 graphics (state, u8 serialized, stages and their
+//!        2 pipeline: u64 its place in bind order (taken when the bind asks for its build, after every place the
+//!                    record held when the run opened it), u8 0 compute (program digest, threads) or 1 graphics (state, u8 serialized, stages and their
 //!                    program digests), then the shape: each program's known words
 //!        3 sampler:  the S#'s 4 words and its sampler heap index
 //! ```
 
 use std::collections::{HashMap, HashSet};
-use std::io::{Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -41,6 +43,10 @@ const PROGRAM: u8 = 1;
 const PIPELINE: u8 = 2;
 const SAMPLER: u8 = 3;
 const CHECK: usize = 8;
+/// Others may read the record while a run writes it, and none may write it.
+#[cfg(windows)]
+const FILE_SHARE_READ: u32 = 1;
+const ERROR_SHARING_VIOLATION: i32 = 32;
 /// The longest frame read back: no program comes near it.
 const MAX_FRAME: usize = 64 << 20;
 
@@ -294,8 +300,9 @@ fn stage_tag(s: Stage) -> u8 {
     Stage::ALL.iter().position(|&a| a == s).expect("every stage") as u8
 }
 
-fn pipeline_payload(p: &Pipeline) -> Vec<u8> {
+fn pipeline_payload(order: u64, p: &Pipeline) -> Vec<u8> {
     let mut w = Writer::default();
+    w.0.extend_from_slice(&order.to_le_bytes());
     match &p.of {
         Of::Compute { program, threads } => {
             w.u8(0);
@@ -396,16 +403,22 @@ impl Record {
     pub fn parse(file: &[u8]) -> Record {
         let mut record = Record::default();
         let Some((frames, _)) = frames(file) else { return record };
-        let mut seen = HashSet::new();
+        let (mut seen, mut pipelines) = (HashSet::new(), Vec::new());
         for (kind, payload) in frames {
             let read = match kind {
                 PROGRAM => read_program(payload).map(|p| record.programs.insert(md5(payload), p)).is_some(),
-                PIPELINE => read_pipeline(payload).map(|p| seen.insert(md5(payload)).then(|| record.pipelines.push(p))).is_some(),
+                PIPELINE => payload
+                    .split_first_chunk::<8>()
+                    .and_then(|(order, rest)| Some((u64::from_le_bytes(*order), rest, read_pipeline(rest)?)))
+                    .map(|(order, rest, p)| seen.insert(md5(rest)).then(|| pipelines.push((order, p))))
+                    .is_some(),
                 SAMPLER => read_sampler(payload).map(|s| record.samplers.push(s)).is_some(),
                 _ => false,
             };
             record.unreadable += usize::from(!read);
         }
+        pipelines.sort_by_key(|(order, _)| *order);
+        record.pipelines = pipelines.into_iter().map(|(_, p)| p).collect();
         record
     }
 
@@ -428,6 +441,8 @@ struct Open {
 static OPEN: Mutex<Option<Open>> = Mutex::new(None);
 /// Whether a record is open: read first, so recording costs nothing while it isn't.
 static ON: AtomicBool = AtomicBool::new(false);
+/// The next pipeline's place in bind order.
+static ORDER: AtomicU64 = AtomicU64::new(0);
 static UNWRITTEN: AtomicU64 = AtomicU64::new(0);
 
 /// What the run recorded, for its stop notes.
@@ -453,24 +468,39 @@ pub fn open(path: Option<PathBuf>) -> std::io::Result<()> {
     if let Some(folder) = path.parent() {
         std::fs::create_dir_all(folder)?;
     }
-    let bytes = match std::fs::read(&path) {
-        Ok(b) => b,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).truncate(false).read(true).write(true);
+    #[cfg(windows)]
+    std::os::windows::fs::OpenOptionsExt::share_mode(&mut options, FILE_SHARE_READ);
+    let mut file = match options.open(&path) {
+        Ok(file) => file,
+        Err(e) if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION) => {
+            let held = Record::read(&path)?;
+            *SAMPLERS.lock().unwrap_or_else(|e| e.into_inner()) = held.samplers;
+            return Err(std::io::Error::other("another run of this title is writing it; this run records nothing"));
+        }
         Err(e) => return Err(e),
     };
-    let (mut written, mut samplers, mut keep) = (HashSet::new(), Vec::new(), 0);
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    let (mut written, mut samplers, mut keep, mut next) = (HashSet::new(), Vec::new(), 0, 0);
     if let Some((frames, end)) = frames(&bytes) {
         keep = end;
         for (kind, payload) in frames {
-            written.insert(md5(payload));
+            written.insert(key(kind, payload));
             if kind == SAMPLER
                 && let Some(s) = read_sampler(payload)
             {
                 samplers.push(s);
             }
+            if kind == PIPELINE
+                && let Some(order) = payload.first_chunk::<8>()
+            {
+                next = next.max(u64::from_le_bytes(*order).saturating_add(1));
+            }
         }
     }
-    let mut file = std::fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(&path)?;
+    ORDER.store(next, Ordering::Relaxed);
     if keep == 0 {
         file.set_len(0)?;
         file.write_all(MAGIC)?;
@@ -494,9 +524,23 @@ pub fn samplers() -> Vec<([u32; 4], u32)> {
     SAMPLERS.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
+/// What tells a frame from the others: the digest of its payload, a pipeline's place in bind order left out.
+fn key(kind: u8, payload: &[u8]) -> Digest {
+    match payload.split_at_checked(8) {
+        Some((_, pipeline)) if kind == PIPELINE => md5(pipeline),
+        _ => md5(payload),
+    }
+}
+
+/// The next pipeline's place in the record's bind order, taken where its bind asks for its build; `None` while no
+/// record is open.
+pub fn order() -> Option<u64> {
+    enabled().then(|| ORDER.fetch_add(1, Ordering::Relaxed))
+}
+
 /// Appends a frame of `kind` holding `payload` unless the record holds it; whether it was new.
 fn append(kind: u8, payload: &[u8]) -> bool {
-    let digest = md5(payload);
+    let digest = key(kind, payload);
     let mut guard = OPEN.lock().unwrap_or_else(|e| e.into_inner());
     let Some(open) = guard.as_mut() else { return false };
     if !open.written.insert(digest) {
@@ -522,12 +566,13 @@ pub fn program(native: &NativeProgram, params: Option<&[(u8, u8)]>, attributes: 
 }
 
 /// Records `pipeline`, whose programs [`program`] recorded, once a record.
-pub fn pipeline(pipeline: &Pipeline) {
+/// Records `pipeline` at `order` (from [`order`]), once a record.
+pub fn pipeline(order: u64, pipeline: &Pipeline) {
     if !enabled() {
         return;
     }
     let _scope = owner_scope(Owner::GpuObjects);
-    if append(PIPELINE, &pipeline_payload(pipeline)) {
+    if append(PIPELINE, &pipeline_payload(order, pipeline)) {
         STATS.pipelines.fetch_add(1, Ordering::Relaxed);
     }
 }
@@ -646,7 +691,7 @@ mod tests {
         file.extend(frame(PROGRAM, &payload(&b)));
         let (da, db) = (md5(&payload(&a)), md5(&payload(&b)));
         for p in pipelines(da, db) {
-            file.extend(frame(PIPELINE, &pipeline_payload(&p)));
+            file.extend(frame(PIPELINE, &pipeline_payload(0, &p)));
         }
         file.extend(frame(SAMPLER, &sampler_payload(&[1, 2, 3, 4], 17)));
         let record = Record::parse(&file);
@@ -658,6 +703,19 @@ mod tests {
         assert_eq!(record.pipelines, want, "in order, the root signature's address left out");
         assert_eq!(record.samplers, vec![([1, 2, 3, 4], 17)]);
         assert_eq!(record.unreadable, 0);
+    }
+
+    #[test]
+    fn pipelines_read_back_in_bind_order_and_once_whatever_order_their_builds_wrote_them() {
+        let [graphics, compute] = <[Pipeline; 2]>::try_from(pipelines([1; 16], [2; 16])).unwrap();
+        let mut file = MAGIC.to_vec();
+        for (order, p) in [(7, &compute), (3, &graphics), (9, &graphics)] {
+            file.extend(frame(PIPELINE, &pipeline_payload(order, p)));
+        }
+        let record = Record::parse(&file);
+        let compute_at = record.pipelines.iter().map(|p| matches!(p.of, Of::Compute { .. })).collect::<Vec<_>>();
+        assert_eq!(compute_at, [false, true]);
+        assert_eq!(key(PIPELINE, &pipeline_payload(3, &graphics)), key(PIPELINE, &pipeline_payload(9, &graphics)));
     }
 
     #[test]
@@ -701,7 +759,7 @@ mod tests {
         let (da, db) = (record(&a).unwrap(), record(&b).unwrap());
         assert_eq!(record(&a), Some(da));
         for p in pipelines(da, db).iter().chain(&pipelines(da, db)) {
-            pipeline(p);
+            pipeline(order().unwrap(), p);
         }
         sampler(&[1, 2, 3, 4], 17);
         open(None).unwrap();
@@ -715,7 +773,8 @@ mod tests {
         open(Some(path.clone())).unwrap();
         assert_eq!(samplers(), vec![([1, 2, 3, 4], 17)]);
         record(&program_of(6));
-        pipeline(&pipelines(da, db)[0]);
+        assert_eq!(order(), Some(2), "the places go on after the last the record holds");
+        pipeline(order().unwrap(), &pipelines(da, db)[0]);
         sampler(&[1, 2, 3, 4], 17);
         sampler(&[4, 3, 2, 1], 18);
         open(None).unwrap();
