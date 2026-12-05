@@ -565,16 +565,10 @@ fn translate_with(
         entry.features |= 0x20000;
     }
     entry.metadata(&mut m, main);
-    Ok(Translated {
-        container: crate::dxil::container::build(&m, &entry),
-        user_sgprs,
-        code_address,
-        heap_slots,
-        constant_tables,
-        uav_loads,
-        samplers,
-        samples,
-    })
+    let container = crate::dxil::container::build(&m, &entry);
+    #[cfg(test)]
+    tests::LAST.with(|last| *last.borrow_mut() = Some((m, main)));
+    Ok(Translated { container, user_sgprs, code_address, heap_slots, constant_tables, uav_loads, samplers, samples })
 }
 
 /// How a console wave sits on the host's 32-lane waves.
