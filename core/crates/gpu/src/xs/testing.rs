@@ -6598,6 +6598,48 @@ mod page_pools {
         *device(&d).remap.lock().unwrap() = xsemu_memory::pages::remap;
     }
 
+    /// Under `gpu.queued_remaps` a remap returns once queued, so the title can open a wait before it from the CPU after
+    /// the call, and it is applied before the queue's next signal.
+    #[test]
+    fn a_queued_remap_returns_at_once_and_is_applied_before_the_next_signal() {
+        let Some(d) = super::super::entry::tests::private_device() else { return };
+        let (q, done, gate) = (queue(&d, 0), fence(&d), fence(&d));
+        type Copy = unsafe extern "system" fn(*mut c_void, u64, u32, *const Range, u64, u32, u32) -> Hresult;
+        let copy: Copy = call(q.as_raw(), "CopyPageMappingsX");
+        // SAFETY: a live fence of ours.
+        let host = unsafe { downcast::<Fence>(done.as_raw()) }.unwrap().inner.host.clone();
+        device(&d).queued_remaps.store(true, std::sync::atomic::Ordering::Relaxed);
+        *device(&d).remap.lock().unwrap() = record_queued;
+        let w: unsafe extern "system" fn(*mut c_void, *mut c_void, u64) -> Hresult = call(q.as_raw(), "Wait");
+        let open: unsafe extern "system" fn(*mut c_void, u64) -> Hresult = call(gate.as_raw(), "Signal");
+        let ranges = [Range { kind: 0, start: 1, count: 2 }];
+        let started = std::time::Instant::now();
+        // SAFETY (all below): the methods' shapes; the fences are live.
+        unsafe {
+            assert_eq!(w(q.as_raw(), gate.as_raw(), 1), S_OK);
+            assert_eq!(copy(q.as_raw(), AT, 1, ranges.as_ptr(), POOL, 4, 0), S_OK);
+            assert!(started.elapsed() < Duration::from_secs(2), "the remap waited for the queue");
+            assert!(QUEUED_SEEN.lock().unwrap().is_empty(), "applied before the queue's wait before it was met");
+            assert_eq!(open(gate.as_raw(), 1), S_OK);
+        }
+        signal(&q, &done, 7);
+        let end = std::time::Instant::now() + Duration::from_secs(10);
+        // SAFETY: a valid fence.
+        while unsafe { host.GetCompletedValue() } < 7 {
+            assert!(std::time::Instant::now() < end, "the queue's signal after the remap never came");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(*QUEUED_SEEN.lock().unwrap(), [Remap { at: AT, pages: 2, from: Source::Run(POOL + PAGE) }]);
+        *device(&d).remap.lock().unwrap() = xsemu_memory::pages::remap;
+    }
+
+    static QUEUED_SEEN: Mutex<Vec<Remap>> = Mutex::new(Vec::new());
+
+    fn record_queued(batch: &[Remap]) -> Result<(), RemapError> {
+        QUEUED_SEEN.lock().unwrap().extend_from_slice(batch);
+        Ok(())
+    }
+
     /// A remap under a live buffer placed on title memory runs, as on the console, and the buffer
     /// follows its mapping from then on: its host buffer named the pages mapped there when it was made.
     #[test]

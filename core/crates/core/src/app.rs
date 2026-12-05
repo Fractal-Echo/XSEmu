@@ -199,6 +199,7 @@ fn main_loop(
         xsemu_gpu::xs::activity::start();
     }
     xsemu_gpu::xs::call_times::set_on(store.get(store.key::<bool>("gpu.time_calls").map_err(invalid)?));
+    xsemu_gpu::cpu_times::set_on(store.get(store.key::<bool>("gpu.cpu_times").map_err(invalid)?));
     xsemu_gpu::xs::pipeline_stats::set_slow_compiles(store.get(store.key::<i64>("gpu.slow_compiles").map_err(invalid)?).max(0) as u64);
     xsemu_gpu::xs::probe::set(store.get(store.key::<i64>("gpu.probe").map_err(invalid)?) as u64);
     let synthetic = game.is_none() && store.get(store.key::<bool>("harness.title").map_err(invalid)?);
@@ -218,6 +219,7 @@ fn main_loop(
             xsemu_gpu::xs::compile::set_lazy(store.get(store.key::<bool>("gpu.lazy_pipelines").map_err(invalid)?));
             xsemu_gpu::xs::compile::set_specialize(store.get(store.key::<bool>("gpu.specialize_buffers").map_err(invalid)?));
             xsemu_gpu::xs::binder::set_spill(store.get(store.key::<bool>("gpu.spill_user_data").map_err(invalid)?));
+            xsemu_gpu::xs::pages::set_queued(store.get(store.key::<bool>("gpu.queued_remaps").map_err(invalid)?));
             if store.get(store.key::<bool>("gpu.shader_cache").map_err(invalid)?) {
                 let folder = std::path::absolute(sandbox.join("xsemu-shader-cache"));
                 if let Err(e) = folder.and_then(|f| xsemu_shader::cache::set_folder(Some(f))) {
@@ -451,7 +453,7 @@ fn main_loop(
         {
             g.taken(elapsed);
             if let Some(s) = sampler::try_latest() {
-                for line in s.memory_lines() {
+                for line in s.memory_lines().into_iter().chain([s.sampler_line()]) {
                     eprintln!("xsemu-core: {name}: {line}");
                 }
             }
@@ -635,7 +637,9 @@ fn crash_notes() {
 }
 
 fn stop_notes() {
-    let memory = xsemu_telemetry::sampler::try_latest().map(|s| s.memory_lines()).unwrap_or_default();
+    let memory = xsemu_telemetry::sampler::try_latest()
+        .map(|s| s.memory_lines().into_iter().chain([s.sampler_line()]).collect::<Vec<_>>())
+        .unwrap_or_default();
     let modules = xsemu_storage::status().into_iter().chain(xsemu_audio::status()).chain(xsemu_gpu::xs::pipeline_stats::status());
     for line in memory.into_iter().chain(modules).chain(xsemu_telemetry::sampler::busy_cores()) {
         eprintln!("xsemu-core: {line}");

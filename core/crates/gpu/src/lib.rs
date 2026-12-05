@@ -7,6 +7,7 @@
 
 #[cfg(windows)]
 pub mod blit;
+pub mod cpu_times;
 #[cfg(windows)]
 pub mod d3d;
 #[cfg(windows)]
@@ -63,6 +64,14 @@ pub const SETTINGS: &[Def] = &[
         group: "GPU",
         label: "Time draws and dispatches",
         help: "Diagnostics: bracket each draw and dispatch with two GPU timestamps and, with gpu.activity on, log every 10 seconds the programs whose calls took the most GPU time. Costs two timestamps a call.",
+        kind: Kind::Bool { default: false },
+        apply: Apply::Restart,
+    },
+    Def {
+        id: "gpu.cpu_times",
+        group: "GPU",
+        label: "Time D3D12.X calls on the CPU",
+        help: "Diagnostics: time each D3D12.X call the title's threads make into the Core (draws, dispatches, ExecuteIndirect, pipeline and root argument sets, barriers, copies, clears, ExecuteCommandLists, page remaps, presents) and, with gpu.activity on, log every 10 seconds each kind's calls, time, time a call and longest call. Costs two clock reads a call.",
         kind: Kind::Bool { default: false },
         apply: Apply::Restart,
     },
@@ -136,6 +145,14 @@ pub const SETTINGS: &[Def] = &[
         label: "Skip draws while pipelines compile",
         help: "A draw or dispatch whose pipeline's background compile is still running is skipped and counted, so a slow driver compile never stops the title's frames. Off, it waits for the compile.",
         kind: Kind::Bool { default: true },
+        apply: Apply::Restart,
+    },
+    Def {
+        id: "gpu.queued_remaps",
+        group: "GPU",
+        label: "Page remaps return once queued",
+        help: "A queue's CopyPageMappingsX, CopyPageMappingsBatchX and ClearPageMappingsX return once their records are checked and queued, and are applied when the queue reaches them, its later signals and presents waiting for them; a refusal is logged then. Off, the call returns once the pages are remapped.",
+        kind: Kind::Bool { default: false },
         apply: Apply::Restart,
     },
     Def {
