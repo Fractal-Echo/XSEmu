@@ -131,6 +131,14 @@ pub const SETTINGS: &[Def] = &[
         apply: Apply::Restart,
     },
     Def {
+        id: "gpu.specialize_volatile",
+        group: "GPU",
+        label: "Build pipelines for buffers in volatile tables",
+        help: "With gpu.specialize_buffers, a bind reads each V#'s word 3 from a volatile descriptor table too (root signature version 1.0, or a range marked DESCRIPTORS_VOLATILE), where the title may still change it until the list runs. Each submit reads those words again; when one changed, its pipeline reads volatile V#s as it runs from then on, and gpu.log_failures says so. Off reads only static tables at a bind.",
+        kind: Kind::Bool { default: true },
+        apply: Apply::Restart,
+    },
+    Def {
         id: "gpu.skip_compiling",
         group: "GPU",
         label: "Skip draws while pipelines compile",
