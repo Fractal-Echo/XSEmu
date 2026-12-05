@@ -731,7 +731,8 @@ unsafe extern "system" fn execute_indirect(
         Indirect::Draw | Indirect::DrawIndexed => draw_with(p, SITE, 0, 0, false, issue),
         Indirect::DispatchMesh => draw_with(p, SITE, 0, 0, true, issue),
         Indirect::Dispatch => match rec.dispatch(
-            |_| super::split::Launch::Indirect { args: address(arguments, at).unwrap_or(0), max },
+            // SAFETY: a live buffer.
+            |_| super::split::Launch::Indirect { args: unsafe { a.GetGPUVirtualAddress() } + a_at, max },
             |l, _| {
                 issue(l);
                 super::call_times::Shape::Indirect {
