@@ -91,7 +91,8 @@ public:
     QStringList stderrTail() const { return m_stderr; }
     std::optional<WarmupRun> lastRun() const { return m_lastRun; }
 
-    static QStringList warmupArguments(bool full);
+    // XSEmu Core's warm-up line: with a game, its folder (and its Core settings file when there is one)
+    static QStringList warmupArguments(bool full, const QString& gameFolder = {}, const QString& settingsFile = {});
 
     // What Continue does for a game: the pass a warm-up that stopped without finishing was running, so
     // that running the same command again builds only the keys it left (the emulator keeps every blob
