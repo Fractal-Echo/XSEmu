@@ -60,7 +60,8 @@ pub fn ahead(dxil: usize, code: &[u32]) -> bool {
 pub static FORCED: std::sync::Mutex<Vec<Vec<u32>>> = std::sync::Mutex::new(Vec::new());
 
 #[cfg(test)]
-pub static HELD: std::sync::Mutex<Vec<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, [u32; 8])>> = std::sync::Mutex::new(Vec::new());
+pub static HELD: std::sync::Mutex<Vec<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, [u32; 8])>> =
+    std::sync::Mutex::new(Vec::new());
 
 /// Compute programs run in parts so far.
 pub static CUT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);

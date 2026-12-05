@@ -82,7 +82,28 @@ fn cost(device: &Device, file: &[u8]) -> Result<Cost, String> {
             let dxil = &program.dxil;
             let root = host_root(device).map_err(|hr| format!("the root signature: {hr:#x}"))?;
             let t = Instant::now();
-            compute_pipeline(host, &root, dxil).map_err(|e| format!("the host refused it: {e}"))?;
+            let whole = compute_pipeline(host, &root, dxil);
+            if whole.is_err() && std::env::var("XSEMU_SPLIT_AUTO").is_ok() {
+                let refused_ms = t.elapsed().as_secs_f64() * 1e3;
+                let t = Instant::now();
+                let place = &mut |w: &[u32; 4]| device.bindless.static_sampler(w);
+                let made = crate::xs::split::build(host, &s.native, &known(&s.native), place, dxil.len(), |root, part| {
+                    compute_pipeline(host, root, part)
+                });
+                let ms = t.elapsed().as_secs_f64() * 1e3;
+                return match made {
+                    Ok(p) => {
+                        println!(
+                            "  whole {} KiB refused after {refused_ms:.0} ms; split::build: {} parts in {ms:.0} ms",
+                            dxil.len() / 1024,
+                            p.pipelines.len()
+                        );
+                        Ok((refused_ms + ms, vec![("parts", p.pipelines.len())]))
+                    }
+                    Err(why) => Err(format!("split::build refused after {ms:.0} ms: {why}")),
+                };
+            }
+            whole.map_err(|e| format!("the host refused it: {e}"))?;
             let ms = t.elapsed().as_secs_f64() * 1e3;
             Ok((ms, vec![("compute", dxil.len())]))
         }
@@ -157,7 +178,6 @@ fn split_cost(device: &Device, native: &xsemu_shader::container::NativeProgram, 
     }
     Ok((total, out))
 }
-
 
 /// The process's private bytes now.
 fn private_bytes() -> u64 {
