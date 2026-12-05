@@ -445,3 +445,20 @@ fn descriptor_census() {
     }
     print_totals("all", &all);
 }
+
+#[test]
+#[ignore = "a lever: finds the captures of programs by their gpu.time_calls ids"]
+fn find_programs() {
+    let (Some(list), Ok(ids)) = (std::env::var_os("XSEMU_COMPILE_LIST"), std::env::var("XSEMU_FIND_IDS")) else { return };
+    let ids: Vec<u64> = ids.split(',').filter_map(|i| u64::from_str_radix(i.trim(), 16).ok()).collect();
+    for path in std::fs::read_to_string(list).expect("the list").lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let Ok(file) = std::fs::read(path) else { continue };
+        let Ok(pipeline) = Pipeline::decode(&file) else { continue };
+        for (native, _) in pipeline.programs().unwrap_or_default() {
+            let p = crate::xs::call_times::Program::of(&native.code);
+            if ids.contains(&p.id) {
+                println!("{:016x}/{} {path}", p.id, p.dwords);
+            }
+        }
+    }
+}
