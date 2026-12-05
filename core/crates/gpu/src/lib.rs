@@ -123,6 +123,22 @@ pub const SETTINGS: &[Def] = &[
         apply: Apply::Restart,
     },
     Def {
+        id: "gpu.split_programs",
+        group: "GPU",
+        label: "Run refused compute programs in parts",
+        help: "A compute program the host's compiler refuses whole for lack of memory (as NVIDIA's does past a limit in large programs) is cut into parts at places its whole group passes once, each part compiled as its own pipeline; its dispatches run the parts back to back, handing registers and LDS on through scratch memory. Off, each dispatch of such a pipeline is dropped.",
+        kind: Kind::Bool { default: true },
+        apply: Apply::Restart,
+    },
+    Def {
+        id: "gpu.split_above_kib",
+        group: "GPU",
+        label: "Cut compute programs past this size",
+        help: "With gpu.split_programs, a compute program whose translation is past this many KiB of DXIL is cut into parts before it is tried whole, so the driver compiles smaller pieces. 0 cuts only programs the host refuses.",
+        kind: Kind::Int { min: 0, max: 1 << 20, default: 0, unit: "KiB" },
+        apply: Apply::Restart,
+    },
+    Def {
         id: "gpu.skip_compiling",
         group: "GPU",
         label: "Skip draws while pipelines compile",

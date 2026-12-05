@@ -216,6 +216,9 @@ fn main_loop(
             xsemu_gpu::xs::compile::set_skip(store.get(store.key::<bool>("gpu.skip_compiling").map_err(invalid)?));
             xsemu_gpu::xs::compile::set_lazy(store.get(store.key::<bool>("gpu.lazy_pipelines").map_err(invalid)?));
             xsemu_gpu::xs::compile::set_specialize(store.get(store.key::<bool>("gpu.specialize_buffers").map_err(invalid)?));
+            xsemu_gpu::xs::split::set_on(store.get(store.key::<bool>("gpu.split_programs").map_err(invalid)?));
+            let above: Key<i64> = store.key("gpu.split_above_kib").map_err(invalid)?;
+            xsemu_gpu::xs::split::set_above_kib(store.get(above).clamp(0, i64::from(u32::MAX)) as u32);
             xsemu_gpu::xs::binder::set_spill(store.get(store.key::<bool>("gpu.spill_user_data").map_err(invalid)?));
             if store.get(store.key::<bool>("gpu.shader_cache").map_err(invalid)?) {
                 let folder = std::path::absolute(sandbox.join("xsemu-shader-cache"));

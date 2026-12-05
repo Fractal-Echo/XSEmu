@@ -29,7 +29,7 @@ use xsemu_telemetry::alloc::owner_scope;
 
 use super::abi::{Guid, Iface};
 use super::capture;
-use super::com::{Class, Com, ComPtr, E_FAIL, E_INVALIDARG, E_NOTIMPL, Hresult, Unknown, hand_out};
+use super::com::{Class, Com, ComPtr, E_FAIL, E_INVALIDARG, E_NOTIMPL, E_OUTOFMEMORY, Hresult, Unknown, hand_out};
 use super::compile::{self, Need, Pending};
 use super::compute::{self, ComputeStream, Program, dispatch_groups};
 use super::device::{Device, name_host};
@@ -102,6 +102,8 @@ const VARIANTS: usize = 4;
 pub struct Built {
     pub programs: Programs,
     host: Pending<Result<ID3D12PipelineState, Refusal>>,
+    /// A compute program run in parts ([`super::split`]), set before `host` is made, which is then its first part.
+    parts: Arc<OnceLock<super::split::Parts>>,
 }
 
 /// What a pipeline is built from: everything translation reads, kept from the creation call.
@@ -269,7 +271,7 @@ mod compile_cost;
 impl PipelineState {
     /// A graphics pipeline with no stages whose host pipeline is `host`, for the tests of a compile still running.
     pub(super) fn pending_for_tests(device: ComPtr<Device>, host: Pending<Result<ID3D12PipelineState, Refusal>>) -> PipelineState {
-        PipelineState::ready(device, Built { programs: Programs::Graphics(Arc::new([])), host })
+        PipelineState::ready(device, Built { programs: Programs::Graphics(Arc::new([])), host, parts: Arc::default() })
     }
 
     /// A graphics pipeline of host-built `host` whose stages take their root arguments as `stages` lays them out, for
@@ -294,7 +296,10 @@ impl PipelineState {
                 )
             })
             .collect::<Vec<_>>();
-        PipelineState::ready(device, Built { programs: Programs::Graphics(stages.into()), host: Pending::ready(Ok(host)) })
+        PipelineState::ready(
+            device,
+            Built { programs: Programs::Graphics(stages.into()), host: Pending::ready(Ok(host)), parts: Arc::default() },
+        )
     }
 
     fn ready(device: ComPtr<Device>, built: Built) -> PipelineState {
@@ -353,7 +358,7 @@ impl PipelineState {
     /// read at those places and whose images make those pairs, and the pipeline is built for those words and whether the
     /// pairs are apart; a bind of a shape past [`VARIANTS`], or that reads nothing, takes the build that reads each V#
     /// and checks each pair as it runs.
-    pub fn bind(&self, read: &Reads) -> Result<(&Programs, &ID3D12PipelineState), Refusal> {
+    pub fn bind(&self, read: &Reads) -> Result<(&Programs, &ID3D12PipelineState, Option<&super::split::Parts>), Refusal> {
         let first = !self.bound_once.swap(true, Ordering::Relaxed);
         if first {
             STATS.bound.fetch_add(1, Ordering::Relaxed);
@@ -367,7 +372,7 @@ impl PipelineState {
         };
         let built = ready(built)?.as_ref().map_err(|(hr, why)| (*hr, why.clone()))?;
         let host = ready(&built.host)?.as_ref().map_err(|(hr, why)| (*hr, format!("the pipeline's compile failed: {why}")))?;
-        Ok((&built.programs, host))
+        Ok((&built.programs, host, built.parts.get()))
     }
 
     /// What a bind reads for each of the pipeline's programs, under `gpu.specialize_buffers`; `None` where it reads no
@@ -755,7 +760,8 @@ fn build(device: &ComPtr<Device>, recipe: &Recipe, on_pool: bool, shape: &[Known
     }
     match recipe {
         Recipe::Compute { program: program_recipe, threads } => {
-            let mut program = translated(&device.inner, program_recipe, shape.first().unwrap_or(&Known::default()))?;
+            let known = shape.first().cloned().unwrap_or_default();
+            let mut program = translated(&device.inner, program_recipe, &known)?;
             let root = host_root(&device.inner).map_err(|hr| (hr, "the host refused the binding contract's root signature".to_string()))?;
             let dxil = std::mem::take(&mut program.dxil);
             let refused = format!(
@@ -766,15 +772,35 @@ fn build(device: &ComPtr<Device>, recipe: &Recipe, on_pool: bool, shape: &[Known
                 program_recipe.native.lds_bytes
             );
             let site = "ID3D12Device::CreateComputePipelineState (its compile)";
+            let parts = Arc::new(OnceLock::new());
+            let (into, native, owner) = (parts.clone(), program_recipe.native.clone(), device.clone());
             let host = compiled(device, on_pool, site, "the compute program".into(), dxil.len(), move |d| {
-                compute_pipeline(d, &root, &dxil).map_err(|e| (e.code().0, refused))
+                let ahead = super::split::ahead(dxil.len(), &native.code);
+                if !ahead {
+                    match compute_pipeline(d, &root, &dxil) {
+                        Ok(p) => return Ok(p),
+                        Err(e) if e.code().0 != E_OUTOFMEMORY || !super::split::on() => return Err((e.code().0, refused)),
+                        Err(_) => {}
+                    }
+                }
+                let place = &mut |w: &[u32; 4]| owner.inner.bindless.static_sampler(w);
+                match super::split::build(d, &native, &known, place, |root, dxil| compute_pipeline(d, root, dxil)) {
+                    Ok(made) => {
+                        let first = made.pipelines[0].clone();
+                        let _ = into.set(made);
+                        Ok(first)
+                    }
+                    Err(_) if ahead => compute_pipeline(d, &root, &dxil).map_err(|e| (e.code().0, refused)),
+                    Err(why) => Err((E_OUTOFMEMORY, format!("{refused}; in parts: {why}"))),
+                }
             })?;
-            Ok(Built { programs: Programs::Compute { program: bound(&device.inner, program)?, threads: *threads }, host })
+            let program = bound(&device.inner, program)?;
+            Ok(Built { programs: Programs::Compute { program, threads: *threads }, host, parts })
         }
         Recipe::Graphics(r) => {
             let (stages, dxil) = r.stages.built(&device.inner, shape)?;
             let host = compile_graphics(device, on_pool, drawn_topology(r.g, &r.stages), dxil)?;
-            Ok(Built { programs: Programs::Graphics(stages), host })
+            Ok(Built { programs: Programs::Graphics(stages), host, parts: Arc::default() })
         }
     }
 }
@@ -1501,7 +1527,8 @@ unsafe extern "system" fn set_pipeline_state(p: List, pipeline: *mut c_void) {
     }
 }
 
-fn dispatch_with(p: List, site: &'static str, groups: impl FnOnce([u32; 3]) -> [u32; 3]) {
+fn dispatch_with(p: List, site: &'static str, groups: impl Fn([u32; 3]) -> [u32; 3]) {
+    let launch = |threads| super::split::Launch::Groups(groups(threads));
     let issue = |l: &ID3D12GraphicsCommandList, threads| {
         let [x, y, z] = groups(threads);
         // SAFETY: a recording host list.
@@ -1509,7 +1536,7 @@ fn dispatch_with(p: List, site: &'static str, groups: impl FnOnce([u32; 3]) -> [
         super::call_times::Shape::Groups([x, y, z])
     };
     // SAFETY: the table only reaches these functions through our graphics lists.
-    match unsafe { (*p).inner.rec.dispatch(issue) } {
+    match unsafe { (*p).inner.rec.dispatch(launch, issue) } {
         Ok(()) => super::activity::add(super::activity::Count::Dispatch, 1),
         Err((compile::COMPILING, _)) => {}
         Err((compile::RAYS_OFF, _)) => {
