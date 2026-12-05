@@ -283,13 +283,16 @@ mod win {
 
     /// Starts the stall watch: every `every`, each other thread's stack is sampled as a crash
     /// samples it; a thread still at the same stack after a minute is logged, and again each time
-    /// that time doubles, and a crash logs each thread's time at its stack beside it.
-    pub fn watch_stalls(every: Duration) -> std::io::Result<()> {
+    /// that time doubles, and a crash logs each thread's time at its stack beside it. With
+    /// `dump_title`, every sample also logs each title thread's stack, with the time since the watch
+    /// started: where the title's threads are at each moment, moving or not.
+    pub fn watch_stalls(every: Duration, dump_title: bool) -> std::io::Result<()> {
         *STALLS.lock().unwrap_or_else(|e| e.into_inner()) = Some(Stalls::default());
         xsemu_telemetry::thread::spawn("crash.stall-watch", Role::Telemetry, move || {
             let _scope = xsemu_telemetry::alloc::owner_scope(xsemu_telemetry::owner::Owner::Telemetry);
             // SAFETY: no preconditions.
             WATCHER.store(u64::from(unsafe { GetCurrentThreadId() }), Ordering::SeqCst);
+            let started = Instant::now();
             loop {
                 std::thread::sleep(every);
                 let mut sampled = Vec::new();
@@ -297,6 +300,13 @@ mod win {
                     continue;
                 }
                 let now = Instant::now();
+                if dump_title {
+                    let at = now.duration_since(started).as_secs();
+                    for thread in sampled.iter().filter(|t| t.role == Role::Title) {
+                        let name = thread.name.as_deref().unwrap_or("");
+                        eprintln!("xsemu-core: stacks at {at}s: thread {} \"{name}\": {}", thread.id, frames_text(&thread.frames));
+                    }
+                }
                 let mut guard = STALLS.lock().unwrap_or_else(|e| e.into_inner());
                 let Some(stalls) = guard.as_mut() else { return };
                 for thread in &sampled {
