@@ -42,6 +42,17 @@ pub fn specializes() -> bool {
     SPECIALIZE.load(Ordering::Relaxed)
 }
 
+static VOLATILE: AtomicBool = AtomicBool::new(true);
+
+/// Reads V# words from volatile tables at a bind too, each submit reading them again (`gpu.specialize_volatile`).
+pub fn set_specialize_volatile(on: bool) {
+    VOLATILE.store(on, Ordering::Relaxed);
+}
+
+pub fn specializes_volatile() -> bool {
+    VOLATILE.load(Ordering::Relaxed)
+}
+
 /// What a pipeline whose programs trace rays is built as while `gpu.raytracing` is off, and what each draw or dispatch
 /// that binds it fails with: it is skipped and counted (`pipeline_stats::STATS.rays_skipped`), not logged as a failure.
 /// A customer HRESULT, so no host call answers with it.

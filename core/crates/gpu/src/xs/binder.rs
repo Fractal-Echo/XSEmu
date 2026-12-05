@@ -177,10 +177,12 @@ pub fn user_data(layout: &[RootParam], stage: HwStage, args: &RootArgs, roots: &
 
 /// What a draw or dispatch binds for a program whose V#s are read at `places`: each V#'s word 3 as `read` gives it at
 /// its place, in the table its table root argument names, where the root signature says that table's descriptors are
-/// static while it is set (`static_tables`, by root slot), so the word read now is the one the list runs with. A
-/// place in a volatile table or the directly indexed heap, whose table isn't set or whose word can't be read is left
-/// out, and the translation reads it as it runs. A V# whose range ([`KnownRun::range`]) `run` gives a known run's
-/// entry for (the binder's next free one, holding the directory run that covers it) is known to be in that run.
+/// static while it is set (`static_tables`, by root slot), so the word read now is the one the list runs with. With
+/// `volatile`, a place in a volatile table is read too, the words it was read with going into `volatile` for the list's
+/// submit to check ([`WordCheck`]). A place in the directly indexed heap, whose table isn't set or whose word can't be
+/// read is left out, and the translation reads it as it runs. A V# whose range ([`KnownRun::range`]) `run` gives a
+/// known run's entry for (the binder's next free one, holding the directory run that covers it) is known to be in that
+/// run.
 pub fn known(
     layout: &[RootParam],
     args: &RootArgs,
@@ -188,31 +190,60 @@ pub fn known(
     places: &[BufferPlace],
     read: impl Fn(u64) -> Option<u32>,
     mut run: impl FnMut(u64, u64) -> Option<u8>,
+    mut volatile: Option<&mut Vec<WordCheck>>,
 ) -> Known {
     let mut known = Known::default();
     for &place in places {
         let Some(p) = layout.get(place.param as usize) else { continue };
-        let (RootType::Table, &Arg::Table(table), Some(true)) =
+        let (RootType::Table, &Arg::Table(table), Some(&stays)) =
             (p.root, args.get(usize::from(p.slot)), static_tables.get(usize::from(p.slot)))
         else {
             continue;
         };
-        let word = |i: u64| read(table.checked_add(u64::from(place.offset) + 4 * i)?);
+        if !stays && volatile.is_none() {
+            continue;
+        }
+        let Some(at) = table.checked_add(u64::from(place.offset)) else { continue };
+        let word = |i: u64| read(at.checked_add(4 * i)?);
         let Some(word3) = word(3) else { continue };
         known.buffer_word3.push((place, word3));
         let words = (|| Some([word(0)?, word(1)?, word(2)?, word3]))();
-        if let Some(k) = words.and_then(KnownRun::range).and_then(|(base, bytes)| run(base, bytes)) {
+        let in_run = words.and_then(KnownRun::range).and_then(|(base, bytes)| run(base, bytes));
+        if let Some(k) = in_run {
             known.buffer_runs.push((place, k));
+        }
+        if let (false, Some(checks)) = (stays, volatile.as_deref_mut()) {
+            let whole = in_run.and(words);
+            checks.push(WordCheck { at, words: whole.unwrap_or([0, 0, 0, word3]), whole: whole.is_some() });
         }
     }
     known
 }
 
-/// Why [`known`] reads no word 3 at `place`, `None` where it reads it.
+/// A V# a bind read from a volatile table: where it is (word 0's console heap address), the words read, and whether
+/// all four count (a V# in a known run) or word 3 alone. The title may still change the table's descriptors until the
+/// list runs, so its submit reads them again; one that changed ran with a build made for the old ones.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct WordCheck {
+    pub at: u64,
+    pub words: [u32; 4],
+    pub whole: bool,
+}
+
+impl WordCheck {
+    /// Whether the V# still holds the words the bind read.
+    pub fn holds(&self, read: impl Fn(u64) -> Option<u32>) -> bool {
+        let first = if self.whole { 0 } else { 3 };
+        (first..4).all(|i| read(self.at + 4 * i as u64) == Some(self.words[i]))
+    }
+}
+
+/// Why [`known`] reads no word 3 at `place`, `None` where it reads it; with `volatile`, it reads volatile tables too.
 pub fn unread(
     layout: &[RootParam],
     args: &RootArgs,
     static_tables: &[bool],
+    volatile: bool,
     place: BufferPlace,
     read: impl Fn(u64) -> Option<u32>,
 ) -> Option<String> {
@@ -224,8 +255,10 @@ pub fn unread(
     match static_tables.get(usize::from(p.slot)) {
         None if static_tables.is_empty() => return Some("the pipeline has no root signature".into()),
         None => return Some("its root slot is past the root signature's".into()),
-        Some(false) => return Some("the root signature's table is volatile (version 1.0, or a range DESCRIPTORS_VOLATILE)".into()),
-        Some(true) => {}
+        Some(false) if !volatile => {
+            return Some("the root signature's table is volatile (version 1.0, or a range DESCRIPTORS_VOLATILE)".into());
+        }
+        Some(_) => {}
     }
     match table.checked_add(u64::from(place.offset) + 12).and_then(read) {
         None => Some("its word 3 isn't in a shader-visible heap".into()),
@@ -373,7 +406,7 @@ mod tests {
             (base != 0x1_0030_0000).then_some(ranges.len() as u8 - 1)
         };
         let places = [0, 16, 32].map(|offset| BufferPlace { param: 0, offset });
-        let known = known(&layout, &args, &[true], &places, read, run);
+        let known = known(&layout, &args, &[true], &places, read, run, None);
         assert_eq!(known.buffer_word3.len(), 3);
         assert_eq!(known.buffer_runs, [(places[0], 0)], "the raw V# in one run; the unchecked one asks for none");
         assert_eq!(ranges, [(0x1_0010_0000, 256), (0x1_0030_0000, 512)]);
@@ -387,7 +420,7 @@ mod tests {
         let layout = [param(RootType::Table, 1, 0, 0), param(RootType::Descriptor, 2, 2, 1), param(RootType::Table, 1, 4, 2)];
         let read = |at: u64| (at == 0x2000_000C).then_some(3 << 28);
         let place = |param| BufferPlace { param, offset: 0 };
-        let why = |statics: &[bool], param| unread(&layout, &args, statics, place(param), read);
+        let why = |statics: &[bool], param| unread(&layout, &args, statics, false, place(param), read);
         assert_eq!(why(&[true, false, true], 0), None);
         assert!(why(&[false, false, true], 0).is_some_and(|w| w.contains("volatile")));
         assert!(why(&[], 0).is_some_and(|w| w.contains("no root signature")));
@@ -412,13 +445,23 @@ mod tests {
         let place = |param, offset| BufferPlace { param, offset };
         let places = [place(0, 0x40), place(1, 0x20), place(2, 0), place(3, 0), place(0, 0x80), place(7, 0)];
         let read = |at: u64| (at != 0x2000_008C).then_some(at as u32 ^ 0xFF);
-        let known = known(&layout, &args, &static_tables, &places, read, |_, _| None);
+        let known = known(&layout, &args, &static_tables, &places, read, |_, _| None, None);
         assert_eq!(
             known.buffer_word3,
             [(place(0, 0x40), 0x2000_00B3)],
             "the heap, an unset table, a volatile table, an unreadable word and a parameter the layout lacks are left out"
         );
         assert!(known.buffer_runs.is_empty());
+        let mut checks = Vec::new();
+        let known = super::known(&layout, &args, &static_tables, &places, read, |_, _| None, Some(&mut checks));
+        assert_eq!(known.buffer_word3, [(place(0, 0x40), 0x2000_00B3), (place(3, 0), 0x2100_00F3)], "a volatile table is read too");
+        assert_eq!(checks, [WordCheck { at: 0x2100_0000, words: [0, 0, 0, 0x2100_00F3], whole: false }], "for its submit to check");
+        assert!(checks[0].holds(read));
+        assert!(!checks[0].holds(|at| read(at).map(|w| w ^ 1)), "a word 3 changed since the bind");
+        let whole = WordCheck { at: 0x2100_0000, words: [1, 2, 3, 0x2100_00F3], whole: true };
+        assert!(!whole.holds(read), "a V# in a known run checks all four words");
+        assert!(unread(&layout, &args, &static_tables, false, place(3, 0), read).is_some());
+        assert_eq!(unread(&layout, &args, &static_tables, true, place(3, 0), read), None);
     }
 
     #[test]

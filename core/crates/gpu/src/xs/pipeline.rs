@@ -85,6 +85,9 @@ pub struct PipelineState {
     name: Arc<Mutex<Option<Vec<u16>>>>,
     /// Whether a draw or dispatch has bound it yet.
     bound_once: AtomicBool,
+    /// Whether a V# a bind read from one of its volatile tables changed before the list ran: its binds read none from then
+    /// on.
+    pub volatile_changed: AtomicBool,
     /// Its programs as `gpu.time_calls` names them, worked out the first time they're asked for.
     named: OnceLock<Vec<super::call_times::Program>>,
     device: ComPtr<Device>,
@@ -322,6 +325,7 @@ impl PipelineState {
             root_signature: None,
             name: Arc::default(),
             bound_once: AtomicBool::new(false),
+            volatile_changed: AtomicBool::new(false),
             named: OnceLock::new(),
             device,
         }
@@ -787,6 +791,7 @@ unsafe fn make(
         root_signature,
         name: Arc::default(),
         bound_once: AtomicBool::new(false),
+        volatile_changed: AtomicBool::new(false),
         named: OnceLock::new(),
         device,
     };
