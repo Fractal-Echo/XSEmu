@@ -569,8 +569,7 @@ impl SamplerPool {
             self.entries.push((words, 0));
             self.entries.len() as u32 - 1
         } else if let Some(free) = self.entries.iter().position(|&(_, refs)| refs == 0) {
-            let old = self.entries[free].0;
-            self.by_bytes.remove(&old);
+            self.evict(free);
             self.entries[free] = (words, 0);
             free as u32
         } else {
@@ -603,7 +602,7 @@ impl SamplerPool {
             self.entries.len() as u32 - 1
         } else {
             let free = self.entries.iter().position(|&(_, refs)| refs == 0)?;
-            self.by_bytes.remove(&self.entries[free].0);
+            self.evict(free);
             self.entries[free] = (words, 0);
             free as u32
         };
@@ -611,6 +610,38 @@ impl SamplerPool {
         self.entries[index as usize].1 = 1;
         self.pinned.insert(index);
         Some(Placed { index, make: true })
+    }
+
+    /// The host sampler `index` pinned for `words` as [`SamplerPool::pin`] does, before anything else is placed: where
+    /// an earlier run placed it, so its programs translate as they did then. `None` past the pool or where `index` is
+    /// held already; a sampler already pinned elsewhere stays there.
+    pub fn pin_at(&mut self, words: [u32; 4], index: u32) -> Option<Placed> {
+        if self.by_bytes.contains_key(&words) {
+            return self.pin(words);
+        }
+        if index >= self.capacity {
+            return None;
+        }
+        while self.entries.len() <= index as usize {
+            self.entries.push(([0; 4], 0));
+        }
+        if self.entries[index as usize].1 != 0 {
+            return None;
+        }
+        self.evict(index as usize);
+        self.entries[index as usize] = (words, 1);
+        self.by_bytes.insert(words, index);
+        self.pinned.insert(index);
+        Some(Placed { index, make: true })
+    }
+
+    /// Forgets the S# host sampler `index` was made from, where it is still that S#'s; one [`SamplerPool::pin_at`] left
+    /// unmade names none.
+    fn evict(&mut self, index: usize) {
+        let old = self.entries[index].0;
+        if self.by_bytes.get(&old) == Some(&(index as u32)) {
+            self.by_bytes.remove(&old);
+        }
     }
 
     /// Lets go of whatever remap index `slot` names.
@@ -934,6 +965,24 @@ mod tests {
         assert_eq!(p.pin(s(3)), None, "every host sampler held: no place for another");
         p.release(11);
         assert_eq!(p.pin(s(3)), Some(Placed { index: 2, make: true }));
+    }
+
+    #[test]
+    fn samplers_pinned_where_a_run_placed_them_keep_their_places_and_leave_the_gaps_to_others() {
+        let mut p = SamplerPool::new(6);
+        let s = |n: u32| [n, 0, 0, 0];
+        assert_eq!(p.pin_at(s(5), 3), Some(Placed { index: 3, make: true }));
+        assert_eq!(p.pin_at(s(0), 1), Some(Placed { index: 1, make: true }), "an S# of zeros is no gap's");
+        assert_eq!(p.pin_at(s(6), 3), None, "a place held already");
+        assert_eq!(p.pin_at(s(5), 9), Some(Placed { index: 3, make: false }), "a sampler pinned already stays where it is");
+        assert_eq!(p.pin_at(s(7), 6), None, "past the pool");
+        assert_eq!(p.pin(s(5)), Some(Placed { index: 3, make: false }));
+        assert_eq!(p.assign(10, s(8)), Placed { index: 4, make: true });
+        assert_eq!(p.assign(11, s(9)), Placed { index: 5, make: true });
+        assert_eq!(p.assign(12, s(10)), Placed { index: 0, make: true }, "the gaps are free");
+        assert_eq!(p.assign(13, s(11)), Placed { index: 2, make: true });
+        assert_eq!(p.refs(&s(0)), 1, "filling a gap never forgets a pinned S#");
+        assert_eq!(p.pin(s(0)), Some(Placed { index: 1, make: false }));
     }
 
     #[test]

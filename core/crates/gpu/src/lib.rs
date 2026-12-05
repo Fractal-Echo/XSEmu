@@ -94,7 +94,7 @@ pub const SETTINGS: &[Def] = &[
         id: "gpu.shader_cache",
         group: "GPU",
         label: "Translation cache",
-        help: "Keep each program's translation in xsemu-shader-cache and each compiled pipeline in xsemu-pipeline-cache in the run's sandbox, so the next launch reads them back instead of translating and compiling again.",
+        help: "Keep each program's translation in xsemu-shader-cache and each compiled pipeline in xsemu-pipeline-cache in the run's sandbox, so the next launch reads them back instead of translating and compiling again, and record each pipeline the run builds in the title's record in xsemu-pipeline-record, which xsemu-core warm-up builds from before the next launch.",
         kind: Kind::Bool { default: true },
         apply: Apply::Restart,
     },

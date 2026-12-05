@@ -174,6 +174,7 @@ pub fn status() -> Vec<String> {
         ),
         format!("pipelines: translation cache {}", xsemu_shader::cache::describe()),
         format!("pipelines: compiled-pipeline cache {}", super::pipeline_cache::describe()),
+        format!("pipelines: record {}", super::record::describe()),
     ]
 }
 

@@ -38,6 +38,7 @@ use super::graphics::{self, Expanded, Graphics, Stage};
 use super::list::GraphicsList;
 use super::pipeline_cache;
 use super::pipeline_stats::{self, STATS};
+use super::record;
 use super::rootsig::TableSpan;
 use super::serialized;
 use super::signature::RootSignature;
@@ -202,11 +203,20 @@ struct StageRecipe {
     places: OnceLock<Pending<Found>>,
     /// Whether it traces rays ([`translate::traces_rays`]), found at its first build.
     rays: OnceLock<bool>,
+    /// Its digest in the pipeline record, once recorded; `None` while no record is open.
+    recorded: OnceLock<Option<record::Digest>>,
 }
 
 impl StageRecipe {
     fn new(native: Arc<NativeProgram>, params: Option<Vec<(u8, u8)>>, attributes: Vec<translate::Attribute>, named: String) -> Self {
-        StageRecipe { native, params, attributes, named, places: OnceLock::new(), rays: OnceLock::new() }
+        StageRecipe { native, params, attributes, named, places: OnceLock::new(), rays: OnceLock::new(), recorded: OnceLock::new() }
+    }
+
+    /// The program recorded in the pipeline record the first time a pipeline running it is, and its digest there.
+    fn recorded(&self) -> Option<record::Digest> {
+        *self
+            .recorded
+            .get_or_init(|| record::program(&self.native, self.params.as_deref(), &self.attributes, &self.named, self.traces_rays()))
     }
 
     fn traces_rays(&self) -> bool {
@@ -431,6 +441,7 @@ impl PipelineState {
         let recipe = self.recipe.clone().expect("only the tests' pipelines have no recipe, and they are built");
         let pending = Pending::make(Need::Bound, move || {
             let _scope = owner_scope(Owner::GpuObjects);
+            note(&recipe, &shape);
             let built = build(&device, &recipe, false, &shape);
             if let Err((compile::RAYS_OFF, _)) = &built {
                 rays_off();
@@ -448,6 +459,25 @@ impl PipelineState {
         named_when_built(&pending, &self.name);
         pending
     }
+}
+
+/// Records `recipe` built for `shape` in the pipeline record, where one is open: its first bind, in the order they come.
+fn note(recipe: &Recipe, shape: &[Known]) {
+    if !record::enabled() {
+        return;
+    }
+    let of = match recipe {
+        Recipe::Compute { program, threads } => {
+            let Some(program) = program.recorded() else { return };
+            record::Of::Compute { program, threads: *threads }
+        }
+        Recipe::Graphics(r) => {
+            let stages = r.stages.programs.iter().map(|(stage, s)| Some((*stage, s.recorded()?))).collect::<Option<Vec<_>>>();
+            let Some(stages) = stages else { return };
+            record::Of::Graphics { g: r.g, serialized: r.stages.serialized, stages }
+        }
+    };
+    record::pipeline(&record::Pipeline { of, shape: shape.to_vec() });
 }
 
 /// What a build for `shape` reads its buffers as.
@@ -838,28 +868,11 @@ fn stream_pipeline(
     g: &Graphics,
     shaders: &[(Stage, &[u8])],
 ) -> Result<ID3D12PipelineState, Refusal> {
+    let (geometry, key) = graphics_key(g, shaders)?;
     let at: Vec<_> = shaders.iter().map(|&(s, dxil)| (s, dxil.as_ptr() as u64, dxil.len() as u64)).collect();
-    let vertex = || {
-        let vertex = shaders.iter().find(|(s, _)| *s == Stage::Vertex).map(|&(_, dxil)| dxil);
-        vertex.ok_or((E_INVALIDARG, "rectangles or quads without a vertex program".to_string()))
-    };
-    let geometry = match g.expanded() {
-        Expanded::None => None,
-        Expanded::Rectangles => {
-            Some(translate::rect_gs(vertex()?).map_err(|why| (E_NOTIMPL, format!("the rectangle geometry shader: {why}")))?)
-        }
-        Expanded::Quads => Some(translate::quad_gs(vertex()?).map_err(|why| (E_NOTIMPL, format!("the quad geometry shader: {why}")))?),
-    };
     let gs = geometry.as_ref().map(|gs| (gs.as_ptr() as u64, gs.len() as u64));
     let words = graphics::host_stream(g, root.as_raw() as u64, &at, gs);
     let host: ID3D12Device2 = device.cast().map_err(|e| (e.code().0, "the host has no pipeline-state streams".to_string()))?;
-    let unplaced: Vec<_> = at.iter().map(|&(s, _, bytes)| (s, 0, bytes)).collect();
-    let described = graphics::host_stream(g, 0, &unplaced, gs.map(|(_, bytes)| (0, bytes)));
-    let described: Vec<u8> = described.iter().flat_map(|w| w.to_le_bytes()).collect();
-    let mut parts: Vec<&[u8]> = vec![b"graphics", &described];
-    parts.extend(shaders.iter().map(|&(_, dxil)| dxil));
-    parts.extend(geometry.as_deref());
-    let key = pipeline_cache::key(&parts);
     with_kept(&key, |kept| {
         let mut words = words.clone();
         if let Some(blob) = kept {
@@ -873,9 +886,38 @@ fn stream_pipeline(
     .map_err(|e| (e.code().0, "the host refused the pipeline".to_string()))
 }
 
+/// The geometry shader `g` draws its rectangles or quads through, if it has them, and the pipeline cache's key of `g`
+/// running `shaders` with it: its stream with the pointers left out, every stage's DXIL and the geometry shader's.
+fn graphics_key(g: &Graphics, shaders: &[(Stage, &[u8])]) -> Result<(Option<Vec<u8>>, [u8; 16]), Refusal> {
+    let vertex = || {
+        let vertex = shaders.iter().find(|(s, _)| *s == Stage::Vertex).map(|&(_, dxil)| dxil);
+        vertex.ok_or((E_INVALIDARG, "rectangles or quads without a vertex program".to_string()))
+    };
+    let geometry = match g.expanded() {
+        Expanded::None => None,
+        Expanded::Rectangles => {
+            Some(translate::rect_gs(vertex()?).map_err(|why| (E_NOTIMPL, format!("the rectangle geometry shader: {why}")))?)
+        }
+        Expanded::Quads => Some(translate::quad_gs(vertex()?).map_err(|why| (E_NOTIMPL, format!("the quad geometry shader: {why}")))?),
+    };
+    let unplaced: Vec<_> = shaders.iter().map(|&(s, dxil)| (s, 0, dxil.len() as u64)).collect();
+    let described = graphics::host_stream(g, 0, &unplaced, geometry.as_ref().map(|gs| (0, gs.len() as u64)));
+    let described: Vec<u8> = described.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let mut parts: Vec<&[u8]> = vec![b"graphics", &described];
+    parts.extend(shaders.iter().map(|&(_, dxil)| dxil));
+    parts.extend(geometry.as_deref());
+    let key = pipeline_cache::key(&parts);
+    Ok((geometry, key))
+}
+
+/// The pipeline cache's key of the compute pipeline running `dxil`.
+fn compute_key(dxil: &[u8]) -> [u8; 16] {
+    pipeline_cache::key(&[b"compute", dxil])
+}
+
 /// The host compute pipeline of `dxil` against `root`, given its kept compiled form where the pipeline cache has one.
 fn compute_pipeline(device: &ID3D12Device, root: &ID3D12RootSignature, dxil: &[u8]) -> windows::core::Result<ID3D12PipelineState> {
-    let key = pipeline_cache::key(&[b"compute", dxil]);
+    let key = compute_key(dxil);
     with_kept(&key, |kept| {
         let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
             // SAFETY: a bitwise copy of the interface pointer without AddRef, used while `root` is alive and never dropped.
@@ -1001,9 +1043,14 @@ unsafe fn create_graphics_from(
 }
 
 /// `g` with the topology type its mesh program draws, if it has one ([`graphics::mesh_topology_type`]).
-fn drawn_topology(mut g: Graphics, stages: &Stages) -> Graphics {
-    for (_, s) in &stages.programs {
-        if let StageIo::Ms(io) = &s.native.io {
+fn drawn_topology(g: Graphics, stages: &Stages) -> Graphics {
+    drawn_by(g, stages.programs.iter().map(|(_, s)| &*s.native))
+}
+
+/// `g` with the topology type the mesh program among `programs` draws, if there is one.
+fn drawn_by<'a>(mut g: Graphics, programs: impl IntoIterator<Item = &'a NativeProgram>) -> Graphics {
+    for p in programs {
+        if let StageIo::Ms(io) = &p.io {
             g.topology = graphics::mesh_topology_type(io.topology);
         }
     }

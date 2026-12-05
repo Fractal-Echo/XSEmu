@@ -83,10 +83,15 @@ pub fn start(game: &Path, reserved: Reserved, sandbox: &Path, confine: fn(&Path)
     let sandbox = std::path::absolute(sandbox).map_err(|e| format!("{}: {e}", sandbox.display()))?;
     files::set_sandbox(&folder, &sandbox)?;
     // The title's saves, per title id: without one, the save classes fail.
-    let id = if package.title_id.is_empty() { &package.identity } else { &package.title_id };
-    if !id.is_empty() && !id.starts_with('.') && id.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c)) {
+    if let Some(id) = package.folder_id() {
         // One title per process: a second start keeps the first title's folder.
         let _ = xsemu_kernel::gameruntime::set_folder(sandbox.clone(), sandbox.join("saves").join(id));
+        // The pipeline record goes with the caches it lets a warm-up fill.
+        if xsemu_gpu::xs::pipeline_cache::enabled()
+            && let Err(e) = xsemu_gpu::xs::record::open(Some(xsemu_gpu::xs::record::path(&sandbox, id)))
+        {
+            eprintln!("xsemu-core: the pipeline record: {e}");
+        }
     }
     std::env::set_current_dir(&folder).map_err(|e| format!("{}: {e}", folder.display()))?;
     confine(&sandbox)?;

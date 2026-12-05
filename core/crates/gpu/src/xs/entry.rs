@@ -181,7 +181,14 @@ unsafe extern "system" fn create_device(
             // SAFETY: the title's IID, or null.
             let edition = edition_for(unsafe { iid.as_ref() }, TITLE_GDK.load(Ordering::Acquire));
             match Device::new(h.gpu.clone(), params, h.raytracing, edition) {
-                Ok(d) => *device = Some(ComPtr::new(d)),
+                Ok(d) => {
+                    let placed = super::record::samplers();
+                    if !placed.is_empty() {
+                        let n = d.bindless.place_static_samplers(&placed);
+                        eprintln!("xsemu-core: the pipeline record placed {n} of its {} static samplers where it says", placed.len());
+                    }
+                    *device = Some(ComPtr::new(d))
+                }
                 Err(hr) => return hr,
             }
         }

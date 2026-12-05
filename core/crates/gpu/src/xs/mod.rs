@@ -62,6 +62,7 @@ pub mod probe;
 #[cfg(windows)]
 mod queue;
 pub mod rawviews;
+pub mod record;
 #[cfg(windows)]
 mod resource;
 pub mod rootsig;

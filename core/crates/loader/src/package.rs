@@ -53,6 +53,13 @@ pub struct Package {
 }
 
 impl Package {
+    /// The name of the title's own folders in the sandbox (its saves, its pipeline record): its title id, else its
+    /// identity's name; none when that isn't a plain file name.
+    pub fn folder_id(&self) -> Option<&str> {
+        let id = if self.title_id.is_empty() { &self.identity } else { &self.title_id };
+        (!id.is_empty() && !id.starts_with('.') && id.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))).then_some(id)
+    }
+
     pub fn open(folder: &Path) -> Result<Package, PackageError> {
         let config = find_config(folder)?;
         let raw = std::fs::read(&config).map_err(|e| PackageError::Unreadable(config.clone(), e.to_string()))?;
@@ -253,6 +260,12 @@ mod tests {
         assert_eq!(p.executables, [r"Bin\Missing.exe", r"Bin\Title.exe"]);
         assert_eq!(p.exe, f.0.join("Bin/Title.exe"));
         assert_eq!(p.advanced_memory, [false, true], "Standard unless asked for, per console");
+        assert_eq!(p.folder_id(), Some("1A2B3C4D"));
+        let named = |title_id: &str, identity: &str| Package { title_id: title_id.into(), identity: identity.into(), ..p.clone() };
+        assert_eq!(named("", "Studio.Title").folder_id(), Some("Studio.Title"), "the identity without a title id");
+        for bad in ["", ".hidden", "a/b", r"a\b", "a b"] {
+            assert_eq!(named("", bad).folder_id(), None, "{bad}");
+        }
     }
 
     #[test]
