@@ -11,6 +11,7 @@ pub mod reference;
 #[cfg(test)]
 mod tests;
 
+use crate::binding::{KNOWN_RUNS, KnownRun};
 use crate::container::native::{ComputeIo, PsInput, RootParam, RootType, Usage, VsInput, VsOutput};
 use crate::container::{HwStage, IndexEntry, NativeProgram, StageIo, Wave};
 use crate::ir::Program;
@@ -213,19 +214,35 @@ impl Case {
         self.memory.iter().any(|(at, _)| *at == IMAGE_TABLE)
     }
 
-    /// What a bind reads for `native` from the case's table: each traced V#'s word 3 at its place.
+    /// What a bind reads for `native` from the case's table: each traced V#'s word 3 at its place, and a known run
+    /// (`Bindings::known_runs` entry `k`, in place order) for each V# with a range ([`KnownRun::range`]), every range of
+    /// a case's memory being one run of the dispatch runner's packed pages.
     pub fn known(&self, native: &NativeProgram) -> Known {
-        let Some((_, table)) = self.memory.iter().find(|(at, _)| *at == IMAGE_TABLE) else { return Known::default() };
-        let places = buffer_places(native).unwrap_or_default();
-        let buffer_word3 = places
-            .into_iter()
-            .filter(|p| p.param == 0)
-            .filter_map(|p| {
-                let at = p.offset as usize + 12;
-                Some((p, u32::from_le_bytes(table.get(at..at + 4)?.try_into().ok()?)))
-            })
-            .collect();
-        Known { buffer_word3 }
+        self.bound(native).0
+    }
+
+    /// The ranges [`Case::known`]'s known runs cover, entry by entry.
+    pub fn known_runs(&self) -> Vec<(u64, u64)> {
+        self.bound(&self.native()).1
+    }
+
+    fn bound(&self, native: &NativeProgram) -> (Known, Vec<(u64, u64)>) {
+        let Some((_, table)) = self.memory.iter().find(|(at, _)| *at == IMAGE_TABLE) else { return Default::default() };
+        let mut known = Known::default();
+        let mut runs = Vec::new();
+        for p in buffer_places(native).unwrap_or_default().into_iter().filter(|p| p.param == 0) {
+            let word = |i: usize| {
+                let at = p.offset as usize + 4 * i;
+                Some(u32::from_le_bytes(table.get(at..at + 4)?.try_into().ok()?))
+            };
+            let Some(words) = (|| Some([word(0)?, word(1)?, word(2)?, word(3)?]))() else { continue };
+            known.buffer_word3.push((p, words[3]));
+            if let Some(range) = KnownRun::range(words).filter(|_| runs.len() < KNOWN_RUNS as usize) {
+                known.buffer_runs.push((p, runs.len() as u8));
+                runs.push(range);
+            }
+        }
+        (known, runs)
     }
 
     /// The console vertex program a pixel case is drawn with, if any: [`draw::console_cover`] or

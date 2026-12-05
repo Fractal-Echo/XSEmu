@@ -5,7 +5,7 @@
 //! (or in the sampler remap). Plain Rust: the lists record into [`Roots`], and the gpu crate's
 //! Windows side uploads what [`user_data`] and [`bindings`] give.
 
-use xsemu_shader::binding::{Bindings, ConstantTable, MAX_TABLES, MAX_USER_SGPRS, TABLES, UNRESOLVED};
+use xsemu_shader::binding::{Bindings, ConstantTable, KnownRun, MAX_TABLES, MAX_USER_SGPRS, TABLES, UNRESOLVED};
 use xsemu_shader::container::native::{HwStage, RootParam, RootType};
 use xsemu_shader::translate::{BufferPlace, Known};
 
@@ -140,27 +140,33 @@ pub fn user_data(layout: &[RootParam], stage: HwStage, args: &RootArgs, roots: &
 /// its place, in the table its table root argument names, where the root signature says that table's descriptors are
 /// static while it is set (`static_tables`, by root slot), so the word read now is the one the list runs with. A
 /// place in a volatile table or the directly indexed heap, whose table isn't set or whose word can't be read is left
-/// out, and the translation reads it as it runs.
+/// out, and the translation reads it as it runs. A V# whose range ([`KnownRun::range`]) `run` gives a known run's
+/// entry for (the binder's next free one, holding the directory run that covers it) is known to be in that run.
 pub fn known(
     layout: &[RootParam],
     args: &RootArgs,
     static_tables: &[bool],
     places: &[BufferPlace],
     read: impl Fn(u64) -> Option<u32>,
+    mut run: impl FnMut(u64, u64) -> Option<u8>,
 ) -> Known {
-    let buffer_word3 = places
-        .iter()
-        .filter_map(|&place| {
-            let p = layout.get(place.param as usize)?;
-            let (RootType::Table, &Arg::Table(table), Some(true)) =
-                (p.root, args.get(usize::from(p.slot)), static_tables.get(usize::from(p.slot)))
-            else {
-                return None;
-            };
-            Some((place, read(table.checked_add(u64::from(place.offset) + 12)?)?))
-        })
-        .collect();
-    Known { buffer_word3 }
+    let mut known = Known::default();
+    for &place in places {
+        let Some(p) = layout.get(place.param as usize) else { continue };
+        let (RootType::Table, &Arg::Table(table), Some(true)) =
+            (p.root, args.get(usize::from(p.slot)), static_tables.get(usize::from(p.slot)))
+        else {
+            continue;
+        };
+        let word = |i: u64| read(table.checked_add(u64::from(place.offset) + 4 * i)?);
+        let Some(word3) = word(3) else { continue };
+        known.buffer_word3.push((place, word3));
+        let words = (|| Some([word(0)?, word(1)?, word(2)?, word3]))();
+        if let Some(k) = words.and_then(KnownRun::range).and_then(|(base, bytes)| run(base, bytes)) {
+            known.buffer_runs.push((place, k));
+        }
+    }
+    known
 }
 
 /// `b1`: the directory's and the remaps' places and the write-view offset (`base`), with each
@@ -265,6 +271,29 @@ mod tests {
     }
 
     #[test]
+    fn a_vsharp_whose_range_is_one_run_is_known_to_be_in_its_entry() {
+        let mut args = RootArgs::default();
+        args.set_signature(1);
+        args.set_table(0, 0x2000_0000);
+        let layout = [param(RootType::Table, 1, 0, 0)];
+        let vsharps: [[u32; 4]; 3] = [[0x10_0000, 1, 256, 3 << 28], [0x20_0000, 1 | 16 << 16, 8, 1 << 28], [0x30_0000, 1, 512, 3 << 28]];
+        let read = |at: u64| {
+            let i = usize::try_from(at.checked_sub(0x2000_0000)? / 4).ok()?;
+            vsharps.as_flattened().get(i).copied()
+        };
+        let mut ranges = Vec::new();
+        let run = |base: u64, bytes: u64| {
+            ranges.push((base, bytes));
+            (base != 0x1_0030_0000).then_some(ranges.len() as u8 - 1)
+        };
+        let places = [0, 16, 32].map(|offset| BufferPlace { param: 0, offset });
+        let known = known(&layout, &args, &[true], &places, read, run);
+        assert_eq!(known.buffer_word3.len(), 3);
+        assert_eq!(known.buffer_runs, [(places[0], 0)], "the raw V# in one run; the unchecked one asks for none");
+        assert_eq!(ranges, [(0x1_0010_0000, 256), (0x1_0030_0000, 512)]);
+    }
+
+    #[test]
     fn a_bind_reads_each_vsharps_word_3_from_its_static_table() {
         let mut args = RootArgs::default();
         args.set_signature(1);
@@ -280,12 +309,13 @@ mod tests {
         let place = |param, offset| BufferPlace { param, offset };
         let places = [place(0, 0x40), place(1, 0x20), place(2, 0), place(3, 0), place(0, 0x80), place(7, 0)];
         let read = |at: u64| (at != 0x2000_008C).then_some(at as u32 ^ 0xFF);
-        let known = known(&layout, &args, &static_tables, &places, read);
+        let known = known(&layout, &args, &static_tables, &places, read, |_, _| None);
         assert_eq!(
             known.buffer_word3,
             [(place(0, 0x40), 0x2000_00B3)],
             "the heap, an unset table, a volatile table, an unreadable word and a parameter the layout lacks are left out"
         );
+        assert!(known.buffer_runs.is_empty());
     }
 
     #[test]
@@ -323,7 +353,7 @@ mod tests {
             directory_top: 1,
             directory: 2,
             sampler_remap: 3,
-            uav_offset: 500,
+            null_write_view: 500,
             resource_remap: 4,
             tables: [0; TABLES],
             start_instance: 0,
@@ -332,11 +362,12 @@ mod tests {
             null_view: 0,
             reserved: [0; 2],
             vertex_buffers: [[0; 4]; xsemu_shader::binding::VERTEX_BUFFER_SLOTS as usize],
+            known_runs: Default::default(),
         };
         let resolve = |a| if a == 0x1000 { 40 } else { UNRESOLVED };
         let resolve_sampler = |a| if a == 0x9000 { 7 } else { UNRESOLVED };
         let b = bindings(&args, &Roots::default(), &[], &[], &base, resolve, resolve_sampler);
-        assert_eq!((b.directory_top, b.directory, b.sampler_remap, b.uav_offset, b.resource_remap), (1, 2, 3, 500, 4));
+        assert_eq!((b.directory_top, b.directory, b.sampler_remap, b.null_write_view, b.resource_remap), (1, 2, 3, 500, 4));
         assert_eq!(b.tables[..5], [40, UNRESOLVED, 7, UNRESOLVED, UNRESOLVED]);
     }
 
@@ -346,7 +377,7 @@ mod tests {
             directory_top: 1,
             directory: 2,
             sampler_remap: 3,
-            uav_offset: 500,
+            null_write_view: 500,
             resource_remap: 4,
             tables: [0; TABLES],
             start_instance: 0,
@@ -355,6 +386,7 @@ mod tests {
             null_view: 0,
             reserved: [0; 2],
             vertex_buffers: [[0; 4]; xsemu_shader::binding::VERTEX_BUFFER_SLOTS as usize],
+            known_runs: Default::default(),
         };
         let layout = [param(RootType::ResourceHeap, 1, 0, 4), param(RootType::SamplerHeap, 1, 1, 5), param(RootType::Table, 1, 2, 6)];
         let resolve = |a| if a == 0x3000_0000 { 900 } else { UNRESOLVED };
@@ -379,7 +411,7 @@ mod tests {
             directory_top: 1,
             directory: 2,
             sampler_remap: 3,
-            uav_offset: 500,
+            null_write_view: 500,
             resource_remap: 4,
             tables: [0; TABLES],
             start_instance: 0,
@@ -388,6 +420,7 @@ mod tests {
             null_view: 0,
             reserved: [0; 2],
             vertex_buffers: [[0; 4]; xsemu_shader::binding::VERTEX_BUFFER_SLOTS as usize],
+            known_runs: Default::default(),
         };
         let mut args = RootArgs::default();
         args.set_constants(0, 0, &[5, 0x9040]);
@@ -426,7 +459,7 @@ mod tests {
             directory_top: 1,
             directory: 2,
             sampler_remap: 3,
-            uav_offset: 500,
+            null_write_view: 500,
             resource_remap: 4,
             tables: [UNRESOLVED; TABLES],
             start_instance: 0,
@@ -435,6 +468,7 @@ mod tests {
             null_view: 0,
             reserved: [0; 2],
             vertex_buffers: [[0; 4]; xsemu_shader::binding::VERTEX_BUFFER_SLOTS as usize],
+            known_runs: Default::default(),
         };
         b.tables[0] = 40;
         let span = |descriptors, sampler| Some(TableSpan { descriptors, sampler });
