@@ -311,9 +311,10 @@ pub const RESERVE: usize = 4;
 /// Available physical memory the compiles leave to the title and the rest of the PC.
 const MEMORY_FLOOR: u64 = 3 << 30;
 
-/// What a large pipeline's driver compile holds at its peak: about 0.5 GiB (11 GiB more private bytes for 24 at once on
-/// an RTX 3080), in the driver compiler's 1 MiB blocks of the process heap, given back when it ends.
-const PER_COMPILE: u64 = 512 << 20;
+/// What a large pipeline's driver compile holds at its peak, in the driver compiler's 1 MiB blocks of the process heap,
+/// given back when it ends: about 1 GiB on an RTX 3080 (the process heaps held 8.5 GB with 7 compiles running, and
+/// 11 GiB more private bytes for 24 cold compiles at once).
+const PER_COMPILE: u64 = 1 << 30;
 
 /// Whether a compile may start beside `busy` running ones, by the PC's available memory as the sampler last saw it.
 fn room_for_another(busy: usize) -> bool {
@@ -445,13 +446,13 @@ mod tests {
 
     #[test]
     fn a_compile_starts_while_available_memory_holds_each_running_ones_peak_and_its_own() {
-        const GIB: u64 = 1 << 30;
         assert!(room(0, 0), "one compile always runs");
         assert!(!room(MEMORY_FLOOR, 1));
-        assert!(room(MEMORY_FLOOR + GIB, 1), "two compiles' peaks above the floor");
-        assert!(!room(MEMORY_FLOOR + GIB, 2));
-        assert!(room(MEMORY_FLOOR + 10 * GIB, 19));
-        assert!(!room(MEMORY_FLOOR + 10 * GIB, 20));
+        assert!(room(MEMORY_FLOOR + 2 * PER_COMPILE, 1), "two compiles' peaks above the floor");
+        assert!(!room(MEMORY_FLOOR + 2 * PER_COMPILE, 2));
+        assert!(room(MEMORY_FLOOR + 10 * PER_COMPILE, 9));
+        assert!(!room(MEMORY_FLOOR + 10 * PER_COMPILE, 10));
+        assert!(!room(MEMORY_FLOOR + 10 * PER_COMPILE - 1, 9), "below by a byte");
     }
 
     #[test]
