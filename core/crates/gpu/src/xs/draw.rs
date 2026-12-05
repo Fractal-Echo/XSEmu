@@ -728,7 +728,10 @@ unsafe extern "system" fn execute_indirect(
     match kind {
         Indirect::Draw | Indirect::DrawIndexed => draw_with(p, SITE, 0, 0, false, issue),
         Indirect::DispatchMesh => draw_with(p, SITE, 0, 0, true, issue),
-        Indirect::Dispatch => match rec.dispatch(|l, _| issue(l)) {
+        Indirect::Dispatch => match rec.dispatch(|l, _| {
+            issue(l);
+            None
+        }) {
             Ok(()) => super::activity::add(super::activity::Count::Dispatch, 1),
             Err((super::compile::COMPILING, _)) => {}
             Err((super::compile::RAYS_OFF, _)) => {

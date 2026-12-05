@@ -493,7 +493,7 @@ impl Recorder {
     /// size, after the host pipeline and root signature, the bindless heaps, `b0` and `b1` from the compute root
     /// arguments by the program's root layout. A closed list drops it, as the console does; `Err` says why an open
     /// list couldn't record it.
-    pub fn dispatch(&self, issue: impl FnOnce(&ID3D12GraphicsCommandList, [u32; 3])) -> Result<(), (Hresult, String)> {
+    pub fn dispatch(&self, issue: impl FnOnce(&ID3D12GraphicsCommandList, [u32; 3]) -> Option<[u32; 3]>) -> Result<(), (Hresult, String)> {
         let pipeline = {
             let r = self.lock();
             if r.current.is_none() {
@@ -540,7 +540,7 @@ impl Recorder {
             l.SetComputeRootConstantBufferView(USER_DATA_PARAM, b0);
             l.SetComputeRootConstantBufferView(BINDINGS_PARAM, b1);
         }
-        let call = super::call_times::Call::new(super::call_times::Kind::Dispatch, [program.code.address()]);
+        let call = super::call_times::Call::new(super::call_times::Kind::Dispatch, [program.code.program]);
         let gpu = &self.device.inner.gpu.device;
         allocator.inner.calls.lock().unwrap_or_else(|e| e.into_inner()).around(gpu, l, call, || issue(l, *threads));
         Ok(())
@@ -646,9 +646,12 @@ impl Recorder {
             l.SetGraphicsRootConstantBufferView(GRAPHICS_BINDINGS_PARAM, b1);
         }
         let kind = if mesh { super::call_times::Kind::Mesh } else { super::call_times::Kind::Draw };
-        let call = super::call_times::Call::new(kind, stages.iter().map(|(_, p)| p.code.address()));
+        let call = super::call_times::Call::new(kind, stages.iter().map(|(_, p)| p.code.program));
         let gpu = &self.device.inner.gpu.device;
-        allocator.inner.calls.lock().unwrap_or_else(|e| e.into_inner()).around(gpu, l, call, || issue(l));
+        allocator.inner.calls.lock().unwrap_or_else(|e| e.into_inner()).around(gpu, l, call, || {
+            issue(l);
+            None
+        });
         Ok(())
     }
 }

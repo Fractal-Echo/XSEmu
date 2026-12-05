@@ -1,9 +1,10 @@
 //! `gpu.time_calls` (diagnostics, off by default): each draw and dispatch a list records is
 //! bracketed by two GPU timestamps of its allocator's, resolved into a mapped readback buffer and
 //! read when the title resets the allocator (when its fence says the GPU is done). The times are
-//! summed by the programs the call ran, and `gpu.activity`'s thread logs the programs that took the
-//! most GPU time every 10 seconds, so a queue's busy time can be named down to its programs. Plain
-//! Rust but for the host's timestamps.
+//! summed by the programs the call ran, each named by an FNV-1a hash of its console code and its
+//! length in dwords, and `gpu.activity`'s thread logs the programs that took the most GPU time every
+//! 10 seconds, with the groups of each one's longest dispatch (or that it was indirect), so a queue's
+//! busy time can be named down to its programs. Plain Rust but for the host's timestamps.
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
@@ -39,16 +40,33 @@ pub enum Kind {
     Dispatch,
 }
 
-/// What a call ran: its kind and its programs' code addresses in the title's memory, in stage order.
+/// A console program: an FNV-1a hash of its code and its length in dwords.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Program {
+    pub id: u64,
+    pub dwords: u32,
+}
+
+impl Program {
+    pub fn of(code: &[u32]) -> Program {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in code.iter().flat_map(|d| d.to_le_bytes()) {
+            h = (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        Program { id: h, dwords: code.len() as u32 }
+    }
+}
+
+/// What a call ran: its kind and its programs, in stage order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Call {
     pub kind: Kind,
-    pub programs: [u64; 3],
+    pub programs: [Program; 3],
 }
 
 impl Call {
-    pub fn new(kind: Kind, programs: impl IntoIterator<Item = u64>) -> Call {
-        let mut p = [0; 3];
+    pub fn new(kind: Kind, programs: impl IntoIterator<Item = Program>) -> Call {
+        let mut p = [Program::default(); 3];
         for (slot, a) in p.iter_mut().zip(programs) {
             *slot = a;
         }
@@ -61,33 +79,40 @@ pub struct Sum {
     pub calls: u64,
     pub ns: u64,
     pub longest_ns: u64,
+    /// The groups of the longest call, a dispatch's that the CPU gave; None for an indirect one or a draw.
+    pub longest_groups: Option<[u32; 3]>,
 }
 
-/// Adds timed calls, as `(call, begin tick, end tick)`; a pair never written (both 0) is a call
-/// whose list never ran, and isn't counted.
-pub fn add(timed: impl IntoIterator<Item = (Call, u64, u64)>) {
+impl Sum {
+    fn take(&mut self, calls: u64, ns: u64, longest_ns: u64, groups: Option<[u32; 3]>) {
+        self.calls += calls;
+        self.ns += ns;
+        if longest_ns >= self.longest_ns {
+            self.longest_ns = longest_ns;
+            self.longest_groups = groups;
+        }
+    }
+}
+
+/// Adds timed calls, as `(call, its groups, begin tick, end tick)`; a pair never written (both 0) is a
+/// call whose list never ran, and isn't counted.
+pub fn add(timed: impl IntoIterator<Item = (Call, Option<[u32; 3]>, u64, u64)>) {
     let _scope = owner_scope(Owner::GpuObjects);
     let freq = FREQUENCY.load(Ordering::Relaxed).max(1);
     let mut local: BTreeMap<Call, Sum> = BTreeMap::new();
-    for (call, begin, end) in timed {
+    for (call, groups, begin, end) in timed {
         if begin == 0 && end == 0 {
             continue;
         }
         let ns = (u128::from(end.saturating_sub(begin)) * 1_000_000_000 / u128::from(freq)) as u64;
-        let s = local.entry(call).or_default();
-        s.calls += 1;
-        s.ns += ns;
-        s.longest_ns = s.longest_ns.max(ns);
+        local.entry(call).or_default().take(1, ns, ns, groups);
     }
     if local.is_empty() {
         return;
     }
     let mut sums = SUMS.lock().unwrap_or_else(|e| e.into_inner());
     for (call, s) in local {
-        let t = sums.entry(call).or_default();
-        t.calls += s.calls;
-        t.ns += s.ns;
-        t.longest_ns = t.longest_ns.max(s.longest_ns);
+        sums.entry(call).or_default().take(s.calls, s.ns, s.longest_ns, s.longest_groups);
     }
 }
 
@@ -115,8 +140,20 @@ fn line(sums: BTreeMap<Call, Sum>) -> Option<String> {
                 Kind::Mesh => "mesh draw",
                 Kind::Dispatch => "dispatch",
             };
-            let programs: Vec<String> = c.programs.iter().filter(|a| **a != 0).map(|a| format!("{a:#x}")).collect();
-            format!("{kind} {} x{} {:.1} ms (longest {:.1} ms)", programs.join("+"), s.calls, s.ns as f64 / 1e6, s.longest_ns as f64 / 1e6)
+            let programs: Vec<String> =
+                c.programs.iter().filter(|p| p.dwords != 0).map(|p| format!("{:016x}/{}", p.id, p.dwords)).collect();
+            let groups = match (c.kind, s.longest_groups) {
+                (Kind::Dispatch, Some([x, y, z])) => format!(", {x}x{y}x{z} groups"),
+                (Kind::Dispatch, None) => ", indirect".to_string(),
+                _ => String::new(),
+            };
+            format!(
+                "{kind} {} x{} {:.1} ms (longest {:.1} ms{groups})",
+                programs.join("+"),
+                s.calls,
+                s.ns as f64 / 1e6,
+                s.longest_ns as f64 / 1e6
+            )
         })
         .collect();
     Some(format!("{calls} calls timed, {:.1} ms on the GPU; most: {}", ns as f64 / 1e6, named.join("; ")))
@@ -147,7 +184,7 @@ mod host {
     #[derive(Default)]
     pub struct Timed {
         heaps: Vec<Heap>,
-        calls: Vec<Call>,
+        calls: Vec<(Call, Option<[u32; 3]>)>,
         /// A heap the host refused: this allocator times no more.
         refused: bool,
     }
@@ -156,10 +193,18 @@ mod host {
     unsafe impl Send for Timed {}
 
     impl Timed {
-        /// Records `issue` on `list` between two timestamps when timing is on.
-        pub fn around<R>(&mut self, device: &ID3D12Device, list: &ID3D12GraphicsCommandList, call: Call, issue: impl FnOnce() -> R) -> R {
+        /// Records `issue` on `list` between two timestamps when timing is on; `issue` gives the
+        /// groups of a dispatch the CPU sized.
+        pub fn around(
+            &mut self,
+            device: &ID3D12Device,
+            list: &ID3D12GraphicsCommandList,
+            call: Call,
+            issue: impl FnOnce() -> Option<[u32; 3]>,
+        ) {
             if !super::on() || self.refused {
-                return issue();
+                issue();
+                return;
             }
             let n = self.calls.len() as u32;
             let (heap, k) = ((n / PER_HEAP) as usize, n % PER_HEAP);
@@ -169,21 +214,21 @@ mod host {
                     Err(e) => {
                         eprintln!("xsemu-core: gpu.time_calls: no timestamps for an allocator: {e}");
                         self.refused = true;
-                        return issue();
+                        issue();
+                        return;
                     }
                 }
             }
             let h = &self.heaps[heap];
             // SAFETY: a recording host list; the heap and buffer live until the allocator's lists are done.
             unsafe { list.EndQuery(&h.queries, D3D12_QUERY_TYPE_TIMESTAMP, k * 2) };
-            let r = issue();
+            let groups = issue();
             // SAFETY: as above.
             unsafe {
                 list.EndQuery(&h.queries, D3D12_QUERY_TYPE_TIMESTAMP, k * 2 + 1);
                 list.ResolveQueryData(&h.queries, D3D12_QUERY_TYPE_TIMESTAMP, k * 2, 2, &h._readback, u64::from(k) * 16);
             }
-            self.calls.push(call);
-            r
+            self.calls.push((call, groups));
         }
 
         fn heap(device: &ID3D12Device) -> windows::core::Result<Heap> {
@@ -209,7 +254,7 @@ mod host {
         pub fn harvest(&mut self) {
             let calls = std::mem::take(&mut self.calls);
             let heaps = &self.heaps;
-            super::add(calls.into_iter().enumerate().map(|(n, call)| {
+            super::add(calls.into_iter().enumerate().map(|(n, (call, groups))| {
                 let (h, k) = (&heaps[n / PER_HEAP as usize], n % PER_HEAP as usize);
                 // SAFETY: the call's two resolved timestamps in the mapped buffer, which the GPU is done with
                 // at the reset; the CPU may write a readback heap's mapping.
@@ -218,7 +263,7 @@ mod host {
                     let (b, e) = (at.read_volatile(), at.add(1).read_volatile());
                     at.write_volatile(0);
                     at.add(1).write_volatile(0);
-                    (call, b, e)
+                    (call, groups, b, e)
                 }
             }));
         }
@@ -229,23 +274,39 @@ mod host {
 mod tests {
     use super::*;
 
+    fn program(id: u64, dwords: u32) -> Program {
+        Program { id, dwords }
+    }
+
     #[test]
     fn the_line_names_the_programs_that_took_most_time() {
         let mut sums = BTreeMap::new();
-        let slow = Call::new(Kind::Dispatch, [0x1000]);
-        let fast = Call::new(Kind::Draw, [0x2000, 0x3000]);
-        sums.insert(fast, Sum { calls: 40, ns: 4_000_000, longest_ns: 200_000 });
-        sums.insert(slow, Sum { calls: 2, ns: 500_000_000, longest_ns: 300_000_000 });
+        let slow = Call::new(Kind::Dispatch, [program(0x1000, 2816)]);
+        let fast = Call::new(Kind::Draw, [program(0x2000, 40), program(0x3000, 60)]);
+        let indirect = Call::new(Kind::Dispatch, [program(0x4000, 8)]);
+        sums.insert(fast, Sum { calls: 40, ns: 4_000_000, longest_ns: 200_000, longest_groups: None });
+        sums.insert(slow, Sum { calls: 2, ns: 500_000_000, longest_ns: 300_000_000, longest_groups: Some([120, 68, 1]) });
+        sums.insert(indirect, Sum { calls: 1, ns: 1_000_000, longest_ns: 1_000_000, longest_groups: None });
         let l = line(sums).unwrap();
         assert_eq!(
             l,
-            "42 calls timed, 504.0 ms on the GPU; most: dispatch 0x1000 x2 500.0 ms (longest 300.0 ms); draw 0x2000+0x3000 x40 4.0 ms (longest 0.2 ms)"
+            "43 calls timed, 505.0 ms on the GPU; most: dispatch 0000000000001000/2816 x2 500.0 ms (longest 300.0 ms, 120x68x1 groups); \
+             draw 0000000000002000/40+0000000000003000/60 x40 4.0 ms (longest 0.2 ms); dispatch 0000000000004000/8 x1 1.0 ms (longest 1.0 ms, indirect)"
         );
     }
 
     #[test]
+    fn a_sum_keeps_the_groups_of_its_longest_call() {
+        let mut s = Sum::default();
+        s.take(1, 5, 5, Some([1, 1, 1]));
+        s.take(1, 9, 9, Some([4, 2, 1]));
+        s.take(1, 3, 3, None);
+        assert_eq!(s, Sum { calls: 3, ns: 17, longest_ns: 9, longest_groups: Some([4, 2, 1]) });
+    }
+
+    #[test]
     fn a_pair_never_written_is_not_counted() {
-        add([(Call::new(Kind::Dispatch, [0x1000]), 0, 0)]);
+        add([(Call::new(Kind::Dispatch, [program(0x1000, 1)]), Some([1, 1, 1]), 0, 0)]);
         assert_eq!(take_line(), None);
     }
 
@@ -256,7 +317,15 @@ mod tests {
 
     #[test]
     fn a_call_keeps_its_first_three_programs() {
-        assert_eq!(Call::new(Kind::Draw, [1, 2, 3, 4]).programs, [1, 2, 3]);
-        assert_eq!(Call::new(Kind::Mesh, [5]).programs, [5, 0, 0]);
+        let p = |i| program(i, 1);
+        assert_eq!(Call::new(Kind::Draw, [p(1), p(2), p(3), p(4)]).programs, [p(1), p(2), p(3)]);
+        assert_eq!(Call::new(Kind::Mesh, [p(5)]).programs, [p(5), Program::default(), Program::default()]);
+    }
+
+    #[test]
+    fn a_program_is_named_by_its_code() {
+        assert_eq!(Program::of(&[]), Program { id: 0xcbf2_9ce4_8422_2325, dwords: 0 });
+        assert_eq!(Program::of(&[0xBF81_0000]), Program::of(&[0xBF81_0000]));
+        assert_ne!(Program::of(&[0xBF81_0000]).id, Program::of(&[0xBF81_0001]).id);
     }
 }
