@@ -414,16 +414,18 @@ void TestRunners::percyScarlett()
 }
 
 // larp starts the way its author's release does (its launch.ps1): only its own LARP_* variables, a
-// Series S named, the stream budget before "--", and the title's own -skipToIIS after it, last.
+// Series S named, the stream budget before "--" (a switch listed ahead of Skip intro videos, so every
+// launcher puts it there), and the title's own -skipToIIS after it, last.
 void TestRunners::larpLaunchesAsItsRelease()
 {
     const RunnerSpec* l = Runners::find(QStringLiteral("larp"));
     QVERIFY(l);
+    QCOMPARE(l->executable, QStringLiteral("bin/larp.exe")); // the release package as its author ships it
     const QString exe = QDir::toNativeSeparators(QStringLiteral("/g/Game.exe"));
     const auto lockhart = l->tokens(QStringLiteral("/g"), QStringLiteral("/g/Game.exe"), QStringLiteral("T"), QStringLiteral("lockhart"), 0);
     const auto anaconda = l->tokens(QStringLiteral("/g"), QStringLiteral("/g/Game.exe"), QStringLiteral("T"), QStringLiteral("anaconda"), 0);
     const QStringList start{QStringLiteral("run"), exe, QStringLiteral("--execute"), QStringLiteral("--console")};
-    QCOMPARE(l->runArguments(lockhart, {}, {{QStringLiteral("streamBudget"), QStringLiteral("2000")}}),
+    QCOMPARE(l->runArguments(lockhart, {{QStringLiteral("streamBudget"), true}}, {}),
              (start + QStringList{QStringLiteral("series-s"), QStringLiteral("--stream-budget"), QStringLiteral("2000"), QStringLiteral("--"), QStringLiteral("-skipToIIS")}));
     QCOMPARE(l->runArguments(anaconda, {{QStringLiteral("skipIntro"), false}}, {}), (start + QStringList{QStringLiteral("series-x")}));
 
