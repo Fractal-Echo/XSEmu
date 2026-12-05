@@ -552,7 +552,15 @@ impl Ctx<'_, '_> {
     /// before their start.
     fn read_dwords(&mut self, address: Value, n: u32, non_uniform: bool, mut read: impl FnMut(&mut Self, u32) -> Value) -> Vec<Value> {
         if std::env::var_os("ABL_MEM").is_some() {
-            return (0..n).map(|i| { let r = read(self, i); let z = self.i32(0); let a = self.b.cast(CastOp::Trunc, address, self.t.i32); let v = self.b.bin(BinOp::Xor, a, z); self.b.select(r, v, z) }).collect();
+            return (0..n)
+                .map(|i| {
+                    let r = read(self, i);
+                    let z = self.i32(0);
+                    let a = self.b.cast(CastOp::Trunc, address, self.t.i32);
+                    let v = self.b.bin(BinOp::Xor, a, z);
+                    self.b.select(r, v, z)
+                })
+                .collect();
         }
         let m = self.i64(!3);
         let address = self.b.bin(BinOp::And, address, m);

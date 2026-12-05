@@ -55,7 +55,8 @@ fn compile_size() {
         if t.container.len() >= big {
             let lowered: u64 = ops.iter().map(|o| o.2).sum();
             println!("  ops lowered to {lowered} insts of {} before simplify", total(true));
-            for (op, c, i) in ops.iter().take(15) {
+            let shown = if std::env::var_os("XSEMU_SIZE_ALLOPS").is_some() { usize::MAX } else { 15 };
+            for (op, c, i) in ops.iter().take(shown) {
                 println!("  op {op}: {c} x, {i} insts ({:.1}/op)", *i as f64 / (*c).max(1) as f64);
             }
             for (k, c) in kinds.iter().filter(|k| k.0.starts_with("post op")).take(25) {

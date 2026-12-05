@@ -1164,7 +1164,17 @@ impl<'m, 'p> Ctx<'m, 'p> {
             let first_id = self.b.next_inst();
             #[cfg(any(test, feature = "testing"))]
             crate::testing::NOTE.lock().unwrap_or_else(|e| e.into_inner()).clear();
-            let lowered = self.inst(inst);
+            let at = next - u32::from(inst.words);
+            let name = inst.op.name();
+            let skip = std::env::var("ABL_UPTO").ok().and_then(|v| v.parse::<u32>().ok()).is_some_and(|k| at >= k)
+                || std::env::var("ABL_OPS")
+                    .ok()
+                    .is_some_and(|l| l.split(',').any(|n| n == name || (n.ends_with('*') && name.starts_with(&n[..n.len() - 1]))));
+            let control = matches!(inst.fields, Fields::Sopp { .. }) || name.starts_with("s_setpc") || name.starts_with("s_swappc");
+            if std::env::var("ABL_SHOW").ok().and_then(|v| v.parse::<u32>().ok()).is_some_and(|k| at <= k && k < next) {
+                eprintln!("ABL_SHOW b{i}:{index} @{at} {inst}");
+            }
+            let lowered = if skip && !control { Ok(()) } else { self.inst(inst) };
             #[cfg(any(test, feature = "testing"))]
             if let Some(before) = before {
                 let mut costs = crate::testing::OP_COSTS.lock().unwrap_or_else(|e| e.into_inner());
