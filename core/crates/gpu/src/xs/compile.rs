@@ -544,13 +544,9 @@ mod tests {
     #[test]
     fn a_job_says_its_need_as_it_is_raised_and_a_compile_outside_one_counts_as_blocking() {
         assert_eq!(need_at(NEED.get()), Need::Blocking as u8);
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        let pending = {
-            let seen = seen.clone();
-            Pending::make_with(true, Need::Ahead, move || seen.lock().unwrap().push(need_at(NEED.get())))
-        };
-        pending.get();
-        assert!(matches!(seen.lock().unwrap()[..], [n] if n == Need::Ahead as u8 || n == Need::Blocking as u8));
+        let (tell, told) = mpsc::channel();
+        let _pending = Pending::make_with(true, Need::Ahead, move || tell.send(need_at(NEED.get())).unwrap());
+        assert_eq!(told.recv().unwrap(), Need::Ahead as u8, "nothing waits on it, so it's still needed ahead");
         let need = AtomicU8::new(Need::Ahead as u8);
         let entered = Needed::enter(&need);
         assert_eq!(need_at(NEED.get()), Need::Ahead as u8);
