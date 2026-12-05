@@ -20,6 +20,7 @@
 #include <QAbstractButton>
 #include <QApplication>
 #include <QClipboard>
+#include <QComboBox>
 #include <QDir>
 #include <QFile>
 #include <QJsonArray>
@@ -91,6 +92,7 @@ private slots:
     void shareDefaultsKeepsItsActionsWhenTheBodyScrolls();
     void launchErrorKeepsItsTitleAndActions();
     void runnerPickerKeepsItsRowsAndActionsInBounds();
+    void warmupNamesTheInstalledCopyNotThePin();
 
 private:
     struct Surfaces {
@@ -650,6 +652,92 @@ void TestRunnerState::the7900xtxPinIsFetchedFromSourcesThatExist()
         if (s->commit != m_commit) // the feed re-pins VIctory (DexNom) here
             QCOMPARE(s->tree.size(), 40);
     }
+}
+
+// The daily pin bump moves a runner's pin past the copy a person has installed; a pre-cache runs that
+// installed copy, so the Warm-up page names its version, before and during the pass.
+void TestRunnerState::warmupNamesTheInstalledCopyNotThePin()
+{
+    const QString id = QStringLiteral("kelvaroq");
+    const QString installedVersion = QStringLiteral("v0.1.9");
+    const QString pin = Runners::find(id)->pinnedVersion();
+    QVERIFY(!pin.isEmpty() && pin != installedVersion);
+
+    Services s;
+    s.settings.setFirstLaunchDone(true);
+    s.settings.setGameFolders({m_dir.filePath(QStringLiteral("games"))});
+    s.library.rescanNow();
+    const Game picked = s.library.game(game().titleId());
+    QVERIFY(picked.isValid());
+    const QString exe = m_dir.filePath(QStringLiteral("kelvaroq-older/Kelvaroq.exe"));
+    QVERIFY(QDir().mkpath(QFileInfo(exe).absolutePath()));
+    QFile program(exe);
+    QVERIFY(program.open(QIODevice::WriteOnly));
+    program.write("MZ");
+    program.close();
+    RunnerManager::Status older;
+    older.state = RunnerManager::State::UpdateAvailable;
+    older.installedVersion = installedVersion;
+    older.pinnedVersion = pin;
+    older.updateVersion = pin;
+    older.executable = exe;
+    s.runners.simulateForScreenshot(id, older);
+    s.settings.setGameOverride(picked.titleId(), QStringLiteral("runner"), id);
+    QCOMPARE(s.warmup.runnerFor(picked)->id, id);
+
+    MainWindow w(s);
+    w.resize(1280, 720);
+    w.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&w));
+    w.showPage(Page::Warmup);
+    QWidget* page = nullptr;
+    for (QWidget* child : w.gameDetailsPage()->parentWidget()->findChildren<QWidget*>(Qt::FindDirectChildrenOnly)) {
+        if (QByteArray(child->metaObject()->className()) == "WarmupPage")
+            page = child;
+    }
+    QVERIFY(page);
+    QComboBox* games = nullptr;
+    for (QComboBox* box : page->findChildren<QComboBox*>()) {
+        if (box->findData(picked.titleId()) >= 0)
+            games = box;
+    }
+    QVERIFY(games);
+    // as a person picks it: the page follows activated, not a programmatic index change
+    const auto pick = [games, &picked] {
+        games->setCurrentIndex(games->findData(picked.titleId()));
+        emit games->activated(games->currentIndex());
+    };
+    pick();
+
+    const QString named = QStringLiteral("Kelvaroq ") + installedVersion;
+    QTRY_VERIFY2(shown(page).contains(named), qPrintable(shown(page).join(QStringLiteral(" | "))));
+    QVERIFY2(!anyContains(shown(page), pin), qPrintable(shown(page).join(QStringLiteral(" | "))));
+
+    WarmupController::Progress running;
+    running.runnerId = id;
+    running.phase = QStringLiteral("Building pipelines");
+    running.step = 2;
+    running.stepCount = 2;
+    running.done = 120;
+    running.total = 812;
+    s.warmup.simulateForScreenshot(WarmupController::State::Running, picked, running);
+    QTRY_VERIFY(shown(page).contains(QStringLiteral("Pre-caching shaders with Kelvaroq")));
+    QVERIFY2(anyContains(shown(page), named + QStringLiteral(" \u00B7 Building pipelines")), qPrintable(shown(page).join(QStringLiteral(" | "))));
+    QVERIFY(!anyContains(shown(page), pin));
+    s.warmup.simulateForScreenshot(WarmupController::State::Cancelled, picked, running);
+
+    // a runner with no pre-cache says so on the page instead of naming a pass it cannot run
+    const QString larp = QStringLiteral("larp");
+    QVERIFY(!Runners::find(larp)->supportsPrecache());
+    RunnerManager::Status installed;
+    installed.state = RunnerManager::State::Installed;
+    installed.installedVersion = Runners::find(larp)->pinnedVersion();
+    installed.pinnedVersion = installed.installedVersion;
+    installed.executable = exe;
+    s.runners.simulateForScreenshot(larp, installed);
+    s.settings.setGameOverride(picked.titleId(), QStringLiteral("runner"), larp);
+    pick();
+    QTRY_VERIFY2(shown(page).contains(Runners::find(larp)->precacheUnsupportedReason()), qPrintable(shown(page).join(QStringLiteral(" | "))));
 }
 
 QTEST_MAIN(TestRunnerState)

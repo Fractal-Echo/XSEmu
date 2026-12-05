@@ -863,7 +863,8 @@ void WarmupPage::refreshRunner(const RunnerSpec& spec, const Game& picked, bool 
     using State = WarmupController::State;
     const State st = m_s.warmup.state();
     const WarmupController::Progress pr = m_s.warmup.progress();
-    const QString version = QStringLiteral("%1 %2").arg(spec.name, spec.pinnedVersion()).trimmed();
+    // the copy a pre-cache runs is the installed one, which can trail the catalog's pin
+    const QString version = QStringLiteral("%1 %2").arg(spec.name, RunnerUi::versionLabel(spec, m_s.runners.status(spec.id).installedVersion)).trimmed();
     const auto joined = [](const QStringList& parts) {
         QStringList out;
         for (const QString& p : parts) {
