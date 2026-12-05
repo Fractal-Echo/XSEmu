@@ -53,12 +53,16 @@ pub struct Stats {
     pub compared: AtomicU64,
     /// Watched pages the OS won't make read-only, watched by its record of their writes.
     pub logged: AtomicU64,
-    /// Whether the two below are counted: diagnostics, off until the activity log turns them on.
+    /// Whether the counts below are: diagnostics, off until the activity log turns them on.
     pub detail: AtomicBool,
     /// Those pages' bytes read and digested to see whether they changed.
     pub digests: AtomicU64,
     /// Time spent taking written pages, digests included.
     pub take_ns: AtomicU64,
+    /// Pages the faults opened: each fault opens the armed pages around it in its 64 KiB unit.
+    pub opened: AtomicU64,
+    /// Time the faults spent waiting before they could open their pages.
+    pub fault_wait_ns: AtomicU64,
 }
 
 /// Diagnostics (a diag branch): peek calls, peek ns, takes, shadow ns, logged ns, re-arm ns, re-armed, logged runs, failed peeks, take total ns.
@@ -79,6 +83,8 @@ pub static STATS: Stats = Stats {
     detail: AtomicBool::new(false),
     digests: AtomicU64::new(0),
     take_ns: AtomicU64::new(0),
+    opened: AtomicU64::new(0),
+    fault_wait_ns: AtomicU64::new(0),
 };
 
 /// What the OS says of a page, and what it sets.
@@ -652,15 +658,45 @@ impl Pages {
             }
         }
         match page.state {
-            State::Armed if os.protect(at, page.protection) => {
-                self.set(at, State::Written);
-                self.written_through(at);
+            State::Armed => {
+                let run = self.armed_run(at, page.protection);
+                let opened = if run.end - run.start > P && os.protect_run(run.start, run.end - run.start, page.protection) {
+                    run
+                } else if os.protect(at, page.protection) {
+                    at..at + P
+                } else {
+                    return false;
+                };
+                if STATS.detail.load(Ordering::Relaxed) {
+                    STATS.opened.fetch_add((opened.end - opened.start) / P, Ordering::Relaxed);
+                }
+                for at in opened.step_by(PAGE) {
+                    self.set(at, State::Written);
+                    self.written_through(at);
+                }
                 self.publish();
                 true
             }
             State::Written => os.protection(at).is_some_and(|p| read_only(p).is_some()),
             _ => false,
         }
+    }
+
+    /// The armed pages around the page at `at` inside its 64 KiB unit that have `protection`
+    /// when open: a fault opens them all at once, as one write into a unit is mostly followed by
+    /// others into it.
+    fn armed_run(&self, at: u64, protection: u32) -> std::ops::Range<u64> {
+        let unit = at & !(UNIT - 1);
+        let armed = |a: u64| self.pages.get(&a).is_some_and(|p| p.state == State::Armed && p.protection == protection);
+        let mut start = at;
+        while start > unit && armed(start - P) {
+            start -= P;
+        }
+        let mut end = at + P;
+        while end < unit + UNIT && armed(end) {
+            end += P;
+        }
+        start..end
     }
 
     /// The Core is about to write `[address, address + len)` from outside the fault path (the
@@ -1131,6 +1167,9 @@ pub(crate) mod windows_os {
         let started = Instant::now();
         let taken = {
             let mut pages = PAGES.lock().unwrap_or_else(|e| e.into_inner());
+            if STATS.detail.load(Ordering::Relaxed) {
+                STATS.fault_wait_ns.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            }
             super::d(25, started.elapsed().as_nanos() as u64);
             let inside = Instant::now();
             let taken = pages.as_mut().is_some_and(|p| p.fault(&Host, record.ExceptionInformation[1] as u64));
@@ -1359,21 +1398,21 @@ mod tests {
 
     #[test]
     fn a_first_write_is_taken_once_and_armed_again() {
-        let fake = os(&[(0x1000, RW), (0x2000, RW), (0x3000, RO)]);
+        let fake = os(&[(0xf000, RW), (0x10000, RW), (0x11000, RO)]);
         let mut p = Pages::default();
-        p.arm(&fake, 0x1800, 0x2000);
-        assert_eq!((fake.protection(0x1000), fake.protection(0x2000), fake.protection(0x3000)), (Some(RO), Some(RO), Some(RO)));
-        assert!(p.fault(&fake, 0x2010), "the first write");
-        assert_eq!(fake.protection(0x2000), Some(RW), "writable again");
-        assert!(p.fault(&fake, 0x2020), "a racing write on the same page runs again");
-        fake.protect(0x2000, 0x01);
-        assert!(!p.fault(&fake, 0x2020), "unless the page isn't writable: then it's a real fault");
-        fake.protect(0x2000, RW);
-        assert!(!p.fault(&fake, 0x3000), "a page that was read-only before arming is a real fault");
+        p.arm(&fake, 0xf800, 0x2000);
+        assert_eq!((fake.protection(0xf000), fake.protection(0x10000), fake.protection(0x11000)), (Some(RO), Some(RO), Some(RO)));
+        assert!(p.fault(&fake, 0x10010), "the first write");
+        assert_eq!(fake.protection(0x10000), Some(RW), "writable again");
+        assert!(p.fault(&fake, 0x10020), "a racing write on the same page runs again");
+        fake.protect(0x10000, 0x01);
+        assert!(!p.fault(&fake, 0x10020), "unless the page isn't writable: then it's a real fault");
+        fake.protect(0x10000, RW);
+        assert!(!p.fault(&fake, 0x11000), "a page that was read-only before arming is a real fault");
         assert!(!p.fault(&fake, 0x9000), "and so is one nobody armed");
-        assert_eq!(p.take_written(&fake, 0, 0x10000), [0x2000]);
-        assert_eq!(fake.protection(0x2000), Some(RO), "armed again");
-        assert_eq!(p.take_written(&fake, 0, 0x10000), Vec::<u64>::new());
+        assert_eq!(p.take_written(&fake, 0, 0x20000), [0x10000]);
+        assert_eq!(fake.protection(0x10000), Some(RO), "armed again");
+        assert_eq!(p.take_written(&fake, 0, 0x20000), Vec::<u64>::new());
     }
 
     /// A [`Fake`] counting the protection changes it is asked for, which can refuse every change
@@ -1464,6 +1503,75 @@ mod tests {
         assert!(p.written.is_empty());
     }
 
+    fn counted(pages: &[(u64, u32)], refuse_runs: bool) -> Counted {
+        Counted { fake: os(pages), changes: Cell::new(0), refuse_runs }
+    }
+
+    #[test]
+    fn a_fault_opens_every_armed_page_of_its_unit_in_one_change() {
+        let unit: Vec<u64> = (A..A + UNIT).step_by(PAGE).collect();
+        let os = counted(&unit.iter().chain(&[A + UNIT]).map(|&a| (a, RW)).collect::<Vec<_>>(), false);
+        let mut p = Pages::default();
+        p.arm(&os, A, UNIT + P);
+        os.changes.set(0);
+        assert!(p.fault(&os, A + 5 * P + 8));
+        assert_eq!(os.changes.get(), 1, "one change for the unit");
+        assert!(unit.iter().all(|&a| os.protection(a) == Some(RW)), "the whole unit is open");
+        assert_eq!(os.protection(A + UNIT), Some(RO), "the next unit stays armed");
+        assert!(p.fault(&os, A + 9 * P), "a write racing the opening runs again");
+        assert_eq!(os.changes.get(), 1, "without another change");
+        assert_eq!(p.take_all_written(&os), unit, "each page opened counts as written");
+        assert!(unit.iter().chain(&[A + UNIT]).all(|&a| os.protection(a) == Some(RO)), "armed again");
+    }
+
+    #[test]
+    fn a_unit_the_os_wont_open_at_once_is_opened_a_page_at_a_time() {
+        let os = counted(&[(A, RW), (A + P, RW), (A + 2 * P, RW)], true);
+        let mut p = Pages::default();
+        p.arm(&os, A, 3 * P);
+        os.changes.set(0);
+        assert!(p.fault(&os, A + P));
+        assert_eq!(os.changes.get(), 2, "the run refused, then the page alone");
+        assert_eq!([A, A + P, A + 2 * P].map(|a| os.protection(a)), [Some(RO), Some(RW), Some(RO)]);
+        assert_eq!(p.take_all_written(&os), [A + P]);
+    }
+
+    #[test]
+    fn a_faults_run_stops_at_another_protection_an_unarmed_page_and_the_units_end() {
+        const RWX: u32 = 0x40;
+        let os =
+            counted(&[(A, RW), (A + P, RW), (A + 2 * P, RWX), (A + 3 * P, RW), (A + 4 * P, RO), (A + 5 * P, RW), (A + UNIT, RW)], false);
+        let mut p = Pages::default();
+        p.arm(&os, A, UNIT + P);
+        assert!(p.fault(&os, A + P));
+        assert_eq!([A, A + P, A + 2 * P].map(|a| os.protection(a)), [Some(RW), Some(RW), Some(0x20)], "up to the other protection");
+        assert!(p.fault(&os, A + 3 * P));
+        assert_eq!(
+            [A + 3 * P, A + 4 * P, A + 5 * P].map(|a| os.protection(a)),
+            [Some(RW), Some(RO), Some(RO)],
+            "up to the page that wasn't writable"
+        );
+        assert!(!p.fault(&os, A + 4 * P), "which is still a real fault");
+        assert!(p.fault(&os, A + 2 * P) && p.fault(&os, A + 5 * P));
+        assert_eq!(os.protection(A + UNIT), Some(RO), "never past the unit");
+        assert_eq!(p.take_all_written(&os), [A, A + P, A + 2 * P, A + 3 * P, A + 5 * P]);
+    }
+
+    #[test]
+    fn a_fault_through_an_alias_opens_its_unit_and_counts_at_every_watched_page_of_it() {
+        let os = counted(&[A, A + P, B, B + P].map(|a| (a, RW)), false);
+        let mut p = Pages::default();
+        p.mapped(&os, A, UNIT, 0x100_0000);
+        p.mapped(&os, B, UNIT, 0x100_0000);
+        p.arm(&os, A, 2 * P);
+        os.changes.set(0);
+        assert!(p.fault(&os, B + P));
+        assert_eq!(os.changes.get(), 1);
+        assert_eq!((os.protection(B), os.protection(B + P)), (Some(RW), Some(RW)), "both shadows open");
+        assert_eq!((os.protection(A), os.protection(A + P)), (Some(RO), Some(RO)), "the watched pages stay armed");
+        assert_eq!(p.take_all_written(&os), [A, A + P]);
+    }
+
     #[test]
     fn a_page_the_title_makes_readable_again_counts_as_written() {
         let fake = os(&[(0x1000, RW)]);
@@ -1481,18 +1589,18 @@ mod tests {
 
     #[test]
     fn taking_every_range_at_once_takes_each_ones_writes() {
-        let fake = os(&[(0x1000, RW), (0x2000, RW), (0x8000, RW)]);
+        let fake = os(&[(0xf000, RW), (0x10000, RW), (0x28000, RW)]);
         let mut p = Pages::default();
-        p.arm(&fake, 0x1000, 0x2000);
-        p.arm(&fake, 0x8000, 0x1000);
-        assert!(p.fault(&fake, 0x2010) && p.fault(&fake, 0x8010));
-        assert_eq!(p.take_all_written(&fake), [0x2000, 0x8000]);
-        assert_eq!((fake.protection(0x2000), fake.protection(0x8000)), (Some(RO), Some(RO)), "armed again");
+        p.arm(&fake, 0xf000, 0x2000);
+        p.arm(&fake, 0x28000, 0x1000);
+        assert!(p.fault(&fake, 0x10010) && p.fault(&fake, 0x28010));
+        assert_eq!(p.take_all_written(&fake), [0x10000, 0x28000]);
+        assert_eq!((fake.protection(0x10000), fake.protection(0x28000)), (Some(RO), Some(RO)), "armed again");
         assert_eq!(p.take_all_written(&fake), Vec::<u64>::new());
-        let held = p.writing(&fake, 0x1000, 0x10);
+        let held = p.writing(&fake, 0xf000, 0x10);
         assert_eq!(p.take_all_written(&fake), Vec::<u64>::new(), "a page the Core is writing waits");
         p.written(held);
-        assert_eq!(p.take_all_written(&fake), [0x1000]);
+        assert_eq!(p.take_all_written(&fake), [0xf000]);
     }
 
     #[test]
@@ -1524,23 +1632,23 @@ mod tests {
 
     #[test]
     fn the_titles_own_protection_changes_keep_the_arming() {
-        let fake = os(&[(0x1000, RW), (0x2000, RW)]);
+        let fake = os(&[(0xf000, RW), (0x10000, RW)]);
         let mut p = Pages::default();
-        p.arm(&fake, 0x1000, 0x2000);
-        assert!(p.fault(&fake, 0x2000));
-        assert_eq!(p.title_protection(0x1000), Some(RW), "the title sees its own protection");
-        assert_eq!(p.title_protection(0x2000), None, "a written page has it already");
-        fake.protect(0x1000, RO);
-        p.protected(&fake, 0x1000, 0x1000);
-        assert_eq!(p.title_protection(0x1000), None, "made read-only by the title: not armed");
-        assert!(!p.fault(&fake, 0x1000), "so its writes are real faults");
-        fake.protect(0x1000, 0x40);
-        fake.protect(0x2000, RO);
-        p.protected(&fake, 0x1000, 0x2000);
-        assert_eq!(fake.protection(0x1000), Some(0x20), "writable again: armed again");
-        assert_eq!(p.title_protection(0x1000), Some(0x40));
-        assert_eq!(p.take_written(&fake, 0x1000, 0x2000), [0x2000], "still written");
-        assert_eq!(fake.protection(0x2000), Some(RO), "with the title's protection, not armed: it isn't writable");
+        p.arm(&fake, 0xf000, 0x2000);
+        assert!(p.fault(&fake, 0x10000));
+        assert_eq!(p.title_protection(0xf000), Some(RW), "the title sees its own protection");
+        assert_eq!(p.title_protection(0x10000), None, "a written page has it already");
+        fake.protect(0xf000, RO);
+        p.protected(&fake, 0xf000, 0x1000);
+        assert_eq!(p.title_protection(0xf000), None, "made read-only by the title: not armed");
+        assert!(!p.fault(&fake, 0xf000), "so its writes are real faults");
+        fake.protect(0xf000, 0x40);
+        fake.protect(0x10000, RO);
+        p.protected(&fake, 0xf000, 0x2000);
+        assert_eq!(fake.protection(0xf000), Some(0x20), "writable again: armed again");
+        assert_eq!(p.title_protection(0xf000), Some(0x40));
+        assert_eq!(p.take_written(&fake, 0xf000, 0x2000), [0x10000], "still written");
+        assert_eq!(fake.protection(0x10000), Some(RO), "with the title's protection, not armed: it isn't writable");
     }
 
     #[test]

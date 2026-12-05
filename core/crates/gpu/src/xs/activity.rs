@@ -229,6 +229,7 @@ pub fn start() {
     let spawned = spawn("gpu.activity", Role::Telemetry, move || {
         let mut before = [0; COUNTS];
         let (mut faults_before, mut fault_ns_before, mut digests_before, mut take_ns_before) = (0, 0, 0, 0);
+        let (mut opened_before, mut wait_ns_before) = (0, 0);
         loop {
             std::thread::sleep(PERIOD);
             let now = totals();
@@ -241,8 +242,10 @@ pub fn start() {
             let fault_ns = w.fault_ns.load(Ordering::Relaxed);
             let digests = w.digests.load(Ordering::Relaxed);
             let take_ns = w.take_ns.load(Ordering::Relaxed);
+            let opened = w.opened.load(Ordering::Relaxed);
+            let wait_ns = w.fault_wait_ns.load(Ordering::Relaxed);
             eprintln!(
-                "xsemu-core: gpu activity: write tracking: {} pages watched, {} armed, {} written, {} compared, {} logged; faults {} ({:.0} ms); taking {:.0} ms, {} pages read to compare",
+                "xsemu-core: gpu activity: write tracking: {} pages watched, {} armed, {} written, {} compared, {} logged; faults {} ({:.0} ms, {:.0} ms of it waiting, {} pages opened); taking {:.0} ms, {} pages read to compare",
                 w.watched.load(Ordering::Relaxed),
                 w.armed.load(Ordering::Relaxed),
                 w.written.load(Ordering::Relaxed),
@@ -250,6 +253,8 @@ pub fn start() {
                 w.logged.load(Ordering::Relaxed),
                 faults - faults_before,
                 (fault_ns - fault_ns_before) as f64 / 1e6,
+                (wait_ns - wait_ns_before) as f64 / 1e6,
+                opened - opened_before,
                 (take_ns - take_ns_before) as f64 / 1e6,
                 digests - digests_before,
             );
@@ -275,6 +280,7 @@ pub fn start() {
             #[cfg(not(windows))]
             let census = String::new();
             eprintln!("xsemu-core: census diag: {census}; {}; owners MB: {}", super::compile::describe(), owners.join(", "));
+            (opened_before, wait_ns_before) = (opened, wait_ns);
             let slots = std::array::from_fn(|k| SLOTS[k].load(Ordering::Relaxed));
             eprintln!("xsemu-core: gpu activity: {}", descriptors_line(&slots, RAW.load(Ordering::Relaxed)));
             if let Some(l) = super::call_times::take_line() {
