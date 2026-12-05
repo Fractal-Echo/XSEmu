@@ -586,6 +586,7 @@ fn diag_heaps(summaries: &[(usize, HANDLE, u64, u64)]) {
     let mut buckets = [(0u64, 0u64); 32];
     let mut free = (0u64, 0u64);
     let mut dxbc = (0u64, 0u64);
+    let mut copies: Vec<(u64, Vec<u8>)> = Vec::new();
     let mut sizes = std::collections::BTreeMap::new();
     let mut small = std::collections::BTreeMap::new();
     let mut samples: Vec<(u64, Vec<u8>)> = Vec::new();
@@ -603,6 +604,14 @@ fn diag_heaps(summaries: &[(usize, HANDLE, u64, u64)]) {
                 let b = (64 - size.max(1).leading_zeros() as usize).min(31);
                 buckets[b].0 += 1;
                 buckets[b].1 += size;
+                if (size == 1048576 || size == 1048600 || size == 2316)
+                    && copies.iter().filter(|c: &&(u64, Vec<u8>)| c.0 == size).count() < 24
+                    && (buckets[0].0 % 7 == 0)
+                {
+                    let n = (size as usize).min(4096);
+                    copies.push((size, std::slice::from_raw_parts(e.lpData as *const u8, n).to_vec()));
+                }
+                buckets[0].0 += 1;
                 if size >= 4096 {
                     let head = std::slice::from_raw_parts(e.lpData as *const u8, 20);
                     if &head[..4] == b"DXBC" || &head[16..20] == b"DXBC" {
@@ -657,6 +666,46 @@ fn diag_heaps(summaries: &[(usize, HANDLE, u64, u64)]) {
         let text: String = v.iter().map(|&b| if (0x20..0x7f).contains(&b) { b as char } else { '.' }).collect();
         format!("{hex} |{text}|")
     };
+    let mut cache: std::collections::HashMap<u64, String> = std::collections::HashMap::new();
+    for class in [1048576u64, 1048600, 2316] {
+        let mut hits: std::collections::BTreeMap<String, u64> = std::collections::BTreeMap::new();
+        let mut zeros = 0u64;
+        let mut total = 0u64;
+        for (_, bytes) in copies.iter().filter(|c| c.0 == class) {
+            total += bytes.len() as u64;
+            zeros += bytes.iter().filter(|&&b| b == 0).count() as u64;
+            let mut seen = std::collections::BTreeSet::new();
+            for q in bytes.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())) {
+                let name = if (0x1_4000_0000..0x1_5000_0000).contains(&q) {
+                    "title".to_string()
+                } else if (0x7ff0_0000_0000..0x8000_0000_0000).contains(&q) {
+                    cache
+                        .entry(q >> 16)
+                        .or_insert_with(|| {
+                            module_at(q).map_or("?".into(), |m| {
+                                let f = m.split('+').next().unwrap_or("?").to_string();
+                                if f.to_ascii_lowercase().ends_with(".exe") { "exe".to_string() } else { f }
+                            })
+                        })
+                        .clone()
+                } else {
+                    continue;
+                };
+                if seen.insert(name.clone()) {
+                    *hits.entry(name).or_insert(0) += 1;
+                }
+            }
+        }
+        let n = copies.iter().filter(|c| c.0 == class).count();
+        let mut v: Vec<(u64, String)> = hits.into_iter().map(|(k, c)| (c, k)).collect();
+        v.sort_unstable_by(|a, b| b.cmp(a));
+        let list: Vec<String> = v.iter().take(6).map(|(c, k)| format!("{k} in {c}")).collect();
+        eprintln!(
+            "xsemu-core: heaps diag: {class}-byte blocks sampled {n}, {:.0}% zero bytes in their first 4 KiB, modules pointed at: {}",
+            if total > 0 { zeros as f64 * 100.0 / total as f64 } else { 0.0 },
+            list.join(", ")
+        );
+    }
     for (size, bytes) in samples.iter().chain(&small_samples) {
         eprintln!("xsemu-core: heaps diag: sample {size}: {}", show(bytes));
     }
