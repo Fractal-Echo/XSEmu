@@ -11,7 +11,9 @@ use crate::isa::{Buf, Dpp, Ds, Exp, Fields, Flat, Mimg, Op, Operand, Sdwa, Smem,
 
 /// What a dispatch runs: groups along x of `threads` console threads each, `user_data` in the user SGPRs, the group's x
 /// id in the SGPR after them, a compute program's thread-group info (TG_SIZE: the group's wave count in bits 0-5, the
-/// wave's index in bits 6-11 and 20-24) in the next, and the thread's index in `v0`.
+/// wave's index in bits 6-11 and 20-24) in the next, and the thread's index in `v0`; with `compute`, its
+/// COMPUTE_PGM_RSRC2's system SGPRs (the group's id on each enabled axis, y and z 0, then the thread-group info) and
+/// its group's thread ids in `v0` to `v2` instead, `threads` being the group's size.
 pub struct Dispatch<'a> {
     pub code: &'a [u32],
     pub wave: Wave,
@@ -28,6 +30,7 @@ pub struct Dispatch<'a> {
     pub memory: &'a [(u64, Vec<u8>)],
     /// The program's LDS allocation: each group's starts as zeros.
     pub lds_bytes: u32,
+    pub compute: Option<&'a crate::container::native::ComputeIo>,
 }
 
 /// The dump the translated program writes for the same dispatch: `dump[k]` of thread `t` of group `g` at dword
@@ -51,14 +54,40 @@ pub fn run(d: &Dispatch<'_>) -> Result<Ran, String> {
                 st.export_formats = px.exports;
             }
             let info = (d.pixel.is_none()).then_some(waves | w << 6 | w << 20);
-            for (i, &u) in d.user_data.iter().chain([g].iter()).chain(info.iter()).enumerate() {
-                st.swrite(Operand::Sgpr(i as u8), u)?;
+            match d.compute {
+                Some(io) => {
+                    for (i, &u) in d.user_data.iter().take(io.user_sgprs().into()).enumerate() {
+                        st.swrite(Operand::Sgpr(i as u8), u)?;
+                    }
+                    let (ids, tg_size) = io.system_sgprs();
+                    for (s, u) in ids.iter().zip([g, 0, 0]).filter_map(|(s, u)| s.map(|s| (s, u))) {
+                        st.swrite(Operand::Sgpr(s), u)?;
+                    }
+                    if let (Some(s), Some(info)) = (tg_size, info) {
+                        st.swrite(Operand::Sgpr(s), info)?;
+                    }
+                }
+                None => {
+                    for (i, &u) in d.user_data.iter().chain([g].iter()).chain(info.iter()).enumerate() {
+                        st.swrite(Operand::Sgpr(i as u8), u)?;
+                    }
+                }
             }
             let mut exec = 0u64;
             for l in 0..per_wave {
                 let t = w * per_wave + l;
-                st.v[l as usize][0] = t;
-                st.vdef[l as usize][0] = true;
+                let ids = match d.compute {
+                    Some(io) => {
+                        let [x, y, _] = io.threads;
+                        [t % x, t / x % y, t / (x * y)]
+                    }
+                    None => [t, 0, 0],
+                };
+                let given = d.compute.map_or(1, |io| io.thread_id_vgprs());
+                for (axis, id) in ids.into_iter().enumerate().take(given.into()) {
+                    st.v[l as usize][axis] = id;
+                    st.vdef[l as usize][axis] = true;
+                }
                 if t < d.threads {
                     exec |= 1 << l;
                 }

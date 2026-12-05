@@ -366,6 +366,7 @@ impl Case {
             dump: &self.dump,
             memory: &self.memory,
             lds_bytes: LDS_BYTES,
+            compute: None,
         })
     }
 
