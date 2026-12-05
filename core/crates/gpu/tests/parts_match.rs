@@ -4,15 +4,18 @@
 //! a table of raw V#s at the user data's addresses, each over the rest, which holds small integers and floats under 1,
 //! so loads read and stores write memory the dispatch maps, and loop counts read from memory stay small.
 //!
-//! On WARP the whole program runs twice (a program that differs from itself, by racing stores, isn't compared) and
-//! each cut's parts must match it: dump and memory, bit for bit. With `XSEMU_DISPATCH_HARDWARE` the parts also run on
-//! the first hardware adapter, which may refuse the whole program, and their dump and memory are compared with WARP's
-//! whole run, floats within `XSEMU_PARTS_ULPS` (4) units in the last place. The captures never leave the machine:
+//! With `XSEMU_DISPATCH_HARDWARE` the parts run first on the first hardware adapter, which may refuse the whole
+//! program; then the whole program runs on WARP, and each cut's parts on the GPU must match it within
+//! `XSEMU_PARTS_ULPS` (4) units in the last place, and on WARP bit for bit, dump and memory. The whole program runs on
+//! WARP again last: one that differs from itself (racing stores) fails the check, since nothing it's compared with holds.
+//! Each run prints its seconds as it starts and ends. The captures never leave the machine:
 //! the output names programs by their place in the list and their size.
 //!
 //! Ignored: run it by hand,
 //! `XSEMU_COMPILE_LIST=list.txt cargo test --release -p xsemu-gpu --test parts_match -- --ignored --nocapture`.
 #![cfg(windows)]
+
+use std::time::Instant;
 
 use xsemu_gpu::dispatch::{Bound, TitleMemory, Warp, hardware, warp};
 use xsemu_gpu::xs::capture::Pipeline;
@@ -23,7 +26,7 @@ use xsemu_shader::ir::Program;
 use xsemu_shader::ir::effects::{Reg, effects};
 use xsemu_shader::isa::Operand;
 use xsemu_shader::testing::CODE_ADDRESS;
-use xsemu_shader::translate::split::translate_dumping;
+use xsemu_shader::translate::split::{Split, translate_dumping};
 use xsemu_shader::translate::{Known, translate_dumping_known};
 
 const BASE: u64 = 0x1_0000;
@@ -104,6 +107,20 @@ impl Setup {
         };
         Ok((dump, ranges.pop().unwrap_or_default()))
     }
+
+    fn run_split(&self, device: &Warp, split: &Split) -> Result<Ran, String> {
+        let parts: Vec<&[u8]> = split.parts.iter().map(|t| &t.container[..]).collect();
+        self.run(device, &parts, split.group_bytes())
+    }
+}
+
+/// `f`, its seconds printed under `what` as it starts and ends.
+fn timed<T>(what: &str, f: impl FnOnce() -> T) -> T {
+    println!("  {what}: running");
+    let t = Instant::now();
+    let r = f();
+    println!("  {what}: {:.1} s", t.elapsed().as_secs_f64());
+    r
 }
 
 /// Dwords of `a` and `b` that differ, and of those, the ones further apart than `ulps` read as floats.
@@ -157,14 +174,25 @@ fn captured_programs_in_parts_compute_what_the_whole_does() {
                 continue;
             }
         };
-        let runs = (setup.run(warp, &[&whole.container], 0), setup.run(warp, &[&whole.container], 0));
-        let reference = match runs {
-            (Ok(a), Ok(b)) if a == b => a,
-            (Ok(_), Ok(_)) => {
-                println!("{name}: whole on WARP differs from itself; not compared");
-                continue;
-            }
-            (Err(e), _) | (_, Err(e)) => {
+        let splits: Vec<Split> = pieces
+            .iter()
+            .filter_map(|&p| {
+                translate_dumping(&native, &dump, &Known::default(), p)
+                    .map_err(|e| println!("{name} in {p} parts: refused by the translator: {e}"))
+                    .ok()
+            })
+            .collect();
+        let label = |split: &Split, device: &Warp| {
+            let sizes: Vec<usize> = split.parts.iter().map(|t| t.container.len() >> 10).collect();
+            format!("{name} in {} parts ({sizes:?} KiB) on {}", split.parts.len(), device.caps.adapter)
+        };
+        let on_gpu: Vec<Result<Ran, String>> = match gpu {
+            Some(gpu) => splits.iter().map(|split| timed(&label(split, gpu), || setup.run_split(gpu, split))).collect(),
+            None => Vec::new(),
+        };
+        let reference = match timed(&format!("{name} whole on WARP"), || setup.run(warp, &[&whole.container], 0)) {
+            Ok(ran) => ran,
+            Err(e) => {
                 println!("{name}: whole on WARP: {e}");
                 continue;
             }
@@ -172,43 +200,36 @@ fn captured_programs_in_parts_compute_what_the_whole_does() {
         let nonzero = reference.0.iter().filter(|&&w| w != 0).count();
         let changed = words(&reference.1).iter().zip(words(&setup.memory)).filter(|(a, b)| *a != b).count();
         println!("{name}: whole on WARP: {nonzero} of {} dump dwords nonzero, {changed} memory dwords written", reference.0.len());
-        if let Some(gpu) = gpu {
-            match setup.run(gpu, &[&whole.container], 0) {
-                Ok(ran) => println!(
-                    "  whole on {}: {:?} dump, {:?} memory dwords differ (far)",
-                    gpu.caps.adapter,
-                    differ(&ran.0, &reference.0, ulps),
-                    differ(&words(&ran.1), &words(&reference.1), ulps)
-                ),
-                Err(e) => println!("  whole on {}: {}", gpu.caps.adapter, e.chars().take(160).collect::<String>()),
+        let mut compare = |at: String, ran: Result<Ran, String>, exact: bool| match ran {
+            Ok(ran) => {
+                let (d, df) = differ(&ran.0, &reference.0, ulps);
+                let (m, mf) = differ(&words(&ran.1), &words(&reference.1), ulps);
+                println!("  {at}: dump {d} differ ({df} far), memory {m} differ ({mf} far)");
+                if if exact { d + m > 0 } else { df + mf > 0 } {
+                    failures.push(at);
+                }
             }
+            Err(e) => {
+                println!("  {at}: {}", e.chars().take(200).collect::<String>());
+                failures.push(at);
+            }
+        };
+        for (split, ran) in splits.iter().zip(on_gpu) {
+            compare(label(split, gpu.expect("runs on the GPU")), ran, false);
         }
-        for &p in &pieces {
-            let split = match translate_dumping(&native, &dump, &Known::default(), p) {
-                Ok(s) => s,
-                Err(e) => {
-                    println!("  {p} parts: refused by the translator: {e}");
-                    continue;
-                }
-            };
-            let parts: Vec<&[u8]> = split.parts.iter().map(|t| &t.container[..]).collect();
-            let sizes: Vec<usize> = split.parts.iter().map(|t| t.container.len() >> 10).collect();
-            for (device, exact) in std::iter::once((warp, true)).chain(gpu.map(|g| (g, false))) {
-                let at = format!("{name} in {} parts ({sizes:?} KiB) on {}", parts.len(), device.caps.adapter);
-                match setup.run(device, &parts, split.group_bytes()) {
-                    Ok(ran) => {
-                        let (d, df) = differ(&ran.0, &reference.0, ulps);
-                        let (m, mf) = differ(&words(&ran.1), &words(&reference.1), ulps);
-                        println!("  {at}: dump {d} differ ({df} far), memory {m} differ ({mf} far)");
-                        if if exact { d + m > 0 } else { df + mf > 0 } {
-                            failures.push(at);
-                        }
-                    }
-                    Err(e) => {
-                        println!("  {at}: {}", e.chars().take(200).collect::<String>());
-                        failures.push(at);
-                    }
-                }
+        for split in &splits {
+            let at = label(split, warp);
+            let ran = timed(&at, || setup.run_split(warp, split));
+            compare(at, ran, true);
+        }
+        match timed(&format!("{name} whole on WARP again"), || setup.run(warp, &[&whole.container], 0)) {
+            Ok(again) if again == reference => {}
+            again => {
+                println!(
+                    "{name}: whole on WARP differs from itself ({}): the comparisons above may not hold",
+                    again.map_or_else(|e| e, |_| "racing stores?".into())
+                );
+                failures.push(format!("{name}: whole on WARP differs from itself"));
             }
         }
     }
