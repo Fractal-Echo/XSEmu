@@ -311,7 +311,7 @@ bool EmulatorController::startRunner(const RunnerSpec& spec, const Game& game, Q
     }
     auto* p = new ProcessTree(this);
     m_process = p;
-    const QHash<QString, bool> choices = m_settings.runnerOptions(spec.id);
+    const QHash<QString, bool> choices = m_settings.runnerOptions(spec.id, game.titleId());
     p->setProcessEnvironment(spec.processEnvironment(tokens, choices, true, overrides));
     p->setWorkingDirectory(QFileInfo(program).absolutePath());
     p->setProcessChannelMode(QProcess::MergedChannels);
@@ -471,6 +471,7 @@ void EmulatorController::handle(const Protocol::Event& ev)
     } else if (const auto* all = std::get_if<Protocol::Settings>(&ev)) {
         m_coreSchema = all->schema;
         m_coreValues = all->values;
+        m_settings.setCoreSettingsSchema(all->schemaJson);
         emit coreSettingsChanged();
     } else if (const auto* changed = std::get_if<Protocol::Setting>(&ev)) {
         m_coreValues.insert(changed->id, changed->value);

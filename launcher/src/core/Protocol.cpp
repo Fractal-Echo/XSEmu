@@ -38,6 +38,8 @@ bool flag(const QJsonObject& o, const char* k)
     return o.value(QLatin1String(k)).toBool();
 }
 
+}
+
 SettingDef settingDef(const QJsonObject& o)
 {
     SettingDef d;
@@ -57,6 +59,8 @@ SettingDef settingDef(const QJsonObject& o)
         d.options << v.toString();
     return d;
 }
+
+namespace {
 
 QByteArray line(const QJsonObject& o)
 {
@@ -164,7 +168,8 @@ Event parse(const QByteArray& raw)
     }
     if (ev == QLatin1String("settings")) {
         Settings s;
-        for (const QJsonValue& d : o.value(QLatin1String("schema")).toArray()) {
+        s.schemaJson = o.value(QLatin1String("schema")).toArray();
+        for (const QJsonValue& d : s.schemaJson) {
             if (d.isObject())
                 s.schema << settingDef(d.toObject());
         }

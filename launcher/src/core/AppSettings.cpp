@@ -289,13 +289,17 @@ void AppSettings::removeCustomRunner(const QString& repo, const QString& runnerI
 
     QVariantMap games = readMap(Key::GameOverrides);
     bool touched = false;
+    const QString optionPrefix = gameOptionKey(runnerId, {});
     for (auto it = games.begin(); it != games.end();) {
         QVariantMap one = it.value().toMap();
-        if (one.value(QStringLiteral("runner")).toString() != runnerId) {
+        const qsizetype keys = one.size();
+        if (one.value(QStringLiteral("runner")).toString() == runnerId)
+            one.remove(QStringLiteral("runner"));
+        one.removeIf([&optionPrefix](const QVariantMap::iterator& entry) { return entry.key().startsWith(optionPrefix); });
+        if (one.size() == keys) {
             ++it;
             continue;
         }
-        one.remove(QStringLiteral("runner"));
         touched = true;
         if (one.isEmpty())
             it = games.erase(it);
@@ -334,6 +338,33 @@ QHash<QString, bool> AppSettings::runnerOptions(const QString& id) const
     for (auto it = all.begin(); it != all.end(); ++it)
         out.insert(it.key(), it.value().toBool());
     return out;
+}
+
+QHash<QString, bool> AppSettings::runnerOptions(const QString& id, const QString& titleId) const
+{
+    QHash<QString, bool> out = runnerOptions(id);
+    const QString prefix = gameOptionKey(id, {});
+    const QVariantMap game = gameOverrides(titleId);
+    for (auto it = game.begin(); it != game.end(); ++it) {
+        if (it.key().startsWith(prefix))
+            out.insert(it.key().mid(prefix.size()), it.value().toBool());
+    }
+    return out;
+}
+
+QString AppSettings::gameOptionKey(const QString& runnerId, const QString& key)
+{
+    return QStringLiteral("option/%1/%2").arg(runnerId, key);
+}
+
+QJsonArray AppSettings::coreSettingsSchema() const
+{
+    return QJsonDocument::fromJson(read(Key::CoreSettingsSchema).toString().toUtf8()).array();
+}
+
+void AppSettings::setCoreSettingsSchema(const QJsonArray& schema)
+{
+    write(Key::CoreSettingsSchema, QString::fromUtf8(QJsonDocument(schema).toJson(QJsonDocument::Compact)));
 }
 
 void AppSettings::setRunnerOption(const QString& id, const QString& key, bool on)

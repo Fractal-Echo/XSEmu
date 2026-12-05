@@ -33,8 +33,11 @@
 //! and resumes the access. What reaches the pages without faulting commits them first through
 //! [`xsemu_memory::commit`]: the OS writing from the kernel, write tracking arming them, the title's
 //! `VirtualProtect`, and the GPU opening a section's bytes as a heap. A section can't decommit, so a
-//! page stays committed until its section closes. The commits' sections (`title.graphics`) are
-//! committed whole: the title committed those pages itself.
+//! page stays committed until its section closes. With `memory.commit_at_map` (off by default), a
+//! page is committed when the title maps it instead, through the Core's view of its section, so a
+//! first touch through the mapping doesn't fault; one the host can't commit then is left to its
+//! first touch. The commits' sections (`title.graphics`) are committed whole: the title committed
+//! those pages itself.
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -109,6 +112,18 @@ impl Drop for Bits {
 }
 
 impl Bits {
+    /// Commits page `n` through the Core's view if it isn't yet: whether this call counted it, or the host's error.
+    fn commit(&self, n: u64) -> Result<bool, u32> {
+        if self.is_backed(n) {
+            return Ok(false);
+        }
+        // SAFETY: commits one page of the section through the Core's view of it, mapped read-write for the section's life.
+        if unsafe { VirtualAlloc(Some((self.core + n * PAGE) as *const c_void), PAGE as usize, MEM_COMMIT, PAGE_READWRITE) }.is_null() {
+            return Err(last_error());
+        }
+        Ok(self.back(n))
+    }
+
     fn is_used(&self, n: u64) -> bool {
         self.used[(n / 64) as usize].load(Ordering::Acquire) & (1 << (n % 64)) != 0
     }
@@ -169,6 +184,15 @@ static ON_USE: AtomicBool = AtomicBool::new(true);
 /// Sets `memory.commit_on_use` for sections made from now on.
 pub fn set_commit_on_use(on: bool) {
     ON_USE.store(on, Ordering::Relaxed);
+}
+
+/// Whether a page committed on use is committed when the title maps it, rather than at its first touch
+/// (`memory.commit_at_map`).
+static AT_MAP: AtomicBool = AtomicBool::new(false);
+
+/// Sets `memory.commit_at_map` for views mapped from now on.
+pub fn set_commit_at_map(on: bool) {
+    AT_MAP.store(on, Ordering::Relaxed);
 }
 
 /// One view: the page (or the first of a 2 MiB cluster) at an address, and its size in pages.
@@ -508,6 +532,14 @@ impl Physical {
         sections::insert(at, len, section, n * PAGE);
         watch::replaced(at, len);
         watch::mapped(at, len, page * PAGE);
+        if AT_MAP.load(Ordering::Relaxed) {
+            let bits = pool.bits.clone();
+            for i in 0..pages {
+                if let Ok(true) = bits.commit(n + i) {
+                    watch::backed((page + i) * PAGE, PAGE);
+                }
+            }
+        }
         Ok(())
     }
 
@@ -788,17 +820,10 @@ fn core_page(frame: u64) -> Result<(u64, xsemu_memory::core_view::Hold), u32> {
     if !bits.is_used(n) {
         return Err(ERROR_INVALID_PARAMETER);
     }
-    let at = bits.core + n * PAGE;
-    if !bits.is_backed(n) {
-        // SAFETY: commits one page of the section through the Core's view of it, mapped read-write for the section's life.
-        if unsafe { VirtualAlloc(Some(at as *const c_void), PAGE as usize, MEM_COMMIT, PAGE_READWRITE) }.is_null() {
-            return Err(last_error());
-        }
-        if bits.back(n) {
-            watch::backed(page * PAGE, PAGE);
-        }
+    if bits.commit(n)? {
+        watch::backed(page * PAGE, PAGE);
     }
-    Ok((at, bits))
+    Ok((bits.core + n * PAGE, bits))
 }
 
 /// The console's 4 KiB frames in one of these pages.
@@ -1075,6 +1100,38 @@ pub(crate) mod tests {
         assert_eq!(unsafe { ((at + 0x10) as *const u64).read_volatile() }, 0x1234);
 
         assert!(release(at, 4 * PAGE));
+        assert_eq!(free(&pages), CLUSTER as usize);
+    }
+
+    /// With `memory.commit_at_map`, mapping a page commits it through the Core's view of its section, before
+    /// anything touches it, and counts it once; without it, a page waits for its first touch.
+    #[test]
+    fn a_page_is_committed_when_mapped_with_commit_at_map() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        use windows::Win32::System::Memory::{MEM_RESERVE, MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, VirtualAlloc2};
+
+        let backed = |page: u64| {
+            let p = physical();
+            let (first, _) = p.pool_of(page).expect("allocated");
+            p.pools[&first].bits.count.load(Ordering::Acquire)
+        };
+        let pages = allocate(CLUSTER, false, CLUSTER * PAGE).expect("a section");
+        // SAFETY: a placeholder of three pages, ours.
+        let at =
+            unsafe { VirtualAlloc2(None, None, (3 * PAGE) as usize, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS.0, None) } as u64;
+        assert_ne!(at, 0);
+        map(at, Some(pages[0]), 1, PAGE_NOACCESS.0, 0).expect("mapped");
+        assert_eq!(backed(pages[0]), 0, "off: not until it is touched");
+        set_commit_at_map(true);
+        map(at + PAGE, Some(pages[1]), 1, PAGE_NOACCESS.0, 0).expect("mapped");
+        map(at + 2 * PAGE, Some(pages[1]), 1, PAGE_READWRITE.0, 0).expect("mapped again");
+        set_commit_at_map(false);
+        assert_eq!(backed(pages[0]), 1, "on: committed as it is mapped, with no access to touch it through, once");
+        // SAFETY: the second mapping of the page, read-write and committed.
+        assert_eq!(unsafe { ((at + 2 * PAGE) as *const u64).read_volatile() }, 0);
+        assert_eq!(backed(pages[0]), 1, "a touch commits nothing more");
+
+        assert!(release(at, 3 * PAGE));
         assert_eq!(free(&pages), CLUSTER as usize);
     }
 
