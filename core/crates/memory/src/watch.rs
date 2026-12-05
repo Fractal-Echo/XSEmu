@@ -169,6 +169,9 @@ pub struct Pages {
     /// The memory each mapped 64 KiB unit holds, and the units holding each memory.
     memory: BTreeMap<u64, u64>,
     units: BTreeMap<u64, Vec<u64>>,
+    /// The units at addresses of the Core's own ([`Pages::core_mapped`]): never armed, since only
+    /// the Core writes through them, under [`Pages::writing`].
+    quiet: BTreeSet<u64>,
 }
 
 /// Runs of consecutive pages.
@@ -291,6 +294,9 @@ impl Pages {
     /// open since a write is armed again, still written for whoever armed it.
     fn guard(&mut self, os: &impl Os, at: u64) {
         for page in std::iter::once(at).chain(self.twins(at)) {
+            if self.quiet.contains(&(page & !(UNIT - 1))) {
+                continue;
+            }
             match self.pages.get(&page).copied() {
                 None => {
                     self.pages.insert(page, Page { protection: 0, state: State::Unarmed, arms: 0 });
@@ -550,8 +556,7 @@ impl Pages {
                 self.set(at, State::Written);
             }
         }
-        let watched: Vec<u64> = self.pages.range(pages.clone()).map(|(&a, _)| a).collect();
-        for at in watched {
+        for at in pages.clone().step_by(PAGE) {
             self.written_through(at);
         }
         let write = self.next_write;
@@ -639,6 +644,19 @@ impl Pages {
         self.publish();
     }
 
+    /// `[address, address + len)`, an address of the Core's own, holds the memory `memory` from now
+    /// on: it is never armed, and a write through it under [`Pages::writing`] counts at every
+    /// watched address of the memory.
+    pub fn core_mapped(&mut self, address: u64, len: u64, memory: u64) {
+        let _scope = owner_scope(Owner::CoreHeap);
+        for offset in (0..len).step_by(UNIT as usize) {
+            let unit = address + offset;
+            self.memory.insert(unit, memory + offset);
+            self.units.entry(memory + offset).or_default().push(unit);
+            self.quiet.insert(unit);
+        }
+    }
+
     /// The memory `[memory, memory + len)` was just committed where it was only reserved
     /// ([`crate::commit`]): the OS couldn't make it read-only before, so every watched address
     /// holding it, and every shadow, is armed now.
@@ -660,6 +678,7 @@ impl Pages {
         let _scope = owner_scope(Owner::CoreHeap);
         for unit in (address..address.saturating_add(len)).step_by(UNIT as usize) {
             let Some(memory) = self.memory.remove(&unit) else { continue };
+            self.quiet.remove(&unit);
             let units = self.units.get_mut(&memory).expect("grouped");
             units.retain(|&u| u != unit);
             let other = units.first().copied();
@@ -820,6 +839,13 @@ pub fn replaced(address: u64, len: u64) {
 #[cfg(windows)]
 pub fn mapped(address: u64, len: u64, memory: u64) {
     with(|p| p.mapped(&windows_os::Host, address, len, memory));
+}
+
+/// xmem mapped the memory `memory` at `[address, address + len)`, an address of the Core's own
+/// ([`Pages::core_mapped`]).
+#[cfg(windows)]
+pub fn core_mapped(address: u64, len: u64, memory: u64) {
+    with(|p| p.core_mapped(address, len, memory));
 }
 
 /// xmem committed the memory `[memory, memory + len)` where it was only reserved ([`Pages::backed`]).
@@ -1451,6 +1477,27 @@ mod tests {
         assert_eq!(p.take_written(&fake, A, 0x1000), Vec::<u64>::new(), "waits for the write through B");
         p.written(held);
         assert_eq!(p.take_written(&fake, A, 0x1000), [A]);
+    }
+
+    #[test]
+    fn an_address_of_the_cores_own_is_never_armed_and_a_write_through_it_counts_at_the_watched_one() {
+        let fake = os(&[(A, RW), (B, RW)]);
+        let mut p = Pages::default();
+        p.mapped(&fake, A, UNIT, 0x100_0000);
+        p.core_mapped(B, UNIT, 0x100_0000);
+        p.arm(&fake, A, 0x1000);
+        assert_eq!((fake.protection(A), fake.protection(B)), (Some(RO), Some(RW)), "no shadow at the Core's address");
+        let held = p.writing(&fake, B + 0x10, 0x10);
+        assert_eq!(p.take_written(&fake, A, 0x1000), Vec::<u64>::new(), "waits for the write through B");
+        p.written(held);
+        assert_eq!(p.take_written(&fake, A, 0x1000), [A], "seen at the watched address");
+        assert_eq!(fake.protection(B), Some(RW), "still never armed");
+        p.unmapped(&fake, B, UNIT);
+        let held = p.writing(&fake, B, 0x10);
+        p.written(held);
+        assert_eq!(p.take_written(&fake, A, 0x1000), Vec::<u64>::new(), "B holds other memory once unmapped");
+        p.disarm(&fake, A, 0x1000);
+        assert!(p.pages.is_empty() && p.quiet.is_empty());
     }
 
     #[test]

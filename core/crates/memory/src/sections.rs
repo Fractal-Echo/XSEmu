@@ -87,6 +87,19 @@ pub fn views(address: u64, len: u64) -> Option<Vec<View>> {
     (at >= end).then_some(out)
 }
 
+/// The parts of `[address, address + len)` views map, in address order, each cut to the range; none where no view is.
+pub fn within(address: u64, len: u64) -> Vec<View> {
+    let end = address.saturating_add(len);
+    let all = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+    let first = all.range(..=address).next_back().filter(|(_, (e, _, _))| *e > address).map_or(address, |(&s, _)| s);
+    all.range(first..end)
+        .map(|(&start, &(stop, section, offset))| {
+            let from = address.max(start);
+            View { address: from, len: stop.min(end) - from, section, offset: offset + (from - start) }
+        })
+        .collect()
+}
+
 /// The one section under all of `[address, address + len)` and the section offset of `address`,
 /// when the range is that section's bytes in order (offsets growing with the address).
 pub fn backing(address: u64, len: u64) -> Option<(Section, u64)> {
@@ -105,6 +118,24 @@ mod tests {
 
     fn section(id: u64) -> Section {
         Section { id, handle: id as isize, size: 256 * M }
+    }
+
+    #[test]
+    fn the_views_within_a_range_are_cut_to_it_and_gaps_are_left_out() {
+        let base = 0x7a00_0000_0000;
+        assert!(insert(base, 2 * M, section(91), 0));
+        assert!(insert(base + 4 * M, M, section(92), 8 * M));
+        let got = within(base + M, 4 * M);
+        assert_eq!(
+            got,
+            vec![
+                View { address: base + M, len: M, section: section(91), offset: M },
+                View { address: base + 4 * M, len: M, section: section(92), offset: 8 * M },
+            ]
+        );
+        assert!(within(base + 2 * M, 2 * M).is_empty(), "nothing between them");
+        remove(base, 8 * M);
+        assert!(within(base, 8 * M).is_empty());
     }
 
     #[test]

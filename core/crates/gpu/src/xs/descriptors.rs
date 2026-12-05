@@ -207,11 +207,11 @@ pub unsafe fn host_view(handle: u64, kind: u32) -> Option<(ComPtr<Resource>, D3D
         if kind == RTV {
             let d = (record.has_desc != 0).then(|| std::ptr::read_unaligned(record.desc.as_ptr().cast::<D3D12_RENDER_TARGET_VIEW_DESC>()));
             let d = d.map(|d| D3D12_RENDER_TARGET_VIEW_DESC { Format: target_format(d.Format, &r.desc), ..d });
-            gpu.CreateRenderTargetView(&r.host, d.as_ref().map(|d| d as *const _), v.handle);
+            gpu.CreateRenderTargetView(r.host(), d.as_ref().map(|d| d as *const _), v.handle);
         } else {
             let d = (record.has_desc != 0).then(|| std::ptr::read_unaligned(record.desc.as_ptr().cast::<D3D12_DEPTH_STENCIL_VIEW_DESC>()));
             let d = depth_view(d, &r.desc);
-            gpu.CreateDepthStencilView(&r.host, Some(&d), v.handle);
+            gpu.CreateDepthStencilView(r.host(), Some(&d), v.handle);
         }
     }
     views.push((kind, key, v));

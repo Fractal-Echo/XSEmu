@@ -623,6 +623,7 @@ QStringList DevLever::states()
         QStringLiteral("details-runs-with-dexnom"),
         QStringLiteral("warmup-runner"), QStringLiteral("warmup-custom-runner"), QStringLiteral("warmup-unsupported"), QStringLiteral("details-precache-unsupported"), QStringLiteral("library-runner-own-window"), QStringLiteral("library-runner-floating-bar"),
         QStringLiteral("warmup-runner-picker"), QStringLiteral("details-runs-with-victory"),
+        QStringLiteral("details-overrides-runner"), QStringLiteral("details-overrides-core"), QStringLiteral("details-overrides-core-first"),
         QStringLiteral("share-settings"), QStringLiteral("share-defaults"), QStringLiteral("import-preview"), QStringLiteral("import-error"),
     };
 }
@@ -702,7 +703,8 @@ bool DevLever::prepare(const Options& o, QString* error)
     qputenv("XSEMU_RUNNER_FEED", feed.fileName().toUtf8());
     // the in-game states embed a protocol Core, which is a runner only while XSEMU_EMULATOR names it:
     // fake-xsemu plays it (set before the runner list is first read)
-    if (o.state.startsWith(QLatin1String("in-game")) && qEnvironmentVariableIsEmpty("XSEMU_EMULATOR")) {
+    if ((o.state.startsWith(QLatin1String("in-game")) || o.state.startsWith(QLatin1String("details-overrides-core")))
+        && qEnvironmentVariableIsEmpty("XSEMU_EMULATOR")) {
 #ifdef Q_OS_WIN
         const QString fake = QStringLiteral("fake-xsemu.exe");
 #else
@@ -833,6 +835,37 @@ void DevLever::apply(const Options& o, Services& s, MainWindow& w)
         s.settings.setGameOverride(coast.titleId(), QStringLiteral("runner"), QStringLiteral("whiplash-nvidia"));
         s.settings.setGameOverride(coast.titleId(), QStringLiteral("fps"), QStringLiteral("16667"));
         s.settings.setGameOverride(coast.titleId(), QStringLiteral("ambient"), QStringLiteral("0.5"));
+        w.showGameDetails(coast);
+    } else if (st == QLatin1String("details-overrides-runner")) {
+        // SandBar's switches and choices for one game: its fullscreen switch on, the Runners page's
+        // reflections switch off for every game, and a 60 fps cap
+        s.settings.setGameOverride(coast.titleId(), QStringLiteral("runner"), QStringLiteral("sandbar"));
+        s.settings.setRunnerOption(QStringLiteral("sandbar"), QStringLiteral("reflections"), false);
+        s.settings.setGameOverride(coast.titleId(), AppSettings::gameOptionKey(QStringLiteral("sandbar"), QStringLiteral("fullscreen")), true);
+        if (const RunnerSpec* sandbar = Runners::find(QStringLiteral("sandbar"))) {
+            for (const RunnerSpec::Setting& setting : sandbar->settings) {
+                if (setting.key == QLatin1String("fps") && setting.values.size() > 2)
+                    s.settings.setGameOverride(coast.titleId(), setting.key, setting.values[2]);
+            }
+        }
+        w.showGameDetails(coast);
+    } else if (st.startsWith(QLatin1String("details-overrides-core"))) {
+        // the XSEmu Core's settings for one game: ray tracing on and a 60 fps cap in its settings file;
+        // the first state is before the Core has sent its schema, so only ray tracing is offered
+        s.settings.setGameOverride(coast.titleId(), QStringLiteral("runner"), QString::fromLatin1(Runners::kProtocolCore));
+        if (st == QLatin1String("details-overrides-core"))
+            s.settings.setCoreSettingsSchema(QJsonDocument::fromJson(R"j([
+                {"id":"console.profile","group":"System","label":"Console","help":"","apply":"restart","default":"series_s","type":"choice","options":["series_s","series_x"]},
+                {"id":"window.maximized","group":"Window","label":"Start maximized","help":"","apply":"restart","default":false,"type":"bool"},
+                {"id":"gpu.raytracing","group":"GPU","label":"Ray tracing","help":"","apply":"restart","default":false,"type":"bool"},
+                {"id":"gpu.shader_cache","group":"GPU","label":"Translation cache","help":"","apply":"restart","default":true,"type":"bool"},
+                {"id":"gpu.compile_threads","group":"GPU","label":"Pipeline compile threads","help":"","apply":"live","default":0,"type":"int","min":0,"max":64,"unit":"threads"},
+                {"id":"present.vsync","group":"Present","label":"Vsync","help":"","apply":"live","default":true,"type":"bool"},
+                {"id":"present.frame_cap","group":"Present","label":"Frame cap","help":"","apply":"live","default":0,"type":"int","min":0,"max":360,"unit":"fps"},
+                {"id":"audio.output","group":"Audio","label":"Output","help":"","apply":"restart","default":"wasapi","type":"choice","options":["wasapi","null"]},
+                {"id":"harness.title","group":"Harness","label":"Synthetic title","help":"","apply":"restart","default":false,"type":"bool"}
+            ])j").array());
+        TitleConfig(Paths::coreSettingsToml(coast.titleId())).set({{QStringLiteral("gpu.raytracing"), true}, {QStringLiteral("present.frame_cap"), 60}});
         w.showGameDetails(coast);
     } else if (st == QLatin1String("details-runs-with-picker"))
         w.showGameDetails(coast);
@@ -1316,11 +1349,13 @@ void DevLever::apply(const Options& o, Services& s, MainWindow& w)
             }
         });
     }
-    if (st == QLatin1String("details-runs-with-victory") || st == QLatin1String("details-runs-with-victory-lite"))
+    if (st == QLatin1String("details-runs-with-victory") || st == QLatin1String("details-runs-with-victory-lite") || st.startsWith(QLatin1String("details-overrides")))
         QTimer::singleShot(0, &w, [&w] {
-            // the runner's card sits below the overrides: the grab shows it, not the top of the page
-            if (QWidget* card = w.gameDetailsPage()->findChild<QWidget*>(QStringLiteral("runnerSettingsCard")))
-                w.gameDetailsPage()->findChild<QScrollArea*>()->ensureWidgetVisible(card, 0, 280);
+            // the grab shows the overrides card, not the top of the page
+            if (QWidget* card = w.gameDetailsPage()->findChild<QWidget*>(QStringLiteral("overridesCard"))) {
+                QScrollArea* scroll = w.gameDetailsPage()->findChild<QScrollArea*>();
+                scroll->verticalScrollBar()->setValue(card->mapTo(scroll->widget(), QPoint()).y() - 24);
+            }
         });
     if (st == QLatin1String("details-run-profile"))
         QTimer::singleShot(0, &w, [&w] {

@@ -2,6 +2,7 @@
 
 #include <QDateTime>
 #include <QHash>
+#include <QJsonArray>
 #include <QList>
 #include <QMetaType>
 #include <QObject>
@@ -85,6 +86,7 @@ public:
         static constexpr const char* RunnerLocations = "runners/locations";
         static constexpr const char* CustomRunners = "runners/custom";
         static constexpr const char* RunnerOptions = "runners/options";
+        static constexpr const char* CoreSettingsSchema = "core/settingsSchema";
         static constexpr const char* RunnerCatalogUrl = "runners/catalogUrl";
         static constexpr const char* StoreOfflineError = "network/storeOfflineError";
         static constexpr const char* CrashDumps = "logs/crashDumps";
@@ -191,6 +193,15 @@ public:
     // A runner's switches (RunnerSpec::options) the user turned on or off; one not set keeps its default.
     QHash<QString, bool> runnerOptions(const QString& id) const;
     void setRunnerOption(const QString& id, const QString& key, bool on);
+    // The switches one game's runs get: the runner's (above) with the game's own on top, which
+    // gameOverrides keeps under gameOptionKey and its details page sets.
+    QHash<QString, bool> runnerOptions(const QString& id, const QString& titleId) const;
+    static QString gameOptionKey(const QString& runnerId, const QString& key); // "option/larp/skipIntro"
+
+    // The schema the protocol Core sent last (its v2 "settings" line), kept so Game details can offer
+    // its settings per game between runs; empty until a Core has sent one.
+    QJsonArray coreSettingsSchema() const;
+    void setCoreSettingsSchema(const QJsonArray& schema);
 
     // On by default: games start with XCL_STORE=offline-error (store context opens, every store
     // query fails with the store network error). Off: the store API is refused as unavailable.

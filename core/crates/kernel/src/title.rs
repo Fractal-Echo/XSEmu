@@ -55,7 +55,7 @@ pub fn get() -> Option<&'static Title> {
 }
 
 /// Where `at` is in the title's images: the image's file name and the offset in it.
-fn place(at: u64) -> Option<String> {
+pub fn place(at: u64) -> Option<String> {
     let title = get()?;
     let exe = title.exe().filter(|e| (e.base..e.base + e.len).contains(&at));
     match exe {

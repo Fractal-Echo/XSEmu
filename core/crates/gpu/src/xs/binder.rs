@@ -102,7 +102,7 @@ pub fn user_registers(stage: HwStage) -> u32 {
 /// SGPRs 0 and 1, from which the program loads them.
 pub const SPILL_FROM: u32 = 16;
 
-static SPILL: AtomicBool = AtomicBool::new(false);
+static SPILL: AtomicBool = AtomicBool::new(true);
 
 /// Spills compute layouts past the stage's registers from now on (`gpu.spill_user_data`), or drops their dispatches.
 pub fn set_spill(on: bool) {

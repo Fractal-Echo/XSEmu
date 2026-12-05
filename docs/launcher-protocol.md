@@ -114,6 +114,10 @@ top-level line per setting changed, keyed by its quoted id (`"present.frame_cap"
 `settings` are not saved, so a setting never changed keeps following the Core's default. The Core never
 writes the user's settings files.
 
+The launcher also keeps the last `schema` it received, so Game details can offer the Core's settings
+per game between runs (`launcher/src/core/GameOverrides`): a choice there is written to the same file,
+and Default takes the setting's line out of it.
+
 One setting has a second home in the launcher: `console.profile` (`series_s` or `series_x`), which is
 the game's Console choice on its details page (else Settings, Console; `lockhart` is Series S,
 `anaconda` Series X). The Core reads it only from the settings file, so that file is where the two

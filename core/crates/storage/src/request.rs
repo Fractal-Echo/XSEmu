@@ -3,7 +3,7 @@
 //! name, never guessed: BCPack without the format's tables (and BC2, always), swizzling and a
 //! source in physical pages fail the request with `E_NOTIMPL`, and each kind is counted
 //! ([`Refusals`]) for the log and the overlay. A destination in physical pages is written through
-//! a view of them at an address of the Core's own (`xsemu_memory::core_view`).
+//! the Core's addresses of them (`xsemu_memory::core_view`).
 
 use std::sync::atomic::{AtomicU64, Ordering};
 

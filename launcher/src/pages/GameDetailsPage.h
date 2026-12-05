@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/EmulatorController.h"
+#include "core/GameOverrides.h"
 #include "core/Game.h"
 
 #include <QSpacerItem>
@@ -21,11 +22,10 @@ class Services;
 class Toggle;
 
 // Game details (Game details page): the hero band with cover, title (or the game's logo) and play
-// record; the action bar (Play / Warm up, shader state, Open folder, more); and six cards: the game's
+// record; the action bar (Play / Warm up, shader state, Open folder, more); and five cards: the game's
 // facts, the shader cache as far as the launcher can tell, the last run, its artwork (ArtworkCard),
-// per-game overrides that write the title's own xcl.toml (or the launcher's per-game settings), the
-// choices the game's third-party runner takes for this game only (RunnerSpec::settings), and the
-// game's own run profile when it has one.
+// per-game overrides for what the game's runner takes (GameOverrides: the console, a runner's switches
+// and choices, or the XSEmu Core's settings), and the game's own run profile when it has one.
 // Reached from a cover tile; Back returns.
 class GameDetailsPage : public QWidget {
     Q_OBJECT
@@ -47,7 +47,7 @@ protected:
 private:
     void refresh();
     void refreshOverrides();
-    void refreshRunnerSettings(const RunnerSpec* runner);
+    void chooseOverride(int index, const QVariant& value);
     void refreshRunProfile();
     void requestPlay();
     void onStats();
@@ -69,15 +69,13 @@ private:
     ArtworkCard* m_artCard;
     InfoCard* m_overrides;
     Label* m_overridesNote;
-    InfoCard* m_runnerCard;                  // the runner's own choices for this game; hidden when it has none
-    QList<SegmentedControl*> m_runnerSegs;   // one per row, rebuilt when the game's runner changes
-    QString m_runnerCardId;                  // the runner the rows were built for
     InfoCard* m_profileCard;
     Toggle* m_ownProfile;
     RunProfileEditor* m_profileEditor;
     Label* m_profileNote;
-    QList<SegmentedControl*> m_overrideSegs; // one per override row, built on the first refresh
-    QList<QWidget*> m_overrideRows;          // the rows themselves, in the same order
+    QList<GameOverrides::Row> m_overrideRows; // the card's rows as last refreshed
+    QList<QWidget*> m_overrideControls;       // each row's control (SegmentedControl, or QLineEdit for a number)
+    QString m_overrideError;                  // the last choice the card could not store, said in its note
     Label* m_presetNote = nullptr;           // what the active quality preset sets
     Label* m_consoleNote = nullptr;          // why the console row is pinned, when the runner has one preset
     QWidget* m_bar = nullptr;

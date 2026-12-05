@@ -65,9 +65,34 @@ pub struct Job {
     /// Its destination held writable for write tracking from its start until it is finished
     /// (`xsemu_memory::watch`): the OS's kernel writes a file read there.
     pub writing: Option<xsemu_memory::watch::Writing>,
-    /// A destination in physical pages: the Core's view of them, which `plan.destination` points
-    /// into once the job starts; unmapped after `writing` lets go.
-    pub view: Option<xsemu_memory::core_view::CoreView>,
+    /// A destination in physical pages: where `plan.destination` points once the job starts.
+    pub view: Option<PageDestination>,
+}
+
+/// A destination in physical pages, at the Core's addresses of them. When those aren't one run,
+/// the bytes land in a buffer of the Core's first and are copied to them once all are there.
+pub struct PageDestination {
+    view: xsemu_memory::core_view::CoreView,
+    landing: Vec<u8>,
+}
+
+impl PageDestination {
+    /// Copies the first `written` landed bytes to the pages, each run held writable for write tracking while it
+    /// is; the rest of the destination keeps what it had.
+    fn scatter(&self, written: usize) {
+        let mut from = 0;
+        for &(at, len) in self.view.pieces() {
+            let len = (len as usize).min(written - from) as u64;
+            if len == 0 {
+                break;
+            }
+            let _writing = xsemu_memory::watch::writing(at, len);
+            // SAFETY: `at` is `len` bytes of the title's pages at the Core's view of them, committed read-write, and
+            // the landing buffer holds every byte of the destination.
+            unsafe { std::ptr::copy_nonoverlapping(self.landing.as_ptr().add(from), at as *mut u8, len as usize) };
+            from += len as usize;
+        }
+    }
 }
 
 // SAFETY: the request's name pointer is only read on failure, while the title keeps it alive.
@@ -237,8 +262,18 @@ fn begin(engine: &Engine, mut job: Job) -> Result<(), i32> {
             stats::COUNTERS.unwritable.fetch_add(1, Ordering::Relaxed);
             return fail(job, error::ACCESS_VIOLATION);
         };
-        job.plan.destination = view.base() + u64::from(offset);
-        job.view = Some(view);
+        let mut landing = Vec::new();
+        job.plan.destination = match *view.pieces() {
+            [(at, _)] => at,
+            _ => {
+                if landing.try_reserve_exact(job.plan.destination_size as usize).is_err() {
+                    return fail(job, E_OUTOFMEMORY);
+                }
+                landing.resize(job.plan.destination_size as usize, 0);
+                landing.as_ptr() as u64
+            }
+        };
+        job.view = Some(PageDestination { view, landing });
     }
     let plan = job.plan;
     job.writing = Some(xsemu_memory::watch::writing(plan.destination, u64::from(plan.destination_size)));
@@ -392,7 +427,12 @@ fn done(mut job: Job, staging: Vec<u8>, key: usize, bytes: u32, failed: Option<w
         Transform::Copy => Ok(bytes as usize),
     };
     match result {
-        Ok(n) => finish(job, S_OK, true, read, n as u64),
+        Ok(n) => {
+            if let Some(pages) = job.view.as_ref().filter(|p| !p.landing.is_empty()) {
+                pages.scatter(n.min(pages.landing.len()));
+            }
+            finish(job, S_OK, true, read, n as u64)
+        }
         Err(hr) => finish(job, hr, true, read, 0),
     }
 }
@@ -471,7 +511,7 @@ fn resident(address: u64, len: usize, ok: &impl Fn(u32) -> bool) -> bool {
     true
 }
 
-/// The Core's view of a destination in physical pages: the title's array of page numbers at
+/// The Core's addresses of a destination in physical pages: the title's array of page numbers at
 /// `pages`, as many as `offset` and `size` bytes reach; none where the array can't be read or a
 /// number isn't one of the title's pages.
 fn destination_view(pages: u64, offset: u32, size: u32) -> Option<xsemu_memory::core_view::CoreView> {
@@ -482,7 +522,7 @@ fn destination_view(pages: u64, offset: u32, size: u32) -> Option<xsemu_memory::
     }
     // SAFETY: the title's array of `count` page numbers, readable (checked just now).
     let frames = unsafe { std::slice::from_raw_parts(pages as *const u64, count) };
-    xsemu_memory::core_view::CoreView::map(frames).ok()
+    xsemu_memory::core_view::CoreView::map(frames, u64::from(offset), u64::from(size)).ok()
 }
 
 fn writable(address: u64, len: usize) -> bool {

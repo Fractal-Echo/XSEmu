@@ -7,8 +7,9 @@ schema cannot say:
 
   * every id is used once (settings, install folders and Runs with choices name runners by id),
   * replacedBy and carrySettings' fromRunner name a runner in the list,
-  * a release runner that is not replaced names a repo: otherwise nothing (the launcher's update
-    check, scripts/pin_runners.py) can look for a newer release of it,
+  * a release runner that is not replaced names a repo, or an assetUrl holding {tag} (an index.json
+    beside the {tag} folders lists its versions): otherwise nothing (the launcher's update check,
+    scripts/pin_runners.py) can look for a newer release of it,
   * a mirror is not the runner's own repository, and no mirror is listed twice,
   * the file is exactly what runner_catalog.dumps writes for it, so every change is the lines it
     changes and nothing else.
@@ -79,8 +80,8 @@ def problems(path: Path, validator) -> list[str]:
                 where = f"{mirror.get('forge') or 'GitHub'} {mirror['repo']}"
                 out.append(f"{runner_id}: the mirror {where} is " + ("the runner's own repository" if home == homes[0] else "listed twice"))
             homes.append(home)
-        if runner.get("install") == "release" and not runner.get("repo") and not replaced_by:
-            out.append(f"{runner_id}: a release runner that is not replaced must name a repo, "
+        if runner.get("install") == "release" and not runner.get("repo") and not replaced_by and "{tag}" not in as_text(runner.get("assetUrl")):
+            out.append(f"{runner_id}: a release runner that is not replaced must name a repo or an assetUrl holding {{tag}}, "
                        "or nothing can look for a newer release")
 
     canonical = runner_catalog.dumps(catalog)
