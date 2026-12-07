@@ -1199,9 +1199,9 @@
       "recommendNeedsMeshShaders": true,
       "recommendNeedsGpuUploadHeaps": true,
       "install": "release",
-      "releaseTag": "v0.3.1",
-      "assetName": "VIctory-SandBar-0.3.1-d16230da.zip",
-      "assetSha256": "6b1806b97a2add033956f7943fc260f04930e66b3672101d52a117ef0c3e388e",
+      "releaseTag": "v0.3.2",
+      "assetName": "VIctory-SandBar-0.3.2-5f53e6a5.zip",
+      "assetSha256": "76890d0eb222a66d6009bbd5d734d3868288b7a1884db4296ee80220c7e73cfd",
       "executable": "victory.exe",
       "launchArgs": [
         "play",
