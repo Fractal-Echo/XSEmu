@@ -1367,10 +1367,10 @@
         }
       },
       "install": "release",
-      "releaseTag": "v1.2.4",
-      "assetName": "larp-v1.2.4-windows-FULL.zip",
-      "assetSha256": "fedad17e1312dbd43ced5534c3f766c4b52fd7abc42a477ed6ff1cb60e022f67",
-      "fileSha256": {"Larp/bin/larp.exe": "81c91bd9cb52651537b29d1d1e05b83b15b553514357d7ad21eeed4db2c8f897"},
+      "releaseTag": "v1.3.0",
+      "assetName": "larp-v1.3.0-windows-FULL.zip",
+      "assetSha256": "4b8e5aa91feb90ff199679624efef402dc9864d11773533fc7d075d734873be7",
+      "fileSha256": {"Larp/bin/larp.exe": "486050ec3b81a4688138f298db549116249ffe67e558eeb55b51638903c4115c"},
       "executable": "Larp/bin/larp.exe",
       "launchArgs": ["run", "{gameExe}", "--execute", "--console", "{console}"],
       "environment": [
