@@ -282,7 +282,7 @@ void TestRunners::initTestCase()
                                                                    {QStringLiteral("sha256"), QString(64, QLatin1Char('a'))},
                                                                    {QStringLiteral("url"), QUrl::fromLocalFile(m_zip).toString()},
                                                                    {QStringLiteral("executable"), QStringLiteral("native/engine")}});
-    for (const char* id : {"larp", "larp-amd", "larp-gimzzy", "larp-community", "sandbar", "darner", "victory-lite", "fixture-archive", "fixture-archive-wrong-hash", "fixture-replaced"})
+    for (const char* id : {"larp", "larp-amd", "larp-gimzzy", "larp-community", "larp-community-amd", "sandbar", "darner", "victory-lite", "fixture-archive", "fixture-archive-wrong-hash", "fixture-replaced"})
         feed.insert(QLatin1String(id), QJsonObject{{QStringLiteral("keep"), true}});
     feed.insert(QStringLiteral("fixture-source"), QJsonObject{{QStringLiteral("commit"), m_commit.isEmpty() ? QString(40, QLatin1Char('0')) : m_commit},
                                                                {QStringLiteral("repo"), QUrl::fromLocalFile(repo).toString()},
@@ -334,7 +334,7 @@ void TestRunners::curatedList()
 {
     // the catalog's runners, in its order, then the install tests' fixtures from the saved list
     const QStringList catalogIds{QStringLiteral("larp"), QStringLiteral("larp-amd"), QStringLiteral("larp-gimzzy"), QStringLiteral("larp-community"),
-                                 QStringLiteral("sandbar"), QStringLiteral("darner"), QStringLiteral("victory-lite")};
+                                 QStringLiteral("larp-community-amd"), QStringLiteral("sandbar"), QStringLiteral("darner"), QStringLiteral("victory-lite")};
     const QStringList fixtureIds{QStringLiteral("fixture-release"), QStringLiteral("fixture-wrong-hash"), QStringLiteral("fixture-source"),
                                  QStringLiteral("fixture-remotes"), QStringLiteral("fixture-archive"), QStringLiteral("fixture-archive-wrong-hash"),
                                  QStringLiteral("fixture-replaced")};
@@ -1382,8 +1382,14 @@ void TestRunners::recommendation()
     auto withoutLarp = [](const QString& id) { return id != QLatin1String("larp"); };
     QCOMPARE(Runners::recommend(Runners::kVendorNvidia, {}, vram(16), 32 * kGb, withoutLarp).runnerId, QStringLiteral("larp-gimzzy"));
     QCOMPARE(Runners::recommend(Runners::kVendorAmd, {}, vram(16), 32 * kGb, withoutLarp).runnerId, QStringLiteral("larp-amd"));
+    // larp (Community, AMD) is AMD's pick where larp (AMD) cannot be installed
+    auto withoutLarpAmd = [](const QString& id) { return id != QLatin1String("larp-amd"); };
+    const auto communityAmd = Runners::recommend(Runners::kVendorAmd, QStringLiteral("Radeon RX 6800 XT"), vram(16), 32 * kGb, withoutLarpAmd);
+    QCOMPARE(communityAmd.runnerId, QStringLiteral("larp-community-amd"));
+    QVERIFY(communityAmd.reason.contains(QStringLiteral("larp (Community) publishes this build of its release for AMD Radeon GPUs")));
+    QCOMPARE(Runners::recommend(Runners::kVendorNvidia, {}, vram(16), 32 * kGb, withoutLarpAmd).runnerId, QStringLiteral("larp"));
     auto withoutLarps = [](const QString& id) { return !id.startsWith(QLatin1String("larp")); };
-    // larp (AMD) is the catalog's one AMD runner: without it, no AMD card gets one
+    // the larps are the catalog's only AMD runners: without them, no AMD card gets one
     const auto noAmd = Runners::recommend(Runners::kVendorAmd, QStringLiteral("Radeon RX 7900 XTX"), vram(24), 64 * kGb, withoutLarps);
     QCOMPARE(noAmd.runnerId, core);
     QVERIFY(noAmd.reason.contains(QStringLiteral("No runner for AMD GPUs")));

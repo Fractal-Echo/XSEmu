@@ -41,7 +41,7 @@ Runners page (and Quick Start's Runner step, on its own) looks in Downloads, Des
 `Games` folders and the top two levels of each fixed drive, in the background and cancellable, never a
 whole disk; **Scan a folder…** looks deeper in one folder. It knows a runner by its program's name and
 layout, by the marks its package carries (`BUILD.txt`, `XSEMU-PACKAGE.txt`, GIMZZY's `COPYRIGHT-GIMZZY.txt`,
-larp (Community)'s `controls.example.ini`, SandBar's `SOURCE.txt`) and, for its version, by the program's
+larp (Community)'s `controls.example.ini`, its AMD build's `BUILD.txt` naming Windows AMD, SandBar's `SOURCE.txt`) and, for its version, by the program's
 SHA-256 against the catalog's `fileSha256` (or `assetSha256` when the asset is the program); a program
 that matches neither is a "Custom version", which is offered the pin as an update. An earlier XSEmu
 copy's runner folder says what it is in its `runner.json`. **Use in place** registers it as installed
@@ -250,8 +250,11 @@ its own Linux package (`releaseTag`, `assetName`, `assetSha256` together, plus `
 `fileSha256`) that replaces the Windows pin there, `recommendFor` (vendors, supported runners only) and
 `wine`: `winetricks` verbs and `prefixFiles` its prefix gets once, `environment`, `nvidiaEnvironment`
 and `amdEnvironment` for its Wine runs, and `skipSetup` (setup steps that mean nothing under Wine). A
-runner without the block is not offered on Linux. The Windows launcher ignores it, and the daily pin bump
-moves only the Windows pin.
+runner without the block is not offered on Linux. The Windows launcher ignores it. The daily pin bump
+moves the block's own pin with the Windows one when the same newest release publishes its Linux asset
+(the name with the version moved along), under the same rules; a block with its own `assetUrl` moves
+by hand. Neither pin ever moves to a pre-release, whether the forge flags it or its tag reads as one
+(`v1.3.1-rc.1`).
 
 **Mods.** `mods` says how a runner plays a game's mods ([docs/launcher-mods.md](../docs/launcher-mods.md)): `gameFiles: "linkedFolder"` when it reads the game only from the folder it is given, so a run gets a folder of hard links to the game's files with the mods' files in their place as `{gameDir}`; `plugins` with `into` (inside `{runnerDir}/` or `{installDir}/`) and `extensions` (lowercase, no dot) when it loads DLLs into its own process from a folder, where each plugin is copied for the run and taken out after it. Without `mods` the runner loads no mods, Game details says so, and Play starts without them. Launchers from before this field ignore it.
 

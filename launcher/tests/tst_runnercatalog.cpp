@@ -1060,8 +1060,11 @@ void TestRunnerCatalog::theLinuxBlockIsReadAndForLinuxAppliesIt()
     QCOMPARE(community.setup.size(), 1);
     const RunnerSpec onLinux = community.forLinux();
     QCOMPARE(onLinux.releaseTag, community.linuxBuild.releaseTag);
-    QCOMPARE(onLinux.assetName, QStringLiteral("larp-v1.2.3-linux.1-linux-FULL.zip"));
+    QCOMPARE(onLinux.assetName, community.linuxBuild.assetName);
+    QVERIFY(onLinux.assetName.contains(QStringLiteral("-linux-")));
     QCOMPARE(onLinux.assetSha256, community.linuxBuild.assetSha256);
+    QCOMPARE(onLinux.fileSha256, community.linuxBuild.fileSha256); // the Linux build's own larp.exe
+    QVERIFY(onLinux.fileSha256 != community.fileSha256);
     QCOMPARE(onLinux.executable, community.executable);
     QVERIFY(onLinux.setup.isEmpty()); // the NVIDIA driver profile means nothing under Proton
     QVERIFY(onLinux.recommendedFor(RunnerSpec::Vendor::Nvidia) && onLinux.recommendedFor(RunnerSpec::Vendor::Amd));
@@ -1081,6 +1084,14 @@ void TestRunnerCatalog::theLinuxBlockIsReadAndForLinuxAppliesIt()
         QCOMPARE(l.recommendFor, RunnerSpec::Vendor::Any); // never recommended there
         QVERIFY(l.setup.isEmpty());
     }
+    // larp (Community)'s AMD build is Windows only: on Linux its Linux package serves AMD cards
+    const RunnerSpec communityAmd = byId("larp-community-amd");
+    QCOMPARE(communityAmd.repo, community.repo);
+    QVERIFY(communityAmd.assetName.contains(QStringLiteral("-amd-windows-amd-")));
+    QCOMPARE(communityAmd.recommendFor, RunnerSpec::Vendor::Amd);
+    QVERIFY(communityAmd.setup.isEmpty());
+    QCOMPARE(communityAmd.linuxBuild.support, S::None);
+    QCOMPARE(communityAmd.forLinux().recommendFor, RunnerSpec::Vendor::Any);
     const RunnerSpec lite = byId("victory-lite");
     QCOMPARE(lite.linuxBuild.support, S::None);
     QCOMPARE(lite.forLinux().recommendMaxVramBytes, quint64(0));

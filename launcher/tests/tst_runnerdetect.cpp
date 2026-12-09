@@ -88,7 +88,7 @@ bool game(const QString& dir)
 struct Pc {
     RunnerDetect::Places places;
     QString downloads, desktop, drive, appData, localAppData, runners;
-    QString larp, larpAmd, community, gimzzy, gimzzyCache, sandbar, darner, older;
+    QString larp, larpAmd, community, communityAmd, gimzzy, gimzzyCache, sandbar, darner, older;
     QString configuredGame, foundGame;
 };
 
@@ -127,6 +127,12 @@ Pc buildPc(const QTemporaryDir& temp)
     put(pc.community + u"/bin/larp.exe"_s, "community stand-in");
     put(pc.community + u"/controls.example.ini"_s, "");
     put(pc.community + u"/BUILD.txt"_s, "Larp Community Enhanced Fork v1.1.12 (Windows NVIDIA)\n");
+
+    // larp (Community)'s AMD FULL zip from the same release: the same files, its BUILD.txt names the build
+    pc.communityAmd = pc.drive + u"/Games/larp-v1.3.0-amd/Larp"_s;
+    put(pc.communityAmd + u"/bin/larp.exe"_s, "community amd stand-in");
+    put(pc.communityAmd + u"/controls.example.ini"_s, "");
+    put(pc.communityAmd + u"/BUILD.txt"_s, "LarpCity v1.3.0-amd - Windows AMD (FULL)\n");
 
     // GIMZZY's own install: Gimzzy-Larp1\ with play.cmd; saves in %APPDATA%\GimzzyLarp\data and the
     // shader cache where change-cache.cmd was told to put it
@@ -346,6 +352,11 @@ private slots:
         QCOMPARE(community->program, QFileInfo(m_pc.community).absolutePath());
         QCOMPARE(community->home, m_pc.community);
 
+        const auto* communityAmd = byId(found, u"larp-community-amd"_s);
+        QVERIFY(communityAmd);
+        QCOMPARE(communityAmd->folder, m_pc.communityAmd);
+        QCOMPARE(communityAmd->program, QFileInfo(m_pc.communityAmd).absolutePath());
+
         const auto* gimzzy = byId(found, u"larp-gimzzy"_s);
         QVERIFY(gimzzy);
         QCOMPARE(gimzzy->folder, m_pc.gimzzy);
@@ -375,7 +386,7 @@ private slots:
         // the launcher's own runner folder is not an install found on the PC
         for (const auto& i : found.installs)
             QVERIFY2(!i.folder.startsWith(m_pc.runners), qPrintable(i.folder));
-        QCOMPARE(found.installs.size(), 7);
+        QCOMPARE(found.installs.size(), 8);
 
         // the game in a games folder, and the one larp's options.ini names far below any searched level
         QVERIFY(found.games.contains(m_pc.foundGame));

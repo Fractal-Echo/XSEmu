@@ -736,6 +736,125 @@ class InnerFiles(unittest.TestCase):
         self.assertFalse(narrow(INNER, with_files({"data/x.bin": "11" * 32, "victory.exe": "ab" * 32})))
 
 
+LARP_EXE = "Larp/bin/larp.exe"
+COMMUNITY = {
+    "id": "larp-community",
+    "name": "larp (Community)",
+    "repo": "larpcity/larp",
+    "summary": "A runner.",
+    "licence": "GPL-3.0-or-later",
+    "linux": {
+        "support": "supported",
+        "releaseTag": "v1.3.0",
+        "assetName": "larp-v1.3.0-linux-linux-FULL.zip",
+        "assetSha256": "22" * 32,
+        "fileSha256": {LARP_EXE: "33" * 32},
+        "recommendFor": ["nvidia", "amd"],
+    },
+    "install": "release",
+    "releaseTag": "v1.3.0",
+    "assetName": "larp-v1.3.0-windows-FULL.zip",
+    "assetSha256": "44" * 32,
+    "fileSha256": {LARP_EXE: "55" * 32},
+    "executable": LARP_EXE,
+}
+COMMUNITY_AMD = dict(
+    COMMUNITY, id="larp-community-amd", name="larp (Community, AMD)",
+    linux={"support": "none", "note": "On Linux larp (Community) runs its Linux package on AMD cards."},
+    assetName="larp-v1.3.0-amd-windows-amd-FULL.zip", assetSha256="66" * 32, fileSha256={LARP_EXE: "77" * 32},
+)
+LARP_PACKAGES = catalog(COMMUNITY, COMMUNITY_AMD)
+LARP_ZIPS = {
+    "windows-FULL": zip_bytes({LARP_EXE: b"nvidia"}),
+    "amd-windows-amd-FULL": zip_bytes({LARP_EXE: b"amd"}),
+    "linux-linux-FULL": zip_bytes({LARP_EXE: b"linux"}),
+    "windows-UPDATE": zip_bytes({LARP_EXE: b"update"}),
+}
+
+
+class OneReleaseForEveryPlatform(unittest.TestCase):
+    """larp (Community) v1.3.0 publishes its Windows NVIDIA, Windows AMD and Linux packages in one
+    release. Before, the Linux pin in the runner's linux block never moved by itself, so after the
+    Windows pin went to v1.3.0 Linux stayed on v1.2.3-linux.1."""
+
+    @staticmethod
+    def release(tag: str, kinds=tuple(LARP_ZIPS), prerelease: bool = False) -> dict:
+        version = tag[1:]
+        return {"tag_name": tag, "draft": False, "prerelease": prerelease, "assets": [
+            {"name": f"larp-v{version}-{kind}.zip", "digest": "sha256:" + hashlib.sha256(LARP_ZIPS[kind]).hexdigest(),
+             "browser_download_url": f"https://example.invalid/{tag}/larp-v{version}-{kind}.zip"} for kind in kinds]}
+
+    @staticmethod
+    def download(request, timeout=None):
+        kind = next(k for k in LARP_ZIPS if request.full_url.endswith(f"-{k}.zip"))
+        answer = mock.MagicMock()
+        answer.__enter__.return_value = io.BytesIO(LARP_ZIPS[kind])
+        return answer
+
+    def run_main(self, release: dict) -> tuple[str, str]:
+        with tempfile.TemporaryDirectory() as d:
+            source = write_catalog(d, LARP_PACKAGES)
+            out = io.StringIO()
+            with mock.patch.object(pin_runners, "fetch_latest", return_value=release), \
+                 mock.patch.object(pin_runners.urllib.request, "urlopen", self.download), contextlib.redirect_stdout(out):
+                pin_runners.main(["--file", str(source), "--write"])
+            return out.getvalue(), source.read_text()
+
+    def test_the_linux_block_is_a_pin_of_its_own_read_where_the_launcher_reads_it(self):
+        pins = pin_runners.read_pins(LARP_PACKAGES)
+        self.assertEqual([p.label() for p in pins], ["larp-community", "larp-community (linux)", "larp-community-amd"])
+        linux = pins[1]
+        self.assertEqual((linux.repo, linux.tag, linux.asset), ("larpcity/larp", "v1.3.0", "larp-v1.3.0-linux-linux-FULL.zip"))
+        self.assertEqual((linux.executable, linux.inner_files), (LARP_EXE, {LARP_EXE: "33" * 32}))
+        own_url = catalog(dict(COMMUNITY, linux=dict(COMMUNITY["linux"], assetUrl="https://example.invalid/{tag}/x.zip")))
+        self.assertEqual([p.label() for p in pin_runners.read_pins(own_url)], ["larp-community"])
+
+    def test_every_package_moves_with_the_windows_tag_each_with_its_own_program_hashed(self):
+        out, written = self.run_main(self.release("v1.3.1"))
+        for label in ("larp-community", "larp-community (linux)", "larp-community-amd"):
+            self.assertIn(f"bump {label}: v1.3.0 -> v1.3.1", out)
+        after = json.loads(written)
+        community, amd = entry(after, "larp-community"), entry(after, "larp-community-amd")
+        sha = {kind: hashlib.sha256(data).hexdigest() for kind, data in LARP_ZIPS.items()}
+        self.assertEqual((community["releaseTag"], community["assetName"], community["assetSha256"]),
+                         ("v1.3.1", "larp-v1.3.1-windows-FULL.zip", sha["windows-FULL"]))
+        self.assertEqual(community["fileSha256"], {LARP_EXE: hashlib.sha256(b"nvidia").hexdigest()})
+        linux = community["linux"]
+        self.assertEqual((linux["releaseTag"], linux["assetName"], linux["assetSha256"]),
+                         ("v1.3.1", "larp-v1.3.1-linux-linux-FULL.zip", sha["linux-linux-FULL"]))
+        self.assertEqual(linux["fileSha256"], {LARP_EXE: hashlib.sha256(b"linux").hexdigest()})
+        self.assertEqual((amd["assetName"], amd["fileSha256"]),
+                         ("larp-v1.3.1-amd-windows-amd-FULL.zip", {LARP_EXE: hashlib.sha256(b"amd").hexdigest()}))
+        self.assertTrue(pin_runners.change_is_pins(text(LARP_PACKAGES), written))
+
+    def test_a_release_without_the_linux_package_leaves_only_the_linux_pin(self):
+        out, written = self.run_main(self.release("v1.3.1", kinds=("windows-FULL", "amd-windows-amd-FULL")))
+        self.assertIn("bump larp-community: v1.3.0 -> v1.3.1", out)
+        self.assertIn("skip larp-community (linux): v1.3.1 has no larp-v1.3.0-linux-linux-FULL.zip", out)
+        self.assertEqual(entry(json.loads(written), "larp-community")["linux"]["releaseTag"], "v1.3.0")
+
+    def test_a_pre_release_is_never_a_pin_flagged_or_not(self):
+        for tag, flagged in (("v1.3.1-rc.1", True), ("v1.3.1-rc.1", False), ("v1.3.1-beta2", False)):
+            out, written = self.run_main(self.release(tag, prerelease=flagged))
+            self.assertEqual(written, text(LARP_PACKAGES), tag)
+            self.assertNotIn("bump ", out, tag)
+            self.assertEqual(out.count("pre-release"), 3, tag)
+        self.assertEqual(pin_runners.prerelease_word("v2026.12.06-amd-4.3-test1"), "test1")
+        self.assertEqual(pin_runners.prerelease_word("v1.3.0-amd-rc.2"), "rc")
+        for plain in ("v1.3.1", "v2026.12.06-amd-4.5.1", "v1.2.3-linux.1", "2026.12.06"):
+            self.assertEqual(pin_runners.prerelease_word(plain), "", plain)
+
+    def test_a_linux_block_change_beyond_its_pin_values_is_not_narrow(self):
+        def with_linux(**values) -> dict:
+            return catalog(dict(COMMUNITY, linux=dict(COMMUNITY["linux"], **values)), COMMUNITY_AMD)
+        self.assertTrue(narrow(LARP_PACKAGES, with_linux(releaseTag="v1.3.1", assetName="larp-v1.3.1-linux-linux-FULL.zip",
+                                                         assetSha256="ab" * 32, fileSha256={LARP_EXE: "cd" * 32})))
+        self.assertFalse(narrow(LARP_PACKAGES, with_linux(support="experimental")))
+        self.assertFalse(narrow(LARP_PACKAGES, with_linux(releaseTag="v1.2.9")))
+        self.assertFalse(narrow(LARP_PACKAGES, with_linux(assetName="../x.zip")))
+        self.assertFalse(narrow(LARP_PACKAGES, with_linux(fileSha256={LARP_EXE: "cd" * 32, "evil.dll": "ef" * 32})))
+
+
 def tar_gz_bytes(files: dict[str, bytes], dirs: tuple[str, ...] = ()) -> bytes:
     buffer = io.BytesIO()
     with tarfile.open(fileobj=buffer, mode="w:gz") as t:

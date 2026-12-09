@@ -83,8 +83,11 @@ bool marked(const QString& id, const QString& pkg)
 {
     if (id == QLatin1String("larp-gimzzy"))
         return has(pkg, QStringLiteral("COPYRIGHT-GIMZZY.txt")) || has(pkg, QStringLiteral("change-cache.cmd"));
+    if (id == QLatin1String("larp-community-amd"))
+        return says(pkg, QStringLiteral("BUILD.txt"), QStringLiteral("Windows AMD"));
     if (id == QLatin1String("larp-community"))
-        return has(pkg, QStringLiteral("controls.example.ini")) || says(pkg, QStringLiteral("BUILD.txt"), QStringLiteral("Community"));
+        return (has(pkg, QStringLiteral("controls.example.ini")) || says(pkg, QStringLiteral("BUILD.txt"), QStringLiteral("Community")))
+            && !says(pkg, QStringLiteral("BUILD.txt"), QStringLiteral("Windows AMD"));
     if (id == QLatin1String("larp-amd"))
         return has(pkg, QStringLiteral("launcher.cmd")) || says(pkg, QStringLiteral("BUILD.txt"), QStringLiteral("larp-amd"));
     if (id == QLatin1String("larp"))

@@ -21,16 +21,20 @@ each runner a support level:
 | `none` (or no block) | Not installable on Linux; the card says why (`note`). |
 
 Today larp (Community) is `supported`, with the Linux package its maintainers publish
-(`v1.2.3-linux.1`, `larp-v1.2.3-linux.1-linux-FULL.zip`, a test channel); larp, larp (AMD),
-larp (GIMZZY), SandBar and Darner are `experimental` with their Windows packages; victory-lite is
-`none` (it builds from source with Visual Studio's C++ tools). Custom runners are `none`.
+in each release beside the Windows ones (`v1.3.0`, `larp-v1.3.0-linux-linux-FULL.zip`); larp, larp (AMD),
+larp (GIMZZY), SandBar and Darner are `experimental` with their Windows packages; victory-lite and
+larp (Community, AMD) are `none` (the first builds from source with Visual Studio's C++ tools; on
+Linux larp (Community)'s own Linux package serves AMD cards). Custom runners are `none`.
 
 On Linux the launcher applies the block to the entry (`RunnerSpec::forLinux`): the block's own pin
 (`releaseTag`, `assetName`, `assetSha256`, optional `assetUrl`, `executable`, `fileSha256`)
 replaces the Windows one, setup steps listed in `wine.skipSetup` are dropped (larp's NVIDIA driver
 profile writes a Windows driver setting that means nothing under vkd3d-proton), and the
 recommendation uses the block's `recommendFor`. The Windows launcher ignores the block. The daily
-pin bump (`scripts/pin_runners.py`) moves only the Windows pin; a Linux pin moves by hand.
+pin bump (`scripts/pin_runners.py`) moves a block's own pin as a pin of its own, asked of the same
+newest release as the Windows pin and under the same rules: when that release publishes the Linux
+asset (its name with the version moved along), the Linux pin and its `fileSha256` move with the
+Windows one; otherwise it stays and the run says why. A block with its own `assetUrl` moves by hand.
 
 ## How a run starts
 
@@ -141,7 +145,7 @@ AppImage.
 ## Sources
 
 larp (Community)'s Linux scripts and notes (`linux/run.sh`, `setup.sh`, `common.sh` in its
-`v1.2.3-linux.1` package; [larpcity/larp](https://github.com/larpcity/larp)), SandBar's
+`v1.2.3-linux.1` and `v1.3.0` packages; [larpcity/larp](https://github.com/larpcity/larp)), SandBar's
 [docs/linux-proton.md](https://github.com/SandBar-developer/VIctory-SandBar/blob/main/docs/linux-proton.md),
 and [umu-launcher](https://github.com/Open-Wine-Components/umu-launcher)'s manual. Behaviour was
 ported, not code.
