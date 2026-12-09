@@ -333,8 +333,8 @@ void TestRunners::aRunnerOnAForgeIsFetchedFromIt()
 void TestRunners::curatedList()
 {
     // the catalog's runners, in its order, then the install tests' fixtures from the saved list
-    const QStringList catalogIds{QStringLiteral("larp"), QStringLiteral("larp-amd"), QStringLiteral("larp-gimzzy"), QStringLiteral("larp-community"),
-                                 QStringLiteral("larp-community-amd"), QStringLiteral("sandbar"), QStringLiteral("darner"), QStringLiteral("victory-lite")};
+    const QStringList catalogIds{QStringLiteral("larp"), QStringLiteral("larp-gimzzy"), QStringLiteral("larp-community"), QStringLiteral("larp-community-amd"),
+                                 QStringLiteral("larp-amd"), QStringLiteral("sandbar"), QStringLiteral("darner"), QStringLiteral("victory-lite")};
     const QStringList fixtureIds{QStringLiteral("fixture-release"), QStringLiteral("fixture-wrong-hash"), QStringLiteral("fixture-source"),
                                  QStringLiteral("fixture-remotes"), QStringLiteral("fixture-archive"), QStringLiteral("fixture-archive-wrong-hash"),
                                  QStringLiteral("fixture-replaced")};
@@ -801,8 +801,8 @@ void TestRunners::meshShaderFamilies()
     QCOMPARE(rec(Runners::kVendorAmd, QStringLiteral("AMD Radeon RX 6600"), 6), QStringLiteral("victory-lite"));
     QCOMPARE(rec(Runners::kVendorIntel, QStringLiteral("Intel Arc A770"), 6), QStringLiteral("victory-lite"));
     QCOMPARE(rec(Runners::kVendorNvidia, QStringLiteral("NVIDIA GeForce GTX 1080"), 4), QStringLiteral("larp"));
-    QCOMPARE(rec(Runners::kVendorAmd, QStringLiteral("AMD Radeon RX 580"), 4), QStringLiteral("larp-amd"));
-    QCOMPARE(rec(Runners::kVendorAmd, QStringLiteral("AMD Radeon RX Vega 64"), 4), QStringLiteral("larp-amd"));
+    QCOMPARE(rec(Runners::kVendorAmd, QStringLiteral("AMD Radeon RX 580"), 4), QStringLiteral("larp-community-amd"));
+    QCOMPARE(rec(Runners::kVendorAmd, QStringLiteral("AMD Radeon RX Vega 64"), 4), QStringLiteral("larp-community-amd"));
     QCOMPARE(rec(Runners::kVendorIntel, QStringLiteral("Intel Iris Xe Graphics"), 6), QString());
 }
 
@@ -1367,10 +1367,10 @@ void TestRunners::recommendation()
     const QString core; // nothing fits: no runner is recommended, and the reason says to pick one
     auto none = [](const QString&) { return false; };
     const auto vram = [](int gigabytes) { return quint64(gigabytes) * kGb; };
-    // larp (AMD) and larp lead the catalog: each is its vendor's pick, and never the other vendor's
+    // larp (Community, AMD) is the AMD pick and larp the NVIDIA one, and never the other vendor's
     const auto amd = Runners::recommend(Runners::kVendorAmd, QStringLiteral("Radeon RX 6800 XT"), vram(16), 32 * kGb, all);
-    QCOMPARE(amd.runnerId, QStringLiteral("larp-amd"));
-    QVERIFY(amd.reason.contains(QStringLiteral("larp (AMD) is larp with fixes for Radeon GPUs")));
+    QCOMPARE(amd.runnerId, QStringLiteral("larp-community-amd"));
+    QVERIFY(amd.reason.contains(QStringLiteral("larp (Community) publishes this build of its release for AMD Radeon GPUs, and it comes before larp (AMD)")));
     const auto geforce = Runners::recommend(Runners::kVendorNvidia, QStringLiteral("GeForce RTX 3080"), vram(10), 32 * kGb, all);
     QCOMPARE(geforce.runnerId, QStringLiteral("larp"));
     QVERIFY(geforce.reason.contains(QStringLiteral("larp's author lists an NVIDIA GPU as a requirement")));
@@ -1381,13 +1381,13 @@ void TestRunners::recommendation()
     // larp (GIMZZY) comes next on NVIDIA, and where no larp can be installed, the forks after them
     auto withoutLarp = [](const QString& id) { return id != QLatin1String("larp"); };
     QCOMPARE(Runners::recommend(Runners::kVendorNvidia, {}, vram(16), 32 * kGb, withoutLarp).runnerId, QStringLiteral("larp-gimzzy"));
-    QCOMPARE(Runners::recommend(Runners::kVendorAmd, {}, vram(16), 32 * kGb, withoutLarp).runnerId, QStringLiteral("larp-amd"));
-    // larp (Community, AMD) is AMD's pick where larp (AMD) cannot be installed
-    auto withoutLarpAmd = [](const QString& id) { return id != QLatin1String("larp-amd"); };
-    const auto communityAmd = Runners::recommend(Runners::kVendorAmd, QStringLiteral("Radeon RX 6800 XT"), vram(16), 32 * kGb, withoutLarpAmd);
-    QCOMPARE(communityAmd.runnerId, QStringLiteral("larp-community-amd"));
-    QVERIFY(communityAmd.reason.contains(QStringLiteral("larp (Community) publishes this build of its release for AMD Radeon GPUs")));
-    QCOMPARE(Runners::recommend(Runners::kVendorNvidia, {}, vram(16), 32 * kGb, withoutLarpAmd).runnerId, QStringLiteral("larp"));
+    QCOMPARE(Runners::recommend(Runners::kVendorAmd, {}, vram(16), 32 * kGb, withoutLarp).runnerId, QStringLiteral("larp-community-amd"));
+    // larp (AMD) is AMD's pick where larp (Community, AMD) cannot be installed
+    auto withoutCommunityAmd = [](const QString& id) { return id != QLatin1String("larp-community-amd"); };
+    const auto larpAmd = Runners::recommend(Runners::kVendorAmd, QStringLiteral("Radeon RX 6800 XT"), vram(16), 32 * kGb, withoutCommunityAmd);
+    QCOMPARE(larpAmd.runnerId, QStringLiteral("larp-amd"));
+    QVERIFY(larpAmd.reason.contains(QStringLiteral("larp (AMD) is larp with fixes for Radeon GPUs, picked where larp (Community, AMD) cannot be installed")));
+    QCOMPARE(Runners::recommend(Runners::kVendorNvidia, {}, vram(16), 32 * kGb, withoutCommunityAmd).runnerId, QStringLiteral("larp"));
     auto withoutLarps = [](const QString& id) { return !id.startsWith(QLatin1String("larp")); };
     // the larps are the catalog's only AMD runners: without them, no AMD card gets one
     const auto noAmd = Runners::recommend(Runners::kVendorAmd, QStringLiteral("Radeon RX 7900 XTX"), vram(24), 64 * kGb, withoutLarps);
@@ -1425,7 +1425,7 @@ void TestRunners::recommendation()
     QCOMPARE(Runners::recommend(Runners::kVendorNvidia, QStringLiteral("UHD Graphics 770"), vram(1), 32 * kGb, all).runnerId, QStringLiteral("larp"));
     QCOMPARE(Runners::recommend(Runners::kVendorNvidia, QStringLiteral("GeForce GTX 1650"), 0, 16 * kGb, all).runnerId, QStringLiteral("larp"));
     auto withoutLite = [](const QString& id) { return id != QLatin1String("victory-lite"); };
-    QCOMPARE(Runners::recommend(Runners::kVendorAmd, QStringLiteral("Radeon RX 6500 XT"), vram(4), 16 * kGb, withoutLite).runnerId, QStringLiteral("larp-amd"));
+    QCOMPARE(Runners::recommend(Runners::kVendorAmd, QStringLiteral("Radeon RX 6500 XT"), vram(4), 16 * kGb, withoutLite).runnerId, QStringLiteral("larp-community-amd"));
 }
 
 void TestRunners::parsers_data()
