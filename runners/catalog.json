@@ -967,10 +967,10 @@
       "linux": {
         "support": "supported",
         "note": "Runs through Proton with the Linux package its maintainers publish in each release, beside the Windows ones. Known in v1.3.0: blocky sun shadows on NVIDIA cards; on AMD cards FSR frame generation may not start, as the launcher does not set up the Windows 11 report the package's own script adds to its prefix.",
-        "releaseTag": "v1.3.0",
-        "assetName": "larp-v1.3.0-linux-linux-FULL.zip",
-        "assetSha256": "42d5b11d2e86e531f76470e1449bd21944e72e65a7ecc9f38112c673b10b13fd",
-        "fileSha256": {"Larp/bin/larp.exe": "dae9523d791a8c30c191e04e3de927996c8227f96490fe0e62d5a2287f041e9d"},
+        "releaseTag": "v1.3.1",
+        "assetName": "larp-v1.3.1-linux-linux-FULL.zip",
+        "assetSha256": "f290cb841ea9287383e3ba559795ff3d44477ae27f0ca99d64f7c9e738be999e",
+        "fileSha256": {"Larp/bin/larp.exe": "d3ca942e2c0905c43d046448eab7c949ab3c6d0372744a6db6a99087bf6b7a55"},
         "recommendFor": ["nvidia", "amd"],
         "wine": {
           "winetricks": ["d3dcompiler_47"],
@@ -997,10 +997,10 @@
         }
       },
       "install": "release",
-      "releaseTag": "v1.3.0",
-      "assetName": "larp-v1.3.0-windows-FULL.zip",
-      "assetSha256": "4b8e5aa91feb90ff199679624efef402dc9864d11773533fc7d075d734873be7",
-      "fileSha256": {"Larp/bin/larp.exe": "486050ec3b81a4688138f298db549116249ffe67e558eeb55b51638903c4115c"},
+      "releaseTag": "v1.3.1",
+      "assetName": "larp-v1.3.1-windows-FULL.zip",
+      "assetSha256": "646510d49837cad8b7efc6adb5b48a7e1abcad36da95a07bee05cde66e6dd7a8",
+      "fileSha256": {"Larp/bin/larp.exe": "8e0461e4868939d031b71e47aa9490d1a5b1c22535f41941280db9664ea2da96"},
       "executable": "Larp/bin/larp.exe",
       "launchArgs": ["run", "{gameExe}", "--execute", "--console", "{console}"],
       "environment": [
@@ -1373,10 +1373,10 @@
         "note": "Not on Linux as a package of its own: there larp (Community) installs its Linux package, which runs on AMD cards too."
       },
       "install": "release",
-      "releaseTag": "v1.3.0",
-      "assetName": "larp-v1.3.0-amd-windows-amd-FULL.zip",
-      "assetSha256": "e767d83f171e1fbbe5526382f6fc766b973d24fcb01e4c45d59fa1bdea256f73",
-      "fileSha256": {"Larp/bin/larp.exe": "31dc46a7a7c46732b7b8bca0a7e2efe91008fc9c763eca566b15e85564d41e4b"},
+      "releaseTag": "v1.3.1",
+      "assetName": "larp-v1.3.1-amd-windows-amd-FULL.zip",
+      "assetSha256": "cc0a6fc2a5e7551d432a38a36b60c4f24f2aca9f9630ce2b7064aab55f50fa50",
+      "fileSha256": {"Larp/bin/larp.exe": "a50d13ed91163236030e2c72ccb65831ed09431790933973930877d6afb95b96"},
       "executable": "Larp/bin/larp.exe",
       "launchArgs": ["run", "{gameExe}", "--execute", "--console", "{console}"],
       "environment": [
